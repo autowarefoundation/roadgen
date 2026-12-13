@@ -136,7 +136,8 @@ pub fn read<'a>(reader: &mut Reader<'a>) -> Result<(), ImportError> {
         }
     }
 
-    read_controllers(reader, &signal_ids, &stop_lines)?;
+    let drawn = read_controllers(reader, &signal_ids, &stop_lines)?;
+    read_stop_sign_lines(reader, &signal_ids, &stop_lines, &drawn)?;
 
     // A priority is one connecting road over another; the IR says it as the lanes
     // that approach each. The pairs a junction states over one road with priority
@@ -236,11 +237,13 @@ struct PendingRule {
 /// lane that stops there, whichever controllers those lanes belong to: two
 /// controllers over the lanes of one mouth — a turn arrow and the straight
 /// ahead — share one painted line, as they do on the street.
+///
+/// Hands back the lines it drew, by the mouth each crosses.
 fn read_controllers(
     reader: &mut Reader<'_>,
     signal_ids: &HashMap<&str, ObjectId>,
     stop_lines: &[ObjectId],
-) -> Result<(), ImportError> {
+) -> Result<Vec<(RoadEndpoint, ObjectId)>, ImportError> {
     let mut pending: Vec<PendingRule> = Vec::new();
     for controller in &reader.document.controller {
         let mut lights: Vec<ObjectId> = Vec::new();
@@ -314,6 +317,10 @@ fn read_controllers(
     let mut drawn: Vec<(RoadEndpoint, ObjectId)> = Vec::new();
     for (mouth, lanes) in at_mouth {
         if let Some(line) = reader.mouth_line(&mouth, lanes)? {
+            reader.approximations.count(
+                "{n} junction mouths have traffic lights and no stop line, and are read with \
+                 one drawn across the end of the lanes that stop there",
+            );
             drawn.push((mouth, line));
         }
     }
@@ -353,6 +360,114 @@ fn read_controllers(
             stop_lines: lines,
             lanes: rule.lanes,
         });
+    }
+    Ok(drawn)
+}
+
+/// Draws the stop line each stop sign's junction mouth has no line for.
+///
+/// A stop sign stops traffic at a line, and Lanelet2's `ref_line` is how Autoware
+/// knows where: a `traffic_sign` element with none is one Autoware's stop line
+/// module does not stop for. A document need not draw it — CARLA's maps say a
+/// stop sign as a `<signal>` of type 206 at the start of a junction's connecting
+/// road, as wide as the line, with no `StopLine` object — and the place is not in
+/// doubt: the sign is about the junction its lanes enter, and traffic stops where
+/// it enters. So, as for a traffic light (`read_controllers`), each mouth the
+/// sign's lanes enter by stops at the document's lines across it, else at a light's
+/// line the reader drew there, else at one the reader draws across the mouth
+/// (`mouth_line`). A sign that names the lanes inside a junction — CARLA's do — is
+/// about the approaches that feed them. The sign itself keeps the lanes it names
+/// (see `read_signal`); only the line is added, over the approaches that stop at
+/// it, which is where the Lanelet2 export looks for a stop sign's line.
+///
+/// Lanes that run into no junction stop at no line the reader can draw, and are
+/// left as they are.
+fn read_stop_sign_lines(
+    reader: &mut Reader<'_>,
+    signal_ids: &HashMap<&str, ObjectId>,
+    stop_lines: &[ObjectId],
+    drawn: &[(RoadEndpoint, ObjectId)],
+) -> Result<(), ImportError> {
+    // In the document's order, so that the lines and their names come out the same
+    // from one reading to the next.
+    let document = reader.document;
+    let mut signs: Vec<(&str, Vec<LaneId>)> = Vec::new();
+    for signal in document
+        .road
+        .iter()
+        .flat_map(|road| road.signals.iter().flat_map(|s| s.signal.iter()))
+    {
+        let Some(sign) = signal_ids
+            .get(signal.id.as_str())
+            .and_then(|id| reader.map.objects.get(id))
+            .filter(|object| object.kind.is_stop_sign())
+        else {
+            continue;
+        };
+        if signs.iter().any(|(od_id, _)| *od_id == signal.id.as_str()) {
+            continue;
+        }
+        signs.push((signal.id.as_str(), sign.lanes.clone()));
+    }
+
+    // One line across every mouth some sign stops at, over all the lanes that stop
+    // there, traced to the signs that imply it.
+    let mut at_mouth: Vec<(RoadEndpoint, Vec<LaneId>, Vec<&str>)> = Vec::new();
+    for (od_id, lanes) in signs {
+        let mut approaches: Vec<LaneId> = Vec::new();
+        for lane in lanes {
+            let feeding = if reader.is_inside_junction(&lane) {
+                reader.feeding(&lane)
+            } else {
+                Vec::new()
+            };
+            if feeding.is_empty() {
+                push_unique(&mut approaches, lane);
+            }
+            for approach in feeding {
+                push_unique(&mut approaches, approach);
+            }
+        }
+        for (mouth, lanes) in reader.mouths(&approaches) {
+            let Some(mouth) = mouth else {
+                continue;
+            };
+            if !reader.stop_lines_across(stop_lines, &lanes).is_empty()
+                || drawn.iter().any(|(held, _)| held == &mouth)
+            {
+                continue;
+            }
+            let index = match at_mouth.iter().position(|(held, _, _)| held == &mouth) {
+                Some(index) => index,
+                None => {
+                    at_mouth.push((mouth.clone(), Vec::new(), Vec::new()));
+                    at_mouth.len() - 1
+                }
+            };
+            for lane in lanes {
+                push_unique(&mut at_mouth[index].1, lane);
+            }
+            push_unique(&mut at_mouth[index].2, od_id);
+        }
+    }
+    for (mouth, lanes, signs) in at_mouth {
+        let Some(line) = reader.mouth_line(&mouth, lanes)? else {
+            continue;
+        };
+        reader.approximations.count(
+            "{n} junction mouths have stop signs and no stop line, and are read with one \
+             drawn across the end of the lanes that stop there",
+        );
+        // Like a light's line, it has no element of the document behind it: it is
+        // what the signs imply, folded into them.
+        for od_id in signs {
+            reader.trace.link_as(
+                line.clone(),
+                format!("signal:{od_id}"),
+                Relation::Collapsed,
+                "stop_line",
+            );
+        }
     }
     Ok(())
 }
@@ -1239,10 +1354,6 @@ impl Reader<'_> {
             "stopline/{}/{}",
             mouth.road.local_name(),
             mouth.end.as_str()
-        );
-        self.approximations.count(
-            "{n} junction mouths have traffic lights and no stop line, and are read with \
-             one drawn across the end of the lanes that stop there",
         );
         let id = self.unique_object_id(None, &name);
         self.insert_object(

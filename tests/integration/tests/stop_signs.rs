@@ -269,6 +269,18 @@ fn assert_stop_sign_reaches_autoware(
     stop_line: &ObjectId,
     approach: &LaneId,
 ) {
+    assert_stop_sign_held_by(map, sign, stop_line, approach, None);
+}
+
+/// As [`assert_stop_sign_reaches_autoware`], held by the lanelets of `held_by`
+/// when given: a sign that names lanes through the junction hangs on those.
+fn assert_stop_sign_held_by(
+    map: &ValidatedMap,
+    sign: &ObjectId,
+    stop_line: &ObjectId,
+    approach: &LaneId,
+    held_by: Option<&[LaneId]>,
+) {
     let (loaded, trace) = reload_lanelet2_traced(map);
     let elements = sign_elements(&loaded);
     assert_eq!(elements.len(), 1, "one stop sign, one element");
@@ -297,7 +309,13 @@ fn assert_stop_sign_reaches_autoware(
         "it stops at the line across the approach"
     );
 
-    let through = junction_lanelets(map, &trace, approach);
+    let through = match held_by {
+        None => junction_lanelets(map, &trace, approach),
+        Some(lanes) => lanes
+            .iter()
+            .flat_map(|lane| written(&trace, IrRef::Lane(lane.clone()), "lanelet"))
+            .collect(),
+    };
     assert!(!through.is_empty());
     assert_eq!(
         holders, &through,
@@ -382,4 +400,101 @@ fn a_stop_sign_at_an_approach_stops_the_lanes_through_the_junction() {
     // The lane the line was put across, as the IR names it.
     let approach = map.objects.get(&stop_line).unwrap().lanes[0].clone();
     assert_stop_sign_reaches_autoware(&map, &sign, &stop_line, &approach);
+}
+
+/// The painted line taken out of [`STOP_SIGNED`]: the sign alone says where traffic
+/// stops, which is road 1's mouth.
+fn without_the_painted_line(document: &str) -> String {
+    let start = document.find("<objects>").expect("the line is painted");
+    let end = document.find("</objects>").expect("the line is painted") + "</objects>".len();
+    let mut document = document.to_owned();
+    document.replace_range(start..end, "");
+    document
+}
+
+/// The stop line the reader drew across road 1's mouth, and the note it left; the
+/// sign's element is held by the lanelets of the lanes through the junction the
+/// sign names.
+fn assert_drawn_at_road_1s_mouth(document: &str) {
+    let roadgen_opendrive::Imported {
+        map,
+        approximations: notes,
+        ..
+    } = from_xml(document).expect("the document reads");
+    let map = map.validate().unwrap_or_else(|error| panic!("{error}"));
+    let lines: Vec<_> = map
+        .objects
+        .iter()
+        .filter(|object| object.kind == MapObjectKind::StopLine)
+        .map(|object| object.id.clone())
+        .collect();
+    let drawn = ObjectId::new("stopline/1/end");
+    assert_eq!(lines, vec![drawn.clone()], "{notes:#?}");
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("stop signs and no stop line, and are read with one drawn")),
+        "{notes:#?}"
+    );
+    let approach = map
+        .lanes_of(&RoadId::new("1"))
+        .into_iter()
+        .find(|lane| lane.lane_type == LaneType::Driving)
+        .expect("road 1 drives into the junction")
+        .id
+        .clone();
+    assert_eq!(
+        map.objects.get(&drawn).unwrap().lanes,
+        vec![approach.clone()]
+    );
+    let sign = map
+        .objects
+        .iter()
+        .find(|object| object.kind.is_stop_sign())
+        .expect("the sign is read");
+    let named: Vec<LaneId> = sign
+        .lanes
+        .iter()
+        .filter(|lane| {
+            map.lane(lane)
+                .and_then(|lane| map.road(&lane.road))
+                .is_some_and(|road| road.is_connector())
+        })
+        .cloned()
+        .collect();
+    assert!(
+        !named.is_empty(),
+        "the sign names lanes through the junction"
+    );
+    assert_stop_sign_held_by(&map, &sign.id, &drawn, &approach, Some(&named));
+}
+
+#[test]
+fn a_carla_stop_sign_with_no_painted_line_stops_at_the_mouth() {
+    let document = without_the_painted_line(STOP_SIGNED);
+    assert_ne!(document, STOP_SIGNED);
+    assert_drawn_at_road_1s_mouth(&document);
+}
+
+/// A stop sign as CARLA writes one converted from a Lanelet2 map: no post, no line,
+/// but a `<signal>` of type 206 at the start of the connecting road, valid on the
+/// lane it stops and as wide as its line.
+#[test]
+fn a_stop_sign_at_the_start_of_its_connector_stops_at_the_mouth() {
+    let mut document = without_the_painted_line(STOP_SIGNED);
+    // No post, and no references: the sign stands on road 100 itself.
+    let post = document.find(r#"<signal s="9.0""#).unwrap();
+    let post_end = document[post..].find("</signal>").unwrap() + post + "</signal>".len();
+    document.replace_range(post..post_end, "");
+    let reference = r#"<signalReference s="0.0" t="0.0" id="70" orientation="+"><validity fromLane="-1" toLane="-1"/></signalReference>"#;
+    document = document.replacen(
+        reference,
+        r#"<signal s="0.0" t="-1.75" id="70" name="StopSign_1784" dynamic="no" orientation="+" zOffset="0.0" type="206" subtype="-1" country="DE" height="0.0" width="3.5">
+        <validity fromLane="-1" toLane="-1"/>
+      </signal>"#,
+        1,
+    );
+    document = document.replace(reference, "");
+    assert!(!document.contains("signalReference"));
+    assert_drawn_at_road_1s_mouth(&document);
 }
