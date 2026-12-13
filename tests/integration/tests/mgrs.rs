@@ -314,8 +314,10 @@ fn a_utm_maps_georeference_describes_the_metres_in_the_file() {
             assert_eq!((found_zone, found_northern), (zone, northern));
             let x = easting - 500_000.0 + x_0;
             let y = northing - false_northing + y_0;
+            // The file writes latitudes to 1e-11 degree (about 1.1e-6 m) and the
+            // local position to 1e-6 m, so they agree to within the two roundings.
             assert!(
-                (x - local_x).abs() < 1e-6 && (y - local_y).abs() < 1e-6,
+                (x - local_x).abs() < 2e-6 && (y - local_y).abs() < 2e-6,
                 "({lat}, {lon}) reads back as ({x}, {y}), not ({local_x}, {local_y})"
             );
         }

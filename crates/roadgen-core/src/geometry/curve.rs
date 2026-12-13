@@ -39,7 +39,7 @@ impl SamplingConfig {
 
     /// Number of segments needed to cover `length` without exceeding the bound,
     /// up to [`SamplingConfig::MAX_SEGMENTS`].
-    fn segments_for(&self, length: f64) -> usize {
+    pub fn segments_for(&self, length: f64) -> usize {
         ((length / self.max_segment_length).ceil() as usize).clamp(1, Self::MAX_SEGMENTS)
     }
 

@@ -350,6 +350,36 @@ fn boundary_attributes(marking: roadgen_core::semantics::BoundaryMarking) -> Att
     tags::attributes(attributes)
 }
 
+/// `points` with a vertex at least every `config.max_segment_length` along each
+/// straight piece between them.
+///
+/// A curve is sampled at that resolution, but a straight line is exactly its two
+/// ends, and Autoware reads a lanelet as the vertices of its bounds: its path
+/// generator places the ego on a lanelet by the path points that lanelet's vertices
+/// give, and on a 50 m straight drawn as two vertices it finds none near the ego and
+/// starts the path at the next lanelet -- past a stop line at its start. Autoware's
+/// own maps are drawn a vertex every metre or so; this keeps the written lines as
+/// dense as the curves beside them. The added vertices lie on the line, so the
+/// geometry is unchanged.
+///
+/// As a curve is sampled into at most [`SamplingConfig::MAX_SEGMENTS`] pieces, the
+/// vertices added to one line are at most that many less the pieces it had: a
+/// resolution asked for from outside cannot ask for all the memory there is.
+pub fn densified(points: &[Point3], config: SamplingConfig) -> Vec<Point3> {
+    let mut budget = SamplingConfig::MAX_SEGMENTS.saturating_sub(points.len().saturating_sub(1));
+    let mut out: Vec<Point3> = points.first().copied().into_iter().collect();
+    for pair in points.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        let steps = config
+            .segments_for(from.horizontal_distance_to(to))
+            .min(budget + 1);
+        budget -= steps - 1;
+        out.extend((1..steps).map(|step| from.lerp(to, step as f64 / steps as f64)));
+        out.push(to);
+    }
+    out
+}
+
 /// Whether two boundary curves are the same line: the same vertices, to within the
 /// welding tolerance.
 fn same_line(a: &Curve3, b: &Curve3, config: SamplingConfig) -> Result<bool, ExportError> {
@@ -699,10 +729,9 @@ impl<'a> Exporter<'a> {
         attributes: AttributeMap,
     ) -> Result<LineString, ExportError> {
         let polyline = curve.to_polyline(self.config())?;
-        let points = polyline
-            .points()
-            .iter()
-            .map(|point| self.welder.intern(*point))
+        let points = densified(polyline.points(), self.config())
+            .into_iter()
+            .map(|point| self.welder.intern(point))
             .collect::<Result<Vec<_>, ExportError>>()?;
         let id = self.take_id();
         let line = LineString::new(id, points, attributes);
@@ -1178,5 +1207,57 @@ impl<'a> Exporter<'a> {
         }
         self.lanelet_map.add(Primitive::RegulatoryElement(element));
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_straight_line_gets_a_vertex_every_segment_length_and_stays_straight() {
+        let config = SamplingConfig::default();
+        let (from, to) = (Point3::new(0.0, 0.0, 1.0), Point3::new(30.0, 40.0, 6.0));
+        let points = densified(&[from, to, to.lerp(from, 0.5)], config);
+        assert_eq!(points.first().copied(), Some(from));
+        assert!(points.contains(&to));
+        assert_eq!(points.len(), 1 + 25 + 13, "{points:?}");
+        for pair in points.windows(2) {
+            let step = pair[0].horizontal_distance_to(pair[1]);
+            assert!(
+                step > 0.0 && step <= config.max_segment_length + 1e-9,
+                "{step}"
+            );
+        }
+        for point in &points {
+            // On the line 4x = 3y, z rising with it.
+            assert!((4.0 * point.x - 3.0 * point.y).abs() < 1e-9, "{point:?}");
+            assert!((point.z - (1.0 + point.x / 6.0)).abs() < 1e-9, "{point:?}");
+        }
+    }
+
+    #[test]
+    fn short_pieces_and_single_points_are_kept_as_they_are() {
+        let config = SamplingConfig::default();
+        let points = [Point3::new(0.0, 0.0, 0.0), Point3::new(1.5, 0.0, 0.0)];
+        assert_eq!(densified(&points, config), points);
+        assert_eq!(densified(&points[..1], config), points[..1]);
+        assert!(densified(&[], config).is_empty());
+    }
+
+    #[test]
+    fn a_line_gains_no_more_vertices_than_a_curve_may_have() {
+        let config = SamplingConfig {
+            max_segment_length: 1e-9,
+        };
+        let ends = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(100.0, 0.0, 0.0),
+            Point3::new(200.0, 0.0, 0.0),
+        ];
+        let points = densified(&ends, config);
+        assert_eq!(points.len(), SamplingConfig::MAX_SEGMENTS + 1);
+        assert_eq!(points.last().copied(), Some(ends[2]));
+        assert!(points.contains(&ends[1]));
     }
 }

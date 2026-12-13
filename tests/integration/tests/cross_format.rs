@@ -156,9 +156,12 @@ fn lanelet2_agrees_with_the_ir(map: &ValidatedMap) {
             })
             .unwrap_or_else(|| panic!("no lanelet runs where lane {} does", lane.id));
 
+        // The written line is the IR's, with a vertex on each straight piece at the
+        // sampling resolution.
+        let expected = roadgen_lanelet2::densified(expected.points(), map.metadata.sampling);
         let written = lanelet.centerline().points();
         assert_eq!(written.len(), expected.len());
-        for (point, vertex) in written.iter().zip(expected.points()) {
+        for (point, vertex) in written.iter().zip(&expected) {
             assert!((point.x() - vertex.x).abs() < 1e-9);
             assert!((point.y() - vertex.y).abs() < 1e-9);
             assert!((point.z() - vertex.z).abs() < 1e-9);
@@ -454,11 +457,8 @@ fn lanelet2_heights_are_the_maps_own_however_far_from_the_origin() {
                 [&lane.left_boundary, &lane.right_boundary]
                     .into_iter()
                     .flat_map(|curve| {
-                        curve
-                            .to_polyline(map.metadata.sampling)
-                            .unwrap()
-                            .points()
-                            .to_vec()
+                        let polyline = curve.to_polyline(map.metadata.sampling).unwrap();
+                        roadgen_lanelet2::densified(polyline.points(), map.metadata.sampling)
                     })
                     .collect::<Vec<_>>()
             })
