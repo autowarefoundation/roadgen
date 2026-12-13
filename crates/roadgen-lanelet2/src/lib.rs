@@ -365,10 +365,8 @@ pub fn densified(points: &[Point3], config: SamplingConfig) -> Vec<Point3> {
     let mut out: Vec<Point3> = points.first().copied().into_iter().collect();
     for pair in points.windows(2) {
         let (from, to) = (pair[0], pair[1]);
-        let length = from.horizontal_distance_to(to);
-        let stations: Vec<f64> = config.stations_between(0.0, length).collect();
-        let inner = &stations[1..stations.len() - 1];
-        out.extend(inner.iter().map(|station| from.lerp(to, station / length)));
+        let steps = config.segments_for(from.horizontal_distance_to(to));
+        out.extend((1..steps).map(|step| from.lerp(to, step as f64 / steps as f64)));
         out.push(to);
     }
     out
