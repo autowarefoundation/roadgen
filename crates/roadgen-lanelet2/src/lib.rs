@@ -361,11 +361,19 @@ fn boundary_attributes(marking: roadgen_core::semantics::BoundaryMarking) -> Att
 /// own maps are drawn a vertex every metre or so; this keeps the written lines as
 /// dense as the curves beside them. The added vertices lie on the line, so the
 /// geometry is unchanged.
+///
+/// As a curve is sampled into at most [`SamplingConfig::MAX_SEGMENTS`] pieces, the
+/// vertices added to one line are at most that many less the pieces it had: a
+/// resolution asked for from outside cannot ask for all the memory there is.
 pub fn densified(points: &[Point3], config: SamplingConfig) -> Vec<Point3> {
+    let mut budget = SamplingConfig::MAX_SEGMENTS.saturating_sub(points.len().saturating_sub(1));
     let mut out: Vec<Point3> = points.first().copied().into_iter().collect();
     for pair in points.windows(2) {
         let (from, to) = (pair[0], pair[1]);
-        let steps = config.segments_for(from.horizontal_distance_to(to));
+        let steps = config
+            .segments_for(from.horizontal_distance_to(to))
+            .min(budget + 1);
+        budget -= steps - 1;
         out.extend((1..steps).map(|step| from.lerp(to, step as f64 / steps as f64)));
         out.push(to);
     }
@@ -1235,5 +1243,21 @@ mod tests {
         assert_eq!(densified(&points, config), points);
         assert_eq!(densified(&points[..1], config), points[..1]);
         assert!(densified(&[], config).is_empty());
+    }
+
+    #[test]
+    fn a_line_gains_no_more_vertices_than_a_curve_may_have() {
+        let config = SamplingConfig {
+            max_segment_length: 1e-9,
+        };
+        let ends = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(100.0, 0.0, 0.0),
+            Point3::new(200.0, 0.0, 0.0),
+        ];
+        let points = densified(&ends, config);
+        assert_eq!(points.len(), SamplingConfig::MAX_SEGMENTS + 1);
+        assert_eq!(points.last().copied(), Some(ends[2]));
+        assert!(points.contains(&ends[1]));
     }
 }
