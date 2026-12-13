@@ -1064,3 +1064,63 @@ fn a_carla_town_hands_autoware_every_light_on_its_approaches() {
     // before lights were read this way, which is a question for the surface.
     every_other_export(&map, false);
 }
+
+/// A light over one lane of a mouth and a stop sign over the other: the light's
+/// line, drawn across its own lane, does not stop the sign's, which gets a line of
+/// its own, and the sign's element names it as its `ref_line`.
+#[test]
+fn a_stop_sign_beside_a_light_at_one_mouth_gets_its_own_line() {
+    let document = CARLA_SHAPED.replacen(
+        r#"<signals>
+      <signalReference s="0.0" t="0.0" id="42" orientation="+"><validity fromLane="-2" toLane="-1"/></signalReference>"#,
+        r#"<signals>
+      <signal s="0.0" t="-1.75" id="77" name="StopSign_9" dynamic="no" orientation="+" zOffset="0.0" type="206" subtype="-1" country="DE" height="0.0" width="3.5">
+        <validity fromLane="-1" toLane="-1"/>
+      </signal>
+      <signalReference s="0.0" t="0.0" id="42" orientation="+"><validity fromLane="-2" toLane="-2"/></signalReference>"#,
+        1,
+    );
+    assert_ne!(document, CARLA_SHAPED);
+    let Imported {
+        map,
+        approximations: notes,
+        ..
+    } = from_xml(&document).expect("the document reads");
+    let map = map.validate().unwrap_or_else(|error| panic!("{error}"));
+    let signed = lane_of(&map, "1", 1);
+    let lit = lane_of(&map, "1", 2);
+    let crossing = |lane: &LaneId| -> Vec<ObjectId> {
+        map.objects
+            .iter()
+            .filter(|object| object.kind == MapObjectKind::StopLine && object.lanes.contains(lane))
+            .map(|object| object.id.clone())
+            .collect()
+    };
+    let (sign_lines, light_lines) = (crossing(&signed), crossing(&lit));
+    assert_eq!(sign_lines.len(), 1, "{notes:#?}");
+    assert_eq!(light_lines.len(), 1, "{notes:#?}");
+    assert_ne!(sign_lines, light_lines);
+
+    let (loaded, trace) = reload_lanelet2_traced(&map);
+    let all = loaded.regulatory_elements.all();
+    let elements: Vec<_> = all
+        .iter()
+        .filter_map(as_regulatory_element)
+        .filter(|element| element.attributes().read()["subtype"].value() == "traffic_sign")
+        .collect();
+    assert_eq!(elements.len(), 1);
+    let ref_lines: Vec<i64> = elements[0]
+        .parameters_for("ref_line")
+        .iter()
+        .filter_map(|parameter| match parameter {
+            RuleParameter::LineString(line) => Some(line.id()),
+            _ => None,
+        })
+        .collect();
+    assert!(!ref_lines.is_empty(), "the sign stops at a line");
+    let written: Vec<i64> = trace
+        .links_of(&IrRef::Object(sign_lines[0].clone()))
+        .filter_map(|link| link.local.strip_prefix("linestring:")?.parse().ok())
+        .collect();
+    assert_eq!(ref_lines, written, "the sign's own line");
+}

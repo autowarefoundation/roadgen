@@ -498,3 +498,80 @@ fn a_stop_sign_at_the_start_of_its_connector_stops_at_the_mouth() {
     assert!(!document.contains("signalReference"));
     assert_drawn_at_road_1s_mouth(&document);
 }
+
+/// A stop sign on its approach road, in the first of the road's two sections and
+/// with no line: the line is drawn where the lane reaches the junction, at the
+/// road's end, not at the end of the section the sign stands in.
+#[test]
+fn a_stop_sign_short_of_the_junction_stops_at_the_road_end() {
+    let mut document = without_the_painted_line(STOP_SIGNED);
+    // Road 1 in two sections, its driving lane linked across them.
+    document = document.replacen(
+        r#"      <laneSection s="0.0">
+        <center><lane id="0" type="none" level="false"/></center>
+        <right>
+          <lane id="-1" type="driving" level="false"><width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/></lane>
+          <lane id="-2" type="sidewalk" level="false"><width sOffset="0.0" a="2.0" b="0.0" c="0.0" d="0.0"/></lane>
+        </right>
+      </laneSection>
+    </lanes>
+  </road>"#,
+        r#"      <laneSection s="0.0">
+        <center><lane id="0" type="none" level="false"/></center>
+        <right>
+          <lane id="-1" type="driving" level="false"><link><successor id="-1"/></link><width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/></lane>
+          <lane id="-2" type="sidewalk" level="false"><link><successor id="-2"/></link><width sOffset="0.0" a="2.0" b="0.0" c="0.0" d="0.0"/></lane>
+        </right>
+      </laneSection>
+      <laneSection s="50.0">
+        <center><lane id="0" type="none" level="false"/></center>
+        <right>
+          <lane id="-1" type="driving" level="false"><link><predecessor id="-1"/></link><width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/></lane>
+          <lane id="-2" type="sidewalk" level="false"><link><predecessor id="-2"/></link><width sOffset="0.0" a="2.0" b="0.0" c="0.0" d="0.0"/></lane>
+        </right>
+      </laneSection>
+    </lanes>
+    <signals>
+      <signal s="10.0" t="-4.5" id="71" name="Sign_Stop_Early" dynamic="no" orientation="+" zOffset="0.0" type="206" subtype="-1" country="DE" height="0.8">
+        <validity fromLane="-1" toLane="-1"/>
+      </signal>
+    </signals>
+  </road>"#,
+        1,
+    );
+    // Not the post's sign, and no references to it.
+    let post = document.find(r#"<signal s="9.0""#).unwrap();
+    let post_end = document[post..].find("</signal>").unwrap() + post + "</signal>".len();
+    document.replace_range(post..post_end, "");
+    document = document.replace(
+        r#"<signalReference s="0.0" t="0.0" id="70" orientation="+"><validity fromLane="-1" toLane="-1"/></signalReference>"#,
+        "",
+    );
+    assert!(document.contains(r#"<laneSection s="50.0">"#));
+
+    let map = from_xml(&document)
+        .expect("the document reads")
+        .map
+        .validate()
+        .unwrap_or_else(|error| panic!("{error}"));
+    let lines: Vec<_> = map
+        .objects
+        .iter()
+        .filter(|object| object.kind == MapObjectKind::StopLine)
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let ObjectGeometry::Line(curve) = &lines[0].geometry else {
+        panic!("a stop line is a line");
+    };
+    for point in [curve.start_point(), curve.end_point()] {
+        assert!((point.x - 100.0).abs() < 1e-6, "at road 1's end: {point:?}");
+    }
+    let last_section = map
+        .lanes_of(&RoadId::new("1"))
+        .into_iter()
+        .find(|lane| lane.lane_type == LaneType::Driving && lane.section == 1)
+        .expect("road 1's driving lane in its second section")
+        .id
+        .clone();
+    assert_eq!(lines[0].lanes, vec![last_section]);
+}

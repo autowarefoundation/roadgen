@@ -374,9 +374,11 @@ fn read_controllers(
 /// doubt: the sign is about the junction its lanes enter, and traffic stops where
 /// it enters. So, as for a traffic light (`read_controllers`), each mouth the
 /// sign's lanes enter by stops at the document's lines across it, else at a light's
-/// line the reader drew there, else at one the reader draws across the mouth
-/// (`mouth_line`). A sign that names the lanes inside a junction — CARLA's do — is
-/// about the approaches that feed them. The sign itself keeps the lanes it names
+/// line the reader drew there where that crosses the sign's lanes, else at one the
+/// reader draws across the mouth (`mouth_line`) over the lanes left. A sign that
+/// names the lanes inside a junction — CARLA's do — is about the approaches that
+/// feed them; one on its approach road, in a section short of the junction, is
+/// about the lanes those become in the road's last section, where they enter it. The sign itself keeps the lanes it names
 /// (see `read_signal`); only the line is added, over the approaches that stop at
 /// it, which is where the Lanelet2 export looks for a stop sign's line.
 ///
@@ -422,7 +424,10 @@ fn read_stop_sign_lines(
                 Vec::new()
             };
             if feeding.is_empty() {
-                push_unique(&mut approaches, lane);
+                // A sign standing on its approach road may be in a section short of
+                // the junction: the line is where the lane, section by section,
+                // reaches the road's end.
+                push_unique(&mut approaches, reader.at_road_end(&lane));
             }
             for approach in feeding {
                 push_unique(&mut approaches, approach);
@@ -432,9 +437,22 @@ fn read_stop_sign_lines(
             let Some(mouth) = mouth else {
                 continue;
             };
-            if !reader.stop_lines_across(stop_lines, &lanes).is_empty()
-                || drawn.iter().any(|(held, _)| held == &mouth)
-            {
+            if !reader.stop_lines_across(stop_lines, &lanes).is_empty() {
+                continue;
+            }
+            // A light's line at this mouth crosses the lanes its light stops, which
+            // need not be the sign's: the sign's other lanes get a line of their own.
+            let crossed: Vec<LaneId> = drawn
+                .iter()
+                .filter(|(held, _)| held == &mouth)
+                .filter_map(|(_, line)| reader.map.objects.get(line))
+                .flat_map(|line| line.lanes.iter().cloned())
+                .collect();
+            let lanes: Vec<LaneId> = lanes
+                .into_iter()
+                .filter(|lane| !crossed.contains(lane))
+                .collect();
+            if lanes.is_empty() {
                 continue;
             }
             let index = match at_mouth.iter().position(|(held, _, _)| held == &mouth) {
@@ -1167,6 +1185,31 @@ impl Reader<'_> {
             .get(lane)
             .and_then(|entry| self.map.roads.get(&entry.road))
             .and_then(|road| road.junction.as_ref())
+    }
+
+    /// The lane `lane` continues as in its road's last section: followed along
+    /// the connections that stay on its road, as far as they go. A road of one
+    /// section, or a lane there already, is itself.
+    fn at_road_end(&self, lane: &LaneId) -> LaneId {
+        let Some(road) = self.map.lanes.get(lane).map(|lane| lane.road.clone()) else {
+            return lane.clone();
+        };
+        let mut at = lane.clone();
+        let mut seen: Vec<LaneId> = vec![at.clone()];
+        while let Some(next) = self.map.connections.iter().find_map(|connection| {
+            (connection.from.lane == at
+                && !seen.contains(&connection.to.lane)
+                && self
+                    .map
+                    .lanes
+                    .get(&connection.to.lane)
+                    .is_some_and(|next| next.road == road))
+            .then(|| connection.to.lane.clone())
+        }) {
+            seen.push(next.clone());
+            at = next;
+        }
+        at
     }
 
     /// Whether `lane` is a lane of a junction's connecting road.
