@@ -296,7 +296,7 @@ carry identifiers, not state: there is one model of the map and it is in Rust.
 | `export_carla(directory, name=, package=, buildings=, use_carla_materials=, kerb_height=, verge_width=, ground_extent=, furniture=, carla_root=, engine=, sun_altitude=, sun_azimuth=)` | write a CARLA UE5 package and the script that imports it; returns what was written and what each mesh will be tagged |
 | `export_pointcloud_map(directory, name=, buildings=, kerb_height=, verge_width=, ground_extent=, spacing=, cell_size=)` | write Autoware's point-cloud map of the surface a CARLA package is built of: `pointcloud_map/*.pcd` and `pointcloud_map_metadata.yaml`, in the Lanelet2 map's frame |
 | `fetch_textures(package, overwrite=, resolution=)` | download the Poly Haven textures a written package asks for |
-| `carla_sky(carla_root, package, map_name, engine=, sun_altitude=, sun_azimuth=)` | after `Import.py`: give the imported level a daylight sky, with the editor's own scripting |
+| `carla_sky(carla_root, package, map_name, engine=, sun_altitude=, sun_azimuth=, weather=)` | after `Import.py`: give the imported level a sky, with the editor's own scripting: CARLA's weather-driven `BP_Carla_Sky` on 1.0 and later, a plain daylight before |
 | `carla_furniture(carla_root, package, map_name, engine=, manifest=)` | after `Import.py`: stand the package's traffic lights, signs and props town in the level, and make CARLA adopt the lights and signs |
 | `carla_water(carla_root, package, map_name, engine=, descriptor=, flowing=, still=)` | after `Import.py`: put the Unreal materials the descriptor names in the water's slots — `M_Water_Flowing` on rivers, whose UVs run downstream for a panning normal map, and `M_Water_Still` on lakes and ponds |
 | `carla_pack_level(carla_root, package, map_name, pack, engine=)` | after `Import.py`: save the imported level into a CARLA content pack at `/<pack>/Maps/<map>`, the one place in a pack CARLA serves a map's navigation and Traffic Manager files from, and register it with `carla-pack`, sidecars and all |
@@ -2041,25 +2041,36 @@ presets emit; a kind the grammar made up is built like a house.
 CARLA's importer builds every map on its `BaseMap`, and in the UE5 branch that level
 has a sun, a sky light and nothing for either to light: no atmosphere, no fog, no
 exposure. A map imported through `Import.py` renders its surfaces and, above them,
-black. CARLA's towns get their sky from a `BP_Carla_Sky` actor the weather system
-drives — but that actor is not in the `BaseMap`, and dropping one into an imported
-level does not give it the daylight the towns have, because those are lit by per-map
-weather sublevels with baked lighting (`Town10HD_Opt/Weathers/T10HD_Day`) that an
-imported map has not got.
+black.
 
 ```python
 roadgen.carla_sky("/opt/carla", "Town01Package", "Town01")   # after Import.py
 ```
 
-runs the editor once more, on the level `Import.py` made, and gives it a plain
-Unreal daylight: a sky atmosphere and height fog, a physical sun of 75 000 lux in
-place of `BaseMap`'s dim one, a sky light that captures the sky it now has, and an
-unbound post-process volume that turns auto exposure on — the project leaves it off,
-and without it a physical sun is a white frame. Running it twice changes nothing.
-`python -m roadgen sky …` is the same thing from a shell. What it does not do is
-hook the sky into `set_weather()`, which will store its parameters and move nothing:
-the only sky that API knows how to move is the one the towns have. The sun's position
-is an argument here instead.
+runs the editor once more, on the level `Import.py` made, and gives it a sky. Which
+one depends on the CARLA it is run against (the Carla plugin's version):
+
+- **CARLA 1.0 and later**: the weather lights a level by itself, through one
+  `BP_Carla_Sky` rig — sun, moon, sky light, atmosphere, clouds, fog and exposure — and
+  CARLA spawns that rig in any level that has none. So this places the rig in the
+  level and takes out every other `DirectionalLight`, `SkyLight`, `SkyAtmosphere`,
+  `ExponentialHeightFog`, `VolumetricCloud` and `PostProcessVolume`, `BaseMap`'s
+  included: the weather moves none of those, and a sun left in the level lights the
+  road through the night. `set_weather(sun_altitude_angle=-30)` then gives a dark sky
+  and road, in which a vehicle's headlights show.
+- **Before 1.0**: the towns' daylight came from per-map weather sublevels with baked
+  lighting (`Town10HD_Opt/Weathers/T10HD_Day`) an imported map has not got, and a rig
+  dropped into it stays dark. So this gives a plain Unreal daylight: a sky atmosphere
+  and height fog, a physical sun of 75 000 lux in place of `BaseMap`'s dim one, a sky
+  light that captures the sky it now has, and an unbound post-process volume that
+  turns auto exposure on — the project leaves it off, and without it a physical sun is
+  a white frame. `set_weather()` stores its parameters and moves nothing; the sun's
+  position is an argument here instead.
+
+`weather=True`/`False` (`--weather`/`--daylight` on `python -m roadgen sky …`) picks
+one whatever the version. Running it twice changes nothing, and switching changes
+the whole sky: daylight over a level that has the weather rig takes the rig out,
+with the sun it hangs off itself, before it lights the level.
 
 ### Traffic lights and signs, which CARLA would otherwise put in the road
 

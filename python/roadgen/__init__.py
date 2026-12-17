@@ -81,7 +81,8 @@ importing one is `m.carla_warnings()`. The textures are listed rather than shipp
 
 CARLA's importer builds the map on a level with no sky. After `Import.py` has run,
 `roadgen.carla_sky(carla_root, package, name)` opens the level it made and gives it
-one — a sun, an atmosphere and exposure — using the editor's own scripting.
+one using the editor's own scripting: on CARLA 1.0 and later the `BP_Carla_Sky` rig
+CARLA's weather drives (so `set_weather()` makes night), before that a plain daylight.
 
 The traffic lights and signs are built to the road — a pole on the pavement, an arm
 long enough to reach over the lanes it governs — and written as props, which
@@ -133,7 +134,7 @@ from ._roadgen import (
 from .furniture import CarlaFurnitureError, carla_furniture
 from .pack_assets import CarlaPackAssetsError, carla_pack_assets
 from .pack_level import CarlaPackLevelError, carla_pack_level
-from .sky import CarlaSkyError, carla_sky
+from .sky import CarlaSkyError, carla_sky, carla_weather_drives_sky
 from .textures import TextureError, fetch_textures, texture_manifest
 from .water import CarlaWaterError, carla_water
 
@@ -162,6 +163,7 @@ __all__ = [
     "carla_pack_level",
     "CarlaPackLevelError",
     "carla_sky",
+    "carla_weather_drives_sky",
     "CarlaSkyError",
     "carla_water",
     "CarlaWaterError",

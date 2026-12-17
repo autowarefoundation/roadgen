@@ -2273,6 +2273,64 @@ def test_carla_sky_checks_the_checkout_before_running_anything(tmp_path):
         roadgen.carla_sky(str(tmp_path / "not-carla"), "Pkg", "Town", engine=str(engine))
 
 
+def _carla_checkout(root, version):
+    plugin = root / "Unreal" / "CarlaUnreal" / "Plugins" / "Carla"
+    plugin.mkdir(parents=True)
+    (plugin / "Carla.uplugin").write_text(json.dumps({"FileVersion": 3, "VersionName": version}))
+    return root
+
+
+@pytest.mark.parametrize(
+    "version, drives",
+    [("1.0", True), ("1.2.3", True), ("2.0", True), ("0.10.0", False), ("0.9.15", False), ("", False)],
+)
+def test_carla_weather_drives_the_sky_from_carla_1_0(tmp_path, version, drives):
+    assert roadgen.carla_weather_drives_sky(str(_carla_checkout(tmp_path, version))) is drives
+
+
+def test_carla_weather_drives_no_sky_in_a_checkout_without_the_plugin(tmp_path):
+    assert roadgen.carla_weather_drives_sky(str(tmp_path)) is False
+
+
+def _fake_editor(monkeypatch):
+    import roadgen.sky
+
+    seen = {}
+
+    def run(editor, uproject, script, environment, log=None, arguments=()):
+        seen.update(environment)
+        return ["LogPython: Warning: roadgen-sky: saved True", "Python script executed successfully"], 0, True
+
+    monkeypatch.setattr(roadgen.sky, "run_editor_script", run)
+    monkeypatch.setattr(roadgen.sky, "editor_paths", lambda carla, engine, error: ("editor", "uproject"))
+    return seen
+
+
+@pytest.mark.parametrize("version, sky", [("1.0", "weather"), ("0.10.0", "daylight")])
+def test_carla_sky_picks_the_weather_rig_by_the_carla_version(tmp_path, monkeypatch, version, sky):
+    seen = _fake_editor(monkeypatch)
+    roadgen.carla_sky(str(_carla_checkout(tmp_path, version)), "Pkg", "Town", engine="engine")
+    assert seen["ROADGEN_SKY"] == sky
+    assert seen["ROADGEN_LEVEL"] == "/Game/Pkg/Maps/Town/Town"
+
+
+@pytest.mark.parametrize("weather, sky", [(True, "weather"), (False, "daylight")])
+def test_carla_sky_takes_the_sky_it_is_told(tmp_path, monkeypatch, weather, sky):
+    seen = _fake_editor(monkeypatch)
+    roadgen.carla_sky(str(_carla_checkout(tmp_path, "0.10.0" if weather else "1.0")), "Pkg", "Town", engine="engine", weather=weather)
+    assert seen["ROADGEN_SKY"] == sky
+
+
+def test_the_weather_sky_takes_out_every_light_the_weather_does_not_move():
+    import roadgen.sky
+
+    with open(roadgen.sky.EDITOR_SCRIPT, encoding="utf-8") as file:
+        text = file.read()
+    assert "/Game/Carla/Blueprints/LevelDesign/BP_Carla_Sky" in text
+    for name in ("DirectionalLight", "SkyLight", "SkyAtmosphere", "ExponentialHeightFog", "PostProcessVolume"):
+        assert '"%s"' % name in text
+
+
 def test_carla_water_reads_the_descriptors_slots_and_takes_overrides(tmp_path):
     import roadgen.water
 
@@ -2333,7 +2391,7 @@ def test_the_editor_side_sky_script_ships_with_the_package():
     with open(roadgen.sky.EDITOR_SCRIPT, encoding="utf-8") as file:
         text = file.read()
     # It reads the level and the sun from the environment the caller sets up.
-    for name in ("ROADGEN_LEVEL", "ROADGEN_SUN_ALTITUDE", "ROADGEN_SUN_AZIMUTH"):
+    for name in ("ROADGEN_LEVEL", "ROADGEN_SKY", "ROADGEN_SUN_ALTITUDE", "ROADGEN_SUN_AZIMUTH"):
         assert name in text
 
 
@@ -2537,3 +2595,108 @@ def test_a_mine_and_a_town_share_their_buildings_and_their_land():
     assert kinds == {"road_edge"}
     t.generate_land(False)
     assert t.tin_surface_ids() == []
+
+
+class _FakeActor:
+    def __init__(self, cls_name, label=None, parent=None):
+        self.cls_name = cls_name
+        self.label = label or cls_name
+        self.parent = parent
+        self.destroyed = False
+
+    def get_class(self):
+        name = self.cls_name
+        return type("Cls", (), {"get_name": staticmethod(lambda: name)})()
+
+    def get_attach_parent_actor(self):
+        return self.parent
+
+    def get_actor_label(self):
+        return self.label
+
+    def get_component_by_class(self, cls):
+        return _FakeSettings()
+
+    def get_components_by_class(self, cls):
+        return []
+
+    def set_actor_rotation(self, *args):
+        pass
+
+    def set_editor_property(self, *args):
+        pass
+
+    def get_editor_property(self, name):
+        return _FakeSettings()
+
+
+class _FakeSettings:
+    def set_editor_property(self, *args):
+        pass
+
+    def set_world_rotation(self, *args):
+        pass
+
+
+def _run_sky_script(monkeypatch, sky, level_actors):
+    """Run the editor script against a fake `unreal` holding *level_actors*;
+    return (the actors left in the level, the ones it spawned)."""
+    import runpy
+    import types
+
+    import roadgen.sky
+
+    spawned, destroyed = [], []
+
+    class Subsystem:
+        def get_all_level_actors(self):
+            return list(level_actors)
+
+        def spawn_actor_from_class(self, cls, *args):
+            actor = _FakeActor(cls.__name__)
+            spawned.append(actor)
+            return actor
+
+        def destroy_actor(self, actor):
+            actor.destroyed = True
+            destroyed.append(actor)
+
+    fake = types.ModuleType("unreal")
+    for name in ("SkyAtmosphere", "ExponentialHeightFog", "DirectionalLight", "SkyLight",
+                 "PostProcessVolume", "DirectionalLightComponent", "SkyLightComponent",
+                 "EditorActorSubsystem"):
+        setattr(fake, name, type(name, (), {}))
+    fake.log_warning = lambda message: None
+    fake.get_editor_subsystem = lambda cls: Subsystem()
+    fake.EditorLoadingAndSavingUtils = types.SimpleNamespace(
+        load_map=lambda level: None, save_current_level=lambda: True)
+    fake.EditorAssetLibrary = types.SimpleNamespace(
+        does_asset_exist=lambda path: True,
+        load_blueprint_class=lambda path: type("BP_Carla_Sky_C", (), {"get_name": staticmethod(lambda: "BP_Carla_Sky_C")}))
+    fake.Vector = fake.Rotator = lambda *a, **k: None
+    fake.ComponentMobility = types.SimpleNamespace(MOVABLE=1)
+    fake.SkyLightSourceType = types.SimpleNamespace(SLS_CAPTURED_SCENE=1)
+    fake.AutoExposureMethod = types.SimpleNamespace(AEM_HISTOGRAM=1)
+    monkeypatch.setitem(sys.modules, "unreal", fake)
+    monkeypatch.setenv("ROADGEN_LEVEL", "/Game/Pkg/Maps/Town/Town")
+    monkeypatch.setenv("ROADGEN_SKY", sky)
+    runpy.run_path(roadgen.sky.EDITOR_SCRIPT)
+    return [a for a in level_actors if not a.destroyed], spawned
+
+
+def test_daylight_over_a_weather_sky_takes_the_rig_out(monkeypatch):
+    rig = _FakeActor("BP_Carla_Sky_C", "BP_Carla_Sky")
+    rig_sun = _FakeActor("DirectionalLight", "RigSun", parent=rig)
+    level = [rig, rig_sun, _FakeActor("StaticMeshActor", "Road")]
+    left, spawned = _run_sky_script(monkeypatch, "daylight", level)
+    assert rig.destroyed and rig_sun.destroyed
+    assert [a.label for a in left] == ["Road"]
+    # The daylight's own sun is a new one, not the rig's.
+    assert "DirectionalLight" in [a.cls_name for a in spawned]
+
+
+def test_daylight_keeps_a_sun_of_the_level_s_own(monkeypatch):
+    sun = _FakeActor("DirectionalLight", "BaseSun")
+    left, spawned = _run_sky_script(monkeypatch, "daylight", [sun])
+    assert left == [sun]
+    assert "DirectionalLight" not in [a.cls_name for a in spawned]
