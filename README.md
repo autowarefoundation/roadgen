@@ -3245,45 +3245,56 @@ is a required check on `main`, so a PR cannot be merged until it says how far it
 moves the version; there is no label for "not at all", because a change that is not
 worth a patch release is not worth merging. When a PR lands on `main`, the
 [release workflow](.github/workflows/release.yml) looks at every commit since the
-last release, bumps the version by the highest level any of their PRs asked for (a
-patch for a commit no labelled PR accounts for), commits `chore(release): vX.Y.Z`,
-tags it, writes a GitHub release with generated notes, runs the tests again on the
+last release, bumps the highest release tag by the highest level any of their PRs
+asked for (a patch for a commit no labelled PR accounts for), creates the tag
+`vX.Y.Z` on the tip of `main` together with a GitHub release with generated notes, runs the tests again on the
 tagged commit, builds the wheels and the sdist, and publishes them to PyPI. Releases
 run one at a time, so two PRs that land together become one release rather than a
 race.
 
-The version lives in three files that have to agree — `pyproject.toml`, the
-`[workspace.package]` in `Cargo.toml` (which is what `roadgen.__version__` reports)
-and `Cargo.lock` — and `tools/bump_version.py` is the only thing that should edit
-them:
+A release is a tag and nothing else: no commit is pushed to `main`, so the release
+needs no exception to the label check that protects it. The version lives in three
+files that have to agree — `pyproject.toml`, the `[workspace.package]` in
+`Cargo.toml` (which is what `roadgen.__version__` reports) and `Cargo.lock` — and the
+release stamps the tag's version into all three in the checkout it builds from,
+without committing them. So the version in those files on `main` is the one they
+were last committed with; the latest release is the highest `v*` tag. Anything
+built from a commit that is not a release — the demo page, a dry run — is stamped
+with a development version instead, `X.Y.Z-dev.N`: the patch after the highest tag,
+with N commits since the last one (`X.Y.Z.devN` in `pyproject.toml`, PEP 440's
+spelling of the same thing). `tools/bump_version.py` is the only thing that should
+edit the three files:
 
 ```bash
-tools/bump_version.py patch      # 0.1.0 -> 0.1.1, printed to stdout
-tools/bump_version.py 0.4.2      # set exactly
+tools/bump_version.py 0.4.2                      # stamp a release version
+tools/bump_version.py 0.4.3-dev.7                # stamp a development version
+tools/bump_version.py --next minor --from 0.4.2  # print 0.5.0, write nothing
+tools/bump_version.py --dev                      # print the development version of HEAD
 ```
 
 Two other ways in. Pushing a `vX.Y.Z` tag by hand builds and publishes that commit
-directly — which is how the first release goes out at the version the files already
-carry, and how a hotfix does — and it fails unless the tag is the version in the
-files. Running the workflow by hand (`workflow_dispatch`) builds the wheels and the
-sdist as artifacts and publishes nothing, for looking at a release before making it.
+directly at the version the tag names — which is how a hotfix goes out. It has to be
+the highest `vX.Y.Z` tag: the auto-release counts from the highest tag, so a lower
+one (a backport to an older line) is refused rather than published. Running the
+workflow by hand (`workflow_dispatch`) builds the wheels and the sdist as artifacts,
+at a development version, and publishes nothing, for looking at a release before
+making it.
 
 PyPI is reached through [Trusted Publishing](https://docs.pypi.org/trusted-publishers/),
-so there is no token in the repository's secrets. It is set up once on PyPI's side:
-*Publishing → Add a new pending publisher* with owner `hakuturu583`, repository
-`hdmap_generator`, workflow `release.yml` and environment `pypi`, and a `pypi`
-environment on the repository (Settings → Environments). Until that exists the
-publish step fails and the wheels are still there as workflow artifacts — nothing
-reaches PyPI without a deliberate step outside this repository.
+so there is no token in the repository's secrets. It is set up on PyPI's side: a
+trusted publisher on the project with owner `autowarefoundation`, repository
+`roadgen`, workflow `release.yml` and environment `pypi`, and a `pypi` environment
+on the repository (Settings → Environments). The repository used to be
+`hakuturu583/hdmap_generator`, and a publisher registered under that name does not
+match runs from this one, so it has to be re-pointed by a maintainer of the PyPI
+project. Until that is done the publish step fails and the wheels are still there as
+workflow artifacts — nothing reaches PyPI without a deliberate step outside this
+repository.
 
-The release commit is pushed to `main` by the workflow itself, and `main` requires
-the label check on every update. A repository owned by a user cannot let the
-Actions app bypass a ruleset — only a repository role can — so the push is made
-with `RELEASE_TOKEN`, a fine-grained personal access token of the owner
-(*Settings → Developer settings → Fine-grained tokens*, this repository only,
-*Contents: read and write*) stored as a repository secret of that name; the owner
-is an admin, and the ruleset lets admins bypass it. Without the secret the release
-job stops and says so before anything is pushed.
+The tag is created through the Releases API with the workflow's own
+`GITHUB_TOKEN`. The ruleset on `main` covers the branch, not tags, so nothing has to
+bypass it — which is the point: letting the release through would take an
+organisation-level ruleset change and keep a bot writing to the protected branch.
 
 ## Licence
 

@@ -1,0 +1,31 @@
+# Stamps a version into pyproject.toml, Cargo.toml and Cargo.lock of the checkout,
+# without committing it. The release tag is the version: main does not carry it, so
+# every job that builds or tests something with a version in it stamps one first.
+#
+# With no `version`, a development version is derived from the tags
+# (tools/bump_version.py --dev), which needs the checkout's full history
+# (`fetch-depth: 0`).
+name: stamp the version
+description: Stamp a release or development version into the three version files
+inputs:
+  version:
+    description: X.Y.Z or X.Y.Z-dev.N; empty for the development version of HEAD
+    required: false
+    default: ""
+outputs:
+  version:
+    description: The version stamped
+    value: ${{ steps.stamp.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - id: stamp
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        version=${VERSION:-$(python3 tools/bump_version.py --dev)}
+        python3 tools/bump_version.py "$version"
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+        echo "Stamped $version"

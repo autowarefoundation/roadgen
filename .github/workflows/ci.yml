@@ -31,9 +31,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends sumo
-      # The version is in three files and the release workflow refuses to publish
-      # unless they agree; better to hear about a lock file that lags here than on
-      # release day.
+      # The version is in three files. The release workflow stamps the tag's version
+      # into all three at build time, but every `--locked` build here relies on them
+      # agreeing on main too, so a lock file that lags is caught here.
       - name: The version files agree
         if: matrix.os == 'ubuntu-latest'
         run: |
