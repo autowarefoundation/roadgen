@@ -27,7 +27,7 @@ use roadgen_core::semantics::{
 };
 use roadgen_core::topology::{Direction, LaneEnd, LateralSide, RoadEnd};
 use roadgen_core::units::{GeoOrigin, PositiveWidth, SpeedLimit};
-use roadgen_core::validation::{UnvalidatedMap, ValidatedMap};
+use roadgen_core::validation::{UnvalidatedMap, ValidatedMap, ValidationConfig};
 
 use roadgen_buildings::Rules as BuildingRules;
 use roadgen_carla::environment::{self, HeapSpec, PadSpec, PitSpec, RampSpec};
@@ -659,6 +659,7 @@ impl PyMap {
                 PyValueError::new_err(format!("unknown traffic handedness {handedness:?}"))
             })?,
             sampling: SamplingConfig::new(sampling).map_err(value_error)?,
+            imported: false,
         };
         Ok(PyMap {
             source: Source::Built(Box::new(MapBuilder::new(metadata))),
@@ -1173,7 +1174,7 @@ impl PyMap {
     fn issues(&self) -> PyResult<Vec<String>> {
         let unvalidated = self.build()?;
         Ok(unvalidated
-            .issues(Default::default())
+            .issues(ValidationConfig::for_map(unvalidated.as_map()))
             .into_iter()
             .map(|issue| issue.to_string())
             .collect())
@@ -3625,7 +3626,10 @@ fn light_cycle_arg(
 /// or not understood, with `projection` naming which of the map's projections it
 /// is in.
 ///
-/// `Map.read_warnings()` says what the file stated that the map could not keep.
+/// `Map.read_warnings()` says what the file stated that the map could not keep,
+/// including each link it dropped because the lanes it joins do not meet or do not
+/// exist. The map is validated to the file's precision, a centimetre, not the
+/// millimetre a generated map is held to.
 #[pyfunction]
 #[pyo3(name = "read_opendrive")]
 #[pyo3(signature = (path, sampling = 2.0, origin = None, projection = "local_cartesian"))]
@@ -3657,14 +3661,16 @@ fn read_opendrive(
 
 /// Reads the IR document at `path` — the one `Map.export_proto` wrote, or one
 /// any other program wrote to the same schema — as the map it describes. What
-/// comes back exports like any other map and cannot be added to.
+/// comes back exports like any other map and cannot be added to. A map first read
+/// from OpenDRIVE is validated as it was then, to the file's precision.
 #[pyfunction]
 #[pyo3(name = "read_proto")]
 fn read_proto(path: PathBuf) -> PyResult<PyMap> {
     let map = roadgen_proto::read(&path).map_err(value_error)?;
     let mut trace = roadgen_core::trace::Trace::imported(roadgen_proto::TRACE_FORMAT);
     trace.files.push(path);
-    // Nothing to note: the document is the IR, and nothing was approximated.
+    // Nothing to note: the document is the IR, and nothing was approximated. It is
+    // held to the checks the map it was written from was, which the IR records.
     Ok(PyMap::from_read(map, Vec::new(), trace))
 }
 

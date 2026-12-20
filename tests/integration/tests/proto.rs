@@ -9,7 +9,7 @@
 use std::sync::LazyLock;
 
 use roadgen_core::map::TrafficHandedness;
-use roadgen_core::validation::ValidatedMap;
+use roadgen_core::validation::{ValidatedMap, ValidationConfig};
 use roadgen_integration_tests::{highway, mine, scenarios};
 use roadgen_proto::{v1, WriteOptions};
 
@@ -114,6 +114,50 @@ fn a_map_read_from_opendrive_comes_back_as_it_was_read() {
         .validate()
         .unwrap();
     round_trip("read", &read);
+}
+
+#[test]
+fn a_map_read_from_a_file_is_validated_as_one_when_it_comes_back() {
+    // A ramp climbing 15 % over a bridge: steeper than any road the builder makes,
+    // which a file may draw, and a map read from one keeps.
+    let xml = r#"<?xml version="1.0" standalone="yes"?>
+<OpenDRIVE>
+  <header revMajor="1" revMinor="7" name="ramp" version="1.00" north="0" south="0" east="0" west="0"/>
+  <road name="" length="100.0" id="1" junction="-1">
+    <planView>
+      <geometry s="0.0" x="0.0" y="0.0" hdg="0.0" length="100.0"><line/></geometry>
+    </planView>
+    <elevationProfile>
+      <elevation s="0.0" a="0.0" b="0.15" c="0.0" d="0.0"/>
+    </elevationProfile>
+    <lanes>
+      <laneSection s="0.0">
+        <center><lane id="0" type="none" level="false"/></center>
+        <right>
+          <lane id="-1" type="driving" level="false">
+            <width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/>
+          </lane>
+        </right>
+      </laneSection>
+    </lanes>
+    <objects>
+      <bridge s="20.0" length="60.0" id="b1" name="ramp" type="concrete"/>
+    </objects>
+  </road>
+</OpenDRIVE>"#;
+    let read = roadgen_opendrive::from_xml(xml).unwrap().map;
+    assert!(read.as_map().metadata.imported);
+    let strict = read
+        .clone()
+        .validate_with(ValidationConfig::default())
+        .expect_err("15 % is steeper than a generated map may be");
+    assert!(
+        strict.to_string().contains("no road is that steep"),
+        "{strict}"
+    );
+    let read = read.validate().unwrap_or_else(|error| panic!("{error}"));
+    // Read back from the IR, the map is still one read from a file.
+    round_trip("steep", &read);
 }
 
 /// Every curve in a written document, outermost only, with where it was found.

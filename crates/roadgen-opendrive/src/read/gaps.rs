@@ -28,9 +28,10 @@ use std::collections::{HashMap, HashSet};
 use opendrive::core::OpenDrive;
 
 use roadgen_core::geometry::{Curve3, Point3, Polyline3, SamplingConfig, Vector3};
-use roadgen_core::id::RoadId;
-use roadgen_core::map::Map;
+use roadgen_core::id::{LaneId, RoadId};
+use roadgen_core::map::{Lane, Map};
 use roadgen_core::topology::{Direction, LaneEnd, RoadEnd, RoadLink, RoadLinkTarget};
+use roadgen_core::validation::{self, RoadLinkGaps, ValidationConfig};
 
 use super::geometry::{self, SNAP_TOLERANCE};
 use super::{links, Approximations, Names};
@@ -251,5 +252,126 @@ fn nudge(curve: &mut Curve3, end: LaneEnd, delta: Vector3, config: SamplingConfi
             true
         }
         _ => false,
+    }
+}
+
+/// Drops every movement whose lane ends still do not meet, and every road link
+/// whose roads do not, once the hairline gaps are closed: what is left is a map
+/// [`ValidationConfig::imported`] accepts, measured as validation measures it.
+///
+/// A document can link lanes that plainly do not continue into each other: a
+/// pavement twenty metres wide linked to one of two, a shoulder that jumps sideways
+/// between two lane sections, a driving lane that keeps its full width to the
+/// section's end and is linked to the lane beside it — a merge with no taper. The
+/// link says where the lane goes; the geometry says it cannot get there. Validation
+/// would refuse the whole map for it, so the link is dropped instead, the lane ends
+/// where the document draws it ending, and each is noted with the lanes and the gap.
+pub fn drop_unmet(
+    map: &mut Map,
+    lanes: &HashMap<(RoadId, usize, i64), LaneId>,
+    approximations: &mut Approximations,
+) {
+    let config = ValidationConfig::imported();
+    let tolerance = config.position_tolerance;
+
+    // Which lane of the document each IR lane is, built only once a link is dropped.
+    let mut names: Option<HashMap<&LaneId, (&RoadId, usize, i64)>> = None;
+    let mut describe = |lane: &Lane| {
+        let names = names.get_or_insert_with(|| {
+            lanes
+                .iter()
+                .map(|((road, section, number), lane)| (lane, (road, *section, *number)))
+                .collect()
+        });
+        match names.get(&lane.id) {
+            Some((road, section, number)) => format!(
+                "{} lane {number} of section {section} of road {}",
+                lane.lane_type.as_str(),
+                road.local_name()
+            ),
+            None => format!("{} lane {}", lane.lane_type.as_str(), lane.id),
+        }
+    };
+    let ir_lanes = &map.lanes;
+    map.connections.retain(|connection| {
+        let (Some(from), Some(to)) = (
+            ir_lanes.get(&connection.from.lane),
+            ir_lanes.get(&connection.to.lane),
+        ) else {
+            return true;
+        };
+        let (centres, boundaries) =
+            validation::connection_gap(from, connection.from.end, to, connection.to.end);
+        let gap = centres.max(boundaries);
+        if gap <= tolerance {
+            return true;
+        }
+        let within = connection
+            .junction
+            .as_ref()
+            .map(|junction| format!(" in junction {}", junction.local_name()))
+            .unwrap_or_default();
+        let linked = format!(
+            "{} is linked to {}{within}, but their ends are {gap:.3} m apart",
+            describe(from),
+            describe(to)
+        );
+        let note = if from.lane_type.is_drivable() && to.lane_type.is_drivable() {
+            format!(
+                "{linked}: the lane does not narrow into the one it is linked to, so the link \
+                 is dropped and the lane ends there"
+            )
+        } else {
+            let idle = if from.lane_type.is_drivable() {
+                to
+            } else {
+                from
+            };
+            format!(
+                "{linked}, so the link is dropped: no traffic follows a {} lane",
+                idle.lane_type.as_str()
+            )
+        };
+        approximations.note(note);
+        false
+    });
+
+    // A road link whose roads meet neither by their centre lanes nor by any lanes
+    // is one whose every movement has just been dropped, or never was. Each link is
+    // looked at from one of its ends.
+    let gaps = RoadLinkGaps::new(map, config);
+    let mut seen = HashSet::new();
+    let mut unlinked = Vec::new();
+    for road in map.roads.iter() {
+        for end in [RoadEnd::Start, RoadEnd::End] {
+            let Some(RoadLinkTarget::Road(other)) = road.link.at(end) else {
+                continue;
+            };
+            if seen.contains(&(&other.road, other.end, &road.id, end)) {
+                continue;
+            }
+            seen.insert((&road.id, end, &other.road, other.end));
+            let Some(gap) = gaps.gap(road, end) else {
+                continue;
+            };
+            if gap <= tolerance {
+                continue;
+            }
+            approximations.note(format!(
+                "the {} of road {} is linked to the {} of road {}, but neither their reference \
+                 lines nor their lanes meet there: {gap:.3} m apart, so the link is dropped",
+                end.as_str(),
+                road.id.local_name(),
+                other.end.as_str(),
+                other.road.local_name()
+            ));
+            unlinked.push((road.id.clone(), end));
+            unlinked.push((other.road.clone(), other.end));
+        }
+    }
+    for (road, end) in unlinked {
+        if let Some(road) = map.roads.get_mut(&road) {
+            road.link.clear(end);
+        }
     }
 }

@@ -101,6 +101,7 @@ fn metadata(metadata: &MapMetadata) -> v1::MapMetadata {
         sampling: Some(v1::SamplingConfig {
             max_segment_length: metadata.sampling.max_segment_length,
         }),
+        imported: metadata.imported,
     }
 }
 

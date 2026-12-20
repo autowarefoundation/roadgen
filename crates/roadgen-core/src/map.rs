@@ -139,6 +139,13 @@ pub struct MapMetadata {
     pub handedness: TrafficHandedness,
     /// How finely curves are turned into vertices when geometry is generated.
     pub sampling: SamplingConfig,
+    /// Whether the map was read from a document another tool wrote rather than
+    /// generated. Such a map is only as exact as that tool, so
+    /// [`UnvalidatedMap::validate`](crate::validation::UnvalidatedMap::validate)
+    /// holds it to [`ValidationConfig::imported`](crate::validation::ValidationConfig::imported)
+    /// rather than to the builder's own checks. It is kept with the map, so a map
+    /// written out as IR and read back is validated the same way.
+    pub imported: bool,
 }
 
 impl Default for MapMetadata {
@@ -149,6 +156,7 @@ impl Default for MapMetadata {
             projection: Projection::LocalCartesian,
             handedness: TrafficHandedness::RightHand,
             sampling: SamplingConfig::default(),
+            imported: false,
         }
     }
 }
@@ -241,6 +249,14 @@ impl Road {
     /// Length of the reference line's plan view, metres.
     pub fn horizontal_length(&self) -> Result<f64, GeometryError> {
         self.reference_line.horizontal_length()
+    }
+
+    /// The station of one end of the road: zero at its start, its length at its end.
+    pub fn station_at_end(&self, end: RoadEnd) -> Result<f64, GeometryError> {
+        match end {
+            RoadEnd::Start => Ok(0.0),
+            RoadEnd::End => self.horizontal_length(),
+        }
     }
 
     pub fn endpoint(&self, end: RoadEnd) -> Point3 {

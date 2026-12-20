@@ -226,6 +226,7 @@ fn metadata(message: &v1::MapMetadata) -> Result<MapMetadata> {
             v1::TrafficHandedness::Unspecified => return unspecified("handedness"),
         },
         sampling,
+        imported: message.imported,
     })
 }
 

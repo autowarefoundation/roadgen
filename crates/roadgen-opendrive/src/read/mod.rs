@@ -23,7 +23,28 @@
 //!
 //! What is an error is a document that cannot be read as a road network at all: a
 //! reference line with a gap in it too wide to close, a link to a road that is not
-//! there, a lane link to a lane the neighbour does not have.
+//! there.
+//!
+//! # What is dropped
+//!
+//! A document from another tool also states things that cannot all be true at
+//! once, and one of them is not worth losing the map over. A lane link that names
+//! a lane the neighbour does not have; a link between lanes whose ends do not meet
+//! — a pavement twenty metres wide linked to one of two, a shoulder that jumps
+//! sideways between two sections, a driving lane linked to the lane beside it with
+//! no taper between them; a road link whose roads meet by neither their reference
+//! lines nor their lanes: each is dropped, and noted with the road, the lane and the
+//! gap, so the lane ends where the document draws it ending.
+//!
+//! The map is marked as read from a file ([`MapMetadata::imported`]), so what is
+//! left is validated against
+//! [`ValidationConfig::imported`](roadgen_core::validation::ValidationConfig::imported),
+//! here and wherever the map goes as IR: positions to the file's precision
+//! ([`roadgen_core::validation::IMPORTED_POSITION_TOLERANCE`]) rather than the
+//! builder's, a road link met where any lanes a connection joins across it meet,
+//! and grades as the document draws them, a road on a structure steeper than
+//! [`roadgen_core::structure::STEEPEST`] noted rather than refused. A map roadgen
+//! generated is held to the builder's own checks, as before.
 //!
 //! # Identifiers
 //!
@@ -272,6 +293,7 @@ impl<'a> Reader<'a> {
         }
         links::connect(&mut self)?;
         gaps::close_lane_gaps(&mut self.map, &mut self.approximations);
+        gaps::drop_unmet(&mut self.map, &self.lanes, &mut self.approximations);
         furniture::read(&mut self)?;
         structures::read(&mut self)?;
         Ok(Imported {
@@ -459,11 +481,32 @@ impl<'a> Reader<'a> {
             .cloned()
             .ok_or_else(|| {
                 ImportError::Inconsistent(format!(
-                    "{} names lane {lane} of section {section} of {road}, which has no such \
-                     lane",
-                    referrer()
+                    "{} names lane {lane} of section {section} of road {}, which has no \
+                     such lane",
+                    referrer(),
+                    road.local_name()
                 ))
             })
+    }
+
+    /// The IR lane a link names, or `None` — noted, so the link is dropped rather
+    /// than the document refused — when the road has no such lane there. A
+    /// document that links a lane to one its neighbour does not have says nothing
+    /// about where that lane goes, which is no reason to lose every other road it
+    /// describes. `referrer` is only asked for when the lane is missing.
+    fn lane_named(
+        &mut self,
+        road: &RoadId,
+        section: usize,
+        lane: i64,
+        referrer: impl FnOnce() -> String,
+    ) -> Option<LaneId> {
+        let found = self.lane_at(road, section, lane, referrer);
+        if let Err(error) = &found {
+            self.approximations
+                .note(format!("{error}, so the link is dropped"));
+        }
+        found.ok()
     }
 
     /// The section of a road at one of its ends.
@@ -585,6 +628,7 @@ fn metadata(
         projection,
         handedness,
         sampling: options.sampling,
+        imported: true,
     }
 }
 

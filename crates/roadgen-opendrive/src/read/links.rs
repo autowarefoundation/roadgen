@@ -116,10 +116,16 @@ pub fn connect(reader: &mut Reader<'_>) -> Result<(), ImportError> {
                         continue;
                     };
                     for target in targets {
-                        let there =
-                            reader.lane_at(&other_road, other_section, target.id, || {
-                                format!("the link of lane {id} of road {}", road.id)
-                            })?;
+                        let Some(there) =
+                            reader.lane_named(&other_road, other_section, target.id, || {
+                                format!(
+                                    "the link of lane {id} of section {section} of road {}",
+                                    road.id
+                                )
+                            })
+                        else {
+                            continue;
+                        };
                         reader.record(
                             &mut seen,
                             (here.clone(), end.as_lane_end()),
@@ -164,8 +170,12 @@ pub fn connect(reader: &mut Reader<'_>) -> Result<(), ImportError> {
                 .expect("the road was found a moment ago");
             let referrer = || format!("connection {} of junction {}", connection.id, junction.id);
             for lane_link in &connection.lane_link {
-                let from = reader.lane_at(&incoming, incoming_section, lane_link.from, referrer)?;
-                let to = reader.lane_at(&connecting, connecting_section, lane_link.to, referrer)?;
+                let (Some(from), Some(to)) = (
+                    reader.lane_named(&incoming, incoming_section, lane_link.from, referrer),
+                    reader.lane_named(&connecting, connecting_section, lane_link.to, referrer),
+                ) else {
+                    continue;
+                };
                 reader.record(
                     &mut seen,
                     (from, incoming_end.as_lane_end()),

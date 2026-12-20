@@ -235,6 +235,14 @@ impl RoadLink {
             RoadEnd::End => self.successor = Some(target),
         }
     }
+
+    /// Unlinks one end: nothing lies beyond it any more.
+    pub fn clear(&mut self, end: RoadEnd) {
+        match end {
+            RoadEnd::Start => self.predecessor = None,
+            RoadEnd::End => self.successor = None,
+        }
+    }
 }
 
 /// The canonical truth about connectivity: traffic may pass from `from` to `to`.
