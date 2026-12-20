@@ -4,8 +4,9 @@ build-backend = "maturin"
 
 [project]
 name = "roadgen"
-# Bumped by tools/bump_version.py together with Cargo.toml and Cargo.lock; the
-# release workflow refuses to publish unless the three agree with the tag.
+# Kept in step with Cargo.toml and Cargo.lock by tools/bump_version.py. The release
+# workflow stamps the release tag's version into all three at build time without
+# committing it, so on main this is the version last committed, not the latest release.
 version = "0.47.2"
 description = "Generate 3D road networks and write them as OpenDRIVE, Autoware Lanelet2, OpenStreetMap, SUMO, CARLA, ClipGT, RDS-HQ and GPUDrive"
 readme = "README.md"

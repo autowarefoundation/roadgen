@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
-"""Bumps the release version in every place that has to agree on it.
+"""Sets the release version in every place that has to agree on it.
 
-The version lives in three files and the release workflow refuses to publish unless
-they match: `pyproject.toml` (what PyPI sees), `Cargo.toml`'s `[workspace.package]`
-(what every crate carries, and what `roadgen.__version__` reports), and `Cargo.lock`
-(one entry per workspace crate, which `cargo --locked` would otherwise reject).
-Editing them by hand is how they drift, so the auto-release job calls this instead.
+The version lives in three files: `pyproject.toml` (what PyPI sees), `Cargo.toml`'s
+`[workspace.package]` (what every crate carries, and what `roadgen.__version__`
+reports), and `Cargo.lock` (one entry per workspace crate, which `cargo --locked`
+would otherwise reject). Editing them by hand is how they drift, so the release
+workflow calls this instead.
 
-    tools/bump_version.py patch          # 0.1.0 -> 0.1.1
-    tools/bump_version.py minor          # 0.1.0 -> 0.2.0
-    tools/bump_version.py major          # 0.1.0 -> 1.0.0
-    tools/bump_version.py 0.4.2          # set exactly
+A release is a tag, not a commit: the release workflow works out the next version
+from the last `v*` tag, pushes the tag, and stamps that version into the three files
+of the checkout it builds from, without committing them. So the files on main keep
+whatever version they were last committed with.
 
-The single line printed to stdout is the new version, which the workflow reads back to
-form the tag. Nothing else is printed there, so it can be captured directly.
+    tools/bump_version.py 0.4.2                      # set exactly (the build jobs)
+    tools/bump_version.py patch                      # 0.1.0 -> 0.1.1, in the files
+    tools/bump_version.py minor                      # 0.1.0 -> 0.2.0
+    tools/bump_version.py major                      # 0.1.0 -> 1.0.0
+    tools/bump_version.py --next minor --from 0.4.2  # print 0.5.0, write nothing
+
+The single line printed to stdout is the new version. Nothing else is printed there,
+so it can be captured directly. With `--next` nothing is written; without `--from`
+the base is the version in pyproject.toml.
 """
 
 from __future__ import annotations
@@ -116,9 +123,23 @@ def set_cargo_lock(version: str) -> None:
 
 
 def main() -> None:
-    if len(sys.argv) != 2:
+    args = sys.argv[1:]
+    if args[:1] == ["--next"]:
+        if len(args) == 2:
+            base = current_version()
+        elif len(args) == 4 and args[2] == "--from":
+            base = args[3]
+            if not re.fullmatch(r"\d+\.\d+\.\d+", base):
+                raise SystemExit(f"expected an X.Y.Z version after --from, got {base!r}")
+        else:
+            raise SystemExit(__doc__)
+        if args[1] not in {"major", "minor", "patch"}:
+            raise SystemExit(f"expected major|minor|patch after --next, got {args[1]!r}")
+        print(next_version(base, args[1]))
+        return
+    if len(args) != 1:
         raise SystemExit(__doc__)
-    version = next_version(current_version(), sys.argv[1])
+    version = next_version(current_version(), args[0])
     set_pyproject(version)
     set_cargo_toml(version)
     set_cargo_lock(version)

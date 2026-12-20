@@ -7,10 +7,10 @@
 #                  exactly one `release:major|minor|patch` label -- release-label.yml
 #                  refuses to let one merge without -- and the `release` job bumps
 #                  the version by the highest level asked for by the PRs merged
-#                  since the last release, tags it `vX.Y.Z`, and the tag is built
-#                  and published -- all in this one run. A commit on main that no
-#                  labelled PR accounts for (a merge that bypassed the check, a
-#                  direct push) still counts for a patch: nothing lands on main
+#                  since the last release, tags the tip of main `vX.Y.Z`, and the tag
+#                  is built and published -- all in this one run. A commit on main
+#                  that no labelled PR accounts for (a merge that bypassed the check,
+#                  a direct push) still counts for a patch: nothing lands on main
 #                  without a version to find it under.
 #
 #                  "Since the last release" rather than "this PR" on purpose: runs
@@ -19,32 +19,38 @@
 #                  made good by whichever run goes next, because that one looks at
 #                  the same commits. Two PRs that land together become one release
 #                  rather than two, at the higher of their two levels.
-#   push a v* tag  a hand-cut tag (a hotfix, or the very first release at the version
-#                  the files already carry) is built and published directly; the
-#                  `release` job is skipped.
+#   push a v* tag  a hand-cut tag (a hotfix) is built and published directly, at the
+#                  version the tag names; the `release` job is skipped.
 #   workflow_dispatch   builds the wheels and sdist without tagging or publishing, to
 #                  eyeball a release before committing to it.
 #
-# The publish happens as a follow-up job here rather than in a separate `on: push:
-# tags` workflow *on purpose*: the auto-release tag is pushed with GITHUB_TOKEN, and a
-# token-pushed tag does not start new workflow runs. Keeping every path in one file
-# means one place to trust.
+# The tag is the version. Nothing is committed to main for a release: main is
+# protected by a ruleset that requires the release-label check on every update, and
+# a release that had to push a commit to it would need someone allowed to bypass
+# that ruleset. Instead the `release` job pushes only the tag -- the ruleset covers
+# branches, not tags -- and every job that builds or tests stamps the tag's version
+# into pyproject.toml, Cargo.toml and Cargo.lock (tools/bump_version.py X.Y.Z) in its
+# own checkout before it builds, so the wheels, the sdist and `roadgen.__version__`
+# carry it. The version in those files on main is therefore the one they were last
+# committed with, not the latest release; the latest release is the latest `v*` tag,
+# and that is where the `release` job reads it from.
+#
+# The tag is pushed with GITHUB_TOKEN, so no personal token is needed. A tag pushed
+# with GITHUB_TOKEN does not start new workflow runs, which is why the build and the
+# publish follow on as jobs in this same run rather than in a separate `on: push:
+# tags` workflow, and why every `v*` tag push that does start a run is a hand-cut one.
+# Keeping every path in one file means one place to trust.
 #
 # Authentication to PyPI is Trusted Publishing, so there is no API token in this
-# repository's secrets. That is configured once on PyPI's side -- Publishing -> add a
-# pending publisher with owner `hakuturu583`, repository `hdmap_generator`, workflow
-# `release.yml`, environment `pypi`. Until that exists the publish step fails and the
-# wheels are still available as artifacts, which is the right way round: nothing
-# reaches PyPI without a deliberate action outside this repository.
-#
-# The one secret is RELEASE_TOKEN: a fine-grained personal access token of the
-# repository's owner with `Contents: read and write`, used only to push the release
-# commit and tag. `main` requires the release-label check on every update, and on a
-# repository owned by a user GitHub does not let the Actions app bypass a ruleset --
-# only a repository role can. So the push is made as the owner, who is an admin and
-# does bypass it. A push made with a personal token starts workflow runs, unlike one
-# made with GITHUB_TOKEN, so the tag this job pushes starts a second run of this
-# file; `resolve` recognises an auto-cut tag and lets that run do nothing.
+# repository's secrets. That is configured on PyPI's side -- the project's
+# Publishing settings, a trusted publisher with owner `autowarefoundation`,
+# repository `roadgen`, workflow `release.yml`, environment `pypi` -- plus a `pypi`
+# environment on this repository. The repository used to live at
+# hakuturu583/hdmap_generator, and a publisher registered for that name does not
+# match runs from this one: it has to be re-pointed (a manual step on PyPI for a
+# maintainer of the project). Until it is, the publish step fails and the wheels are
+# still available as artifacts, which is the right way round: nothing reaches PyPI
+# without a deliberate action outside this repository.
 #
 # A version can never be replaced on PyPI, so the tests run again here rather than
 # trusting that CI was green on the same commit.
@@ -90,13 +96,6 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
-          # Checkout leaves GITHUB_TOKEN behind as an Authorization header in the
-          # local git config, and git sends that header in preference to the
-          # credentials in a URL. So the push below, for all it names RELEASE_TOKEN,
-          # went out as github-actions[bot] -- which cannot bypass the ruleset on
-          # `main` -- and was refused (GH013, the release-label check). Without the
-          # header it goes out as the token's owner, which is the point of it.
-          persist-credentials: false
 
       - name: read the release labels off the PRs merged since the last release
         id: pr
@@ -138,17 +137,24 @@ jobs:
             fi
           done
           echo "bump=${bump}" >> "$GITHUB_OUTPUT"
+          echo "last=${last}" >> "$GITHUB_OUTPUT"
           echo "Resolved bump level: ${bump}"
 
-      - name: bump pyproject, Cargo.toml and Cargo.lock together
+      # From the last release's tag, not from the files: nothing commits the version
+      # to main any more, so the files there lag behind the tags. Only a repository
+      # that has never been tagged starts from the version in the files.
+      - name: work out the next version from the last release tag
         if: steps.pr.outputs.bump != 'none'
         id: bump
+        env:
+          LAST: ${{ steps.pr.outputs.last }}
+          BUMP: ${{ steps.pr.outputs.bump }}
         run: |
           set -euo pipefail
-          next=$(python3 tools/bump_version.py "${{ steps.pr.outputs.bump }}")
+          next=$(python3 tools/bump_version.py --next "$BUMP" ${LAST:+--from "${LAST#v}"})
           echo "next=${next}" >> "$GITHUB_OUTPUT"
           echo "tag=v${next}" >> "$GITHUB_OUTPUT"
-          echo "Bumped to ${next} (${{ steps.pr.outputs.bump }})"
+          echo "${LAST:-(no tag)} -> v${next} (${BUMP})"
 
       - name: fail if the tag already exists
         if: steps.pr.outputs.bump != 'none'
@@ -158,26 +164,19 @@ jobs:
             exit 1
           fi
 
-      # One push for the commit and the tag together: either main gains the release
-      # commit *and* its tag, or neither, so a failure here leaves nothing half done
-      # for the next run to bump past.
-      - name: commit, tag and push
+      # The tag only, on the commit this run checked out. Tags are outside the ruleset
+      # on `main`, so GITHUB_TOKEN may push it, and no commit is made: the build jobs
+      # stamp the version from the tag.
+      - name: tag and push the tag
         if: steps.pr.outputs.bump != 'none'
         env:
-          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          TAG: ${{ steps.bump.outputs.tag }}
         run: |
           set -euo pipefail
-          if [ -z "$RELEASE_TOKEN" ]; then
-            echo "::error::RELEASE_TOKEN is not set: add a fine-grained personal access token with Contents: read and write as a repository secret named RELEASE_TOKEN (see the comment at the top of this file)"
-            exit 1
-          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add pyproject.toml Cargo.toml Cargo.lock
-          git commit -m "chore(release): ${{ steps.bump.outputs.tag }}"
-          git tag -a "${{ steps.bump.outputs.tag }}" -m "Release ${{ steps.bump.outputs.tag }}"
-          git push --atomic "https://x-access-token:${RELEASE_TOKEN}@github.com/${{ github.repository }}.git" \
-            "HEAD:main" "refs/tags/${{ steps.bump.outputs.tag }}"
+          git tag -a "$TAG" -m "Release $TAG"
+          git push origin "refs/tags/$TAG"
 
       - name: GitHub release with generated notes
         if: steps.pr.outputs.bump != 'none'
@@ -202,10 +201,6 @@ jobs:
       publish: ${{ steps.r.outputs.publish }}
       version: ${{ steps.r.outputs.version }}
     steps:
-      # Only a tag push needs to look at the commit, to tell a hand-cut tag from one
-      # this workflow cut a moment ago.
-      - uses: actions/checkout@v4
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
       - id: r
         env:
           EVENT: ${{ github.event_name }}
@@ -217,14 +212,10 @@ jobs:
           set -euo pipefail
           proceed=false; publish=false; ref="$REF_NAME"
           if [ "$EVENT" = "push" ] && [[ "$REF" == refs/tags/v* ]]; then
-            if git log -1 --format=%s HEAD | grep -q '^chore(release): '; then
-              # The tag the auto-release path pushed with the owner's token, whose
-              # own run is already building and publishing it.
-              echo "Tag $REF_NAME was cut by the release job; its run publishes it"
-            else
-              # A hand-cut tag: build and publish it.
-              proceed=true; publish=true; ref="$REF_NAME"
-            fi
+            # A hand-cut tag: build and publish it. The `release` job pushes its tags
+            # with GITHUB_TOKEN, which starts no run, so a tag push that gets here
+            # was made by a person.
+            proceed=true; publish=true; ref="$REF_NAME"
           elif [ "$EVENT" = "push" ] && [ "$REF" = "refs/heads/main" ]; then
             # The auto-release path: build and publish only if a tag was cut.
             if [ "$BUMP" != "none" ] && [ -n "$TAG" ]; then
@@ -269,8 +260,16 @@ jobs:
         with:
           python-version: "3.11"
 
+      # The tag is the version; the files on main may lag it. Not committed.
+      - name: stamp the tag's version into pyproject, Cargo.toml and Cargo.lock
+        if: needs.resolve.outputs.publish == 'true'
+        run: python3 tools/bump_version.py "$VERSION"
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+
       # `resolve` already stripped the `v`; stripping it again here would be a
-      # second implementation of the tag scheme in the same file.
+      # second implementation of the tag scheme in the same file. After the stamp
+      # this checks the stamp: that all three files, the lock file included, moved.
       - name: the version in the tag must be the version in the package
         if: needs.resolve.outputs.publish == 'true'
         run: |
@@ -324,6 +323,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve.outputs.ref }}
+      # The tag is the version; the files on main may lag it. Not committed.
+      - name: stamp the tag's version into pyproject, Cargo.toml and Cargo.lock
+        if: needs.resolve.outputs.publish == 'true'
+        run: python3 tools/bump_version.py "$VERSION"
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
       - uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
@@ -388,6 +393,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve.outputs.ref }}
+      # The tag is the version; the files on main may lag it. Not committed.
+      - name: stamp the tag's version into pyproject, Cargo.toml and Cargo.lock
+        if: needs.resolve.outputs.publish == 'true'
+        run: python3 tools/bump_version.py "$VERSION"
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
       - uses: PyO3/maturin-action@v1
         with:
           command: sdist
