@@ -23,7 +23,27 @@
 //!
 //! What is an error is a document that cannot be read as a road network at all: a
 //! reference line with a gap in it too wide to close, a link to a road that is not
-//! there, a lane link to a lane the neighbour does not have.
+//! there.
+//!
+//! # What is dropped
+//!
+//! A document from another tool also states things that cannot all be true at
+//! once, and one of them is not worth losing the map over. A lane link that names
+//! a lane the neighbour does not have; a link between lanes whose ends do not meet
+//! — a pavement twenty metres wide linked to one of two, a shoulder that jumps
+//! sideways between two sections, a driving lane linked to the lane beside it with
+//! no taper between them; a road link whose roads meet by neither their reference
+//! lines nor their lanes: each is dropped, and noted with the road, the lane and the
+//! gap, so the lane ends where the document draws it ending.
+//!
+//! What is left is held to [`Imported::validation`],
+//! [`ValidationConfig::imported`]: positions to the file's precision
+//! ([`roadgen_core::validation::IMPORTED_POSITION_TOLERANCE`]) rather than the
+//! builder's, linked roads compared by where their lanes are — a document can carry
+//! the difference between two reference lines in their `laneOffset` — and grades as
+//! the document draws them, a road on a structure steeper than
+//! [`roadgen_core::structure::STEEPEST`] noted rather than refused. A map roadgen
+//! generated is held to the builder's own checks, as before.
 //!
 //! # Identifiers
 //!
@@ -70,7 +90,8 @@ use roadgen_core::semantics::RoadType;
 use roadgen_core::topology::{Junction, RoadEnd};
 use roadgen_core::trace::{Relation, Trace};
 use roadgen_core::units::{GeoOrigin, SpeedLimit};
-use roadgen_core::validation::UnvalidatedMap;
+use roadgen_core::validation::{UnvalidatedMap, ValidatedMap, ValidationConfig};
+use roadgen_core::ValidationError;
 
 use crate::error::ImportError;
 
@@ -99,6 +120,17 @@ pub struct Imported {
     /// What each element of the map was read from (format `opendrive`, direction
     /// import). Lists the file when the document was read from one.
     pub trace: Trace,
+    /// What the map is to be validated against: [`ValidationConfig::imported`],
+    /// which holds it to the precision of the file rather than of the builder.
+    /// What the reader dropped or kept to get there is in the approximations.
+    pub validation: ValidationConfig,
+}
+
+impl Imported {
+    /// Validates the map against [`Imported::validation`].
+    pub fn validate(self) -> Result<ValidatedMap, ValidationError> {
+        self.map.validate_with(self.validation)
+    }
 }
 
 /// Reads an OpenDRIVE document from a string.
@@ -272,12 +304,14 @@ impl<'a> Reader<'a> {
         }
         links::connect(&mut self)?;
         gaps::close_lane_gaps(&mut self.map, &mut self.approximations);
+        gaps::drop_unmet(&mut self.map, &self.lanes, &mut self.approximations);
         furniture::read(&mut self)?;
         structures::read(&mut self)?;
         Ok(Imported {
             map: UnvalidatedMap::from_map(self.map),
             approximations: self.approximations.finish(),
             trace: self.trace,
+            validation: ValidationConfig::imported(),
         })
     }
 
@@ -464,6 +498,30 @@ impl<'a> Reader<'a> {
                     referrer()
                 ))
             })
+    }
+
+    /// The IR lane a link names, or `None` — noted, so the link is dropped rather
+    /// than the document refused — when the road has no such lane there. A
+    /// document that links a lane to one its neighbour does not have says nothing
+    /// about where that lane goes, which is no reason to lose every other road it
+    /// describes. `referrer` is only asked for when the lane is missing.
+    fn lane_named(
+        &mut self,
+        road: &RoadId,
+        section: usize,
+        lane: i64,
+        referrer: impl FnOnce() -> String,
+    ) -> Option<LaneId> {
+        let found = self.lanes.get(&(road.clone(), section, lane)).cloned();
+        if found.is_none() {
+            self.approximations.note(format!(
+                "{} names lane {lane} of section {section} of road {}, which has no such \
+                 lane, so the link is dropped",
+                referrer(),
+                road.local_name()
+            ));
+        }
+        found
     }
 
     /// The section of a road at one of its ends.

@@ -41,9 +41,9 @@ use crate::error::ImportError;
 
 /// The narrowest a lane is allowed to be, metres.
 ///
-/// A centimetre: a lane the document takes to nothing is held here instead, which
+/// A millimetre: a lane the document takes to nothing is held here instead, which
 /// is below anything a consumer draws and above the zero `PositiveWidth` refuses.
-const MIN_WIDTH: f64 = 0.01;
+const MIN_WIDTH: f64 = 1e-3;
 
 /// One `<laneSection>`: its lanes as the layout takes them, and the number the
 /// document gave each — outwards from the reference line on each side, which is

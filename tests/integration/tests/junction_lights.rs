@@ -349,6 +349,7 @@ fn a_carla_junction_light_governs_the_approaches_and_stops_them_at_the_mouth() {
         map,
         approximations: notes,
         trace,
+        ..
     } = from_xml(CARLA_SHAPED).expect("the document reads");
     let map = map.validate().unwrap_or_else(|error| panic!("{error}"));
 
@@ -968,6 +969,7 @@ fn a_carla_town_hands_autoware_every_light_on_its_approaches() {
         map,
         approximations,
         trace,
+        ..
     } = roadgen_opendrive::read(&path).expect("the town reads");
     for note in &approximations {
         println!("note: {note}");

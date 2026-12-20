@@ -664,7 +664,9 @@ def read_opendrive(
 ) -> Map:
     """The OpenDRIVE file at `path`, read as a map that exports like any other and
     cannot be added to. `Map.read_warnings()` says what the file stated that the map
-    could not keep."""
+    could not keep, including each link it dropped because the lanes it joins do not
+    meet or do not exist. The map is validated to the file's precision (a
+    centimetre), not the millimetre a generated map is held to."""
 
 def read_proto(path: str) -> Map:
     """The IR document at `path`, as written by `Map.export_proto` or by any other

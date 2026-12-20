@@ -176,6 +176,26 @@ pub fn read(reader: &mut Reader<'_>) -> Result<(), ImportError> {
         }
     }
     structure::derive_separations(&mut reader.map);
+
+    // A grade steeper than any road the builder makes is the document's to state:
+    // the map is validated without the limit, and each one is said here.
+    for placed in reader.map.structures.iter() {
+        for span in &placed.carries {
+            if let Some((station, grade)) =
+                structure::grade_beyond(&reader.map, span, structure::STEEPEST)
+            {
+                reader.approximations.note(format!(
+                    "road {} {} {:.2} % at {station:.0} m on {}, steeper than the {:.0} % a \
+                     generated map is held to; it is kept as the document draws it",
+                    span.road.local_name(),
+                    if grade > 0.0 { "climbs" } else { "falls" },
+                    grade.abs() * 100.0,
+                    placed.id,
+                    structure::STEEPEST * 100.0
+                ));
+            }
+        }
+    }
     Ok(())
 }
 

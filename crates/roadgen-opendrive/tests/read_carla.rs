@@ -250,15 +250,37 @@ fn a_millimetre_between_linked_roads_and_lanes_is_closed_and_said() {
 #[test]
 fn more_than_a_hairline_is_not_closed() {
     // Twenty centimetres to the side, past the 10 cm the reader closes, is not
-    // rounding: the reader leaves it, and validation says the lanes do not meet.
+    // rounding: the reader does not move the lane over it. The lanes do not meet,
+    // so the movement into the junction is dropped and said, and the approach ends
+    // where the document draws it.
     let apart = CARLA.replace(
         r#"<geometry s="0.0" x="100.0" y="0.001" hdg="0.0" length="20.0"><line/></geometry>"#,
         r#"<geometry s="0.0" x="100.0" y="0.2" hdg="0.0" length="20.0"><line/></geometry>"#,
     );
     let imported = from_xml(&apart).expect("the document should read");
-    let error = imported
-        .map
+    assert!(
+        imported.approximations.iter().any(|note| [
+            "driving lane -1 of section 0 of road 2 is linked to",
+            "of road 3 in junction 10",
+            "0.200 m apart",
+            "the lane ends there"
+        ]
+        .iter()
+        .all(|fragment| note.contains(fragment))),
+        "{:#?}",
+        imported.approximations
+    );
+    let map = imported
         .validate()
-        .expect_err("the lanes are 20 cm apart");
-    assert!(error.to_string().contains("do not meet"), "{error}");
+        .unwrap_or_else(|error| panic!("{error}"));
+    let incoming = only_lane(&map, "2", 0);
+    let connector = only_lane(&map, "3", 0);
+    assert!(map.successors(&incoming.id).is_empty());
+    assert!(
+        incoming
+            .centerline
+            .end_point()
+            .distance_to(connector.centerline.start_point())
+            > 0.19
+    );
 }

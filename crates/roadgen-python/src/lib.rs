@@ -27,7 +27,7 @@ use roadgen_core::semantics::{
 };
 use roadgen_core::topology::{Direction, LaneEnd, LateralSide, RoadEnd};
 use roadgen_core::units::{GeoOrigin, PositiveWidth, SpeedLimit};
-use roadgen_core::validation::{UnvalidatedMap, ValidatedMap};
+use roadgen_core::validation::{UnvalidatedMap, ValidatedMap, ValidationConfig};
 
 use roadgen_buildings::Rules as BuildingRules;
 use roadgen_carla::environment::{self, HeapSpec, PadSpec, PitSpec, RampSpec};
@@ -588,6 +588,9 @@ enum Source {
         notes: Vec<String>,
         /// What each element was read from.
         trace: Box<roadgen_core::trace::Trace>,
+        /// What the map is validated against: a file read from disk is held to
+        /// the file's precision, not the builder's.
+        validation: ValidationConfig,
     },
 }
 
@@ -598,12 +601,14 @@ impl PyMap {
         map: UnvalidatedMap,
         notes: Vec<String>,
         trace: roadgen_core::trace::Trace,
+        validation: ValidationConfig,
     ) -> Self {
         PyMap {
             source: Source::Read {
                 map: Box::new(map),
                 notes,
                 trace: Box::new(trace),
+                validation,
             },
             built: None,
             fingerprint: None,
@@ -616,6 +621,15 @@ impl PyMap {
 }
 
 impl Source {
+    /// What the map is validated against: the builder's own checks for a map built
+    /// here, and what the reader asked for one read from a file.
+    fn validation(&self) -> ValidationConfig {
+        match self {
+            Source::Built(_) => ValidationConfig::default(),
+            Source::Read { validation, .. } => *validation,
+        }
+    }
+
     fn metadata(&self) -> &MapMetadata {
         match self {
             Source::Built(builder) => builder.metadata(),
@@ -1173,7 +1187,7 @@ impl PyMap {
     fn issues(&self) -> PyResult<Vec<String>> {
         let unvalidated = self.build()?;
         Ok(unvalidated
-            .issues(Default::default())
+            .issues(self.source.validation())
             .into_iter()
             .map(|issue| issue.to_string())
             .collect())
@@ -3337,7 +3351,10 @@ impl PyMap {
         if self.built.is_none() {
             let (map, notes) = self.generate()?;
             self.notes = notes;
-            self.built = Some(map.validate().map_err(value_error)?);
+            self.built = Some(
+                map.validate_with(self.source.validation())
+                    .map_err(value_error)?,
+            );
         }
         Ok(())
     }
@@ -3625,7 +3642,10 @@ fn light_cycle_arg(
 /// or not understood, with `projection` naming which of the map's projections it
 /// is in.
 ///
-/// `Map.read_warnings()` says what the file stated that the map could not keep.
+/// `Map.read_warnings()` says what the file stated that the map could not keep,
+/// including each link it dropped because the lanes it joins do not meet or do not
+/// exist. The map is validated as `roadgen_opendrive::Imported::validation` says: to
+/// the file's precision, a centimetre, not the millimetre a generated map is held to.
 #[pyfunction]
 #[pyo3(name = "read_opendrive")]
 #[pyo3(signature = (path, sampling = 2.0, origin = None, projection = "local_cartesian"))]
@@ -3652,6 +3672,7 @@ fn read_opendrive(
         imported.map,
         imported.approximations,
         imported.trace,
+        imported.validation,
     ))
 }
 
@@ -3664,8 +3685,14 @@ fn read_proto(path: PathBuf) -> PyResult<PyMap> {
     let map = roadgen_proto::read(&path).map_err(value_error)?;
     let mut trace = roadgen_core::trace::Trace::imported(roadgen_proto::TRACE_FORMAT);
     trace.files.push(path);
-    // Nothing to note: the document is the IR, and nothing was approximated.
-    Ok(PyMap::from_read(map, Vec::new(), trace))
+    // Nothing to note: the document is the IR, and nothing was approximated. It is
+    // held to the builder's checks, as the map it was written from was.
+    Ok(PyMap::from_read(
+        map,
+        Vec::new(),
+        trace,
+        ValidationConfig::default(),
+    ))
 }
 
 /// The Protocol Buffers schema of the IR, as `{import path: source}` in
