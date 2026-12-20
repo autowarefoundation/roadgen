@@ -3245,9 +3245,9 @@ is a required check on `main`, so a PR cannot be merged until it says how far it
 moves the version; there is no label for "not at all", because a change that is not
 worth a patch release is not worth merging. When a PR lands on `main`, the
 [release workflow](.github/workflows/release.yml) looks at every commit since the
-last release tag, bumps that tag's version by the highest level any of their PRs
-asked for (a patch for a commit no labelled PR accounts for), tags the tip of `main`
-`vX.Y.Z`, writes a GitHub release with generated notes, runs the tests again on the
+last release, bumps the highest release tag by the highest level any of their PRs
+asked for (a patch for a commit no labelled PR accounts for), creates the tag
+`vX.Y.Z` on the tip of `main` together with a GitHub release with generated notes, runs the tests again on the
 tagged commit, builds the wheels and the sdist, and publishes them to PyPI. Releases
 run one at a time, so two PRs that land together become one release rather than a
 race.
@@ -3258,19 +3258,27 @@ files that have to agree — `pyproject.toml`, the `[workspace.package]` in
 `Cargo.toml` (which is what `roadgen.__version__` reports) and `Cargo.lock` — and the
 release stamps the tag's version into all three in the checkout it builds from,
 without committing them. So the version in those files on `main` is the one they
-were last committed with; the latest release is the latest `v*` tag.
-`tools/bump_version.py` is the only thing that should edit them:
+were last committed with; the latest release is the highest `v*` tag. Anything
+built from a commit that is not a release — the demo page, a dry run — is stamped
+with a development version instead, `X.Y.Z-dev.N`: the patch after the highest tag,
+with N commits since the last one (`X.Y.Z.devN` in `pyproject.toml`, PEP 440's
+spelling of the same thing). `tools/bump_version.py` is the only thing that should
+edit the three files:
 
 ```bash
-tools/bump_version.py 0.4.2                      # set exactly, printed to stdout
-tools/bump_version.py patch                      # 0.1.0 -> 0.1.1
+tools/bump_version.py 0.4.2                      # stamp a release version
+tools/bump_version.py 0.4.3-dev.7                # stamp a development version
 tools/bump_version.py --next minor --from 0.4.2  # print 0.5.0, write nothing
+tools/bump_version.py --dev                      # print the development version of HEAD
 ```
 
 Two other ways in. Pushing a `vX.Y.Z` tag by hand builds and publishes that commit
-directly at the version the tag names — which is how a hotfix goes out. Running the
-workflow by hand (`workflow_dispatch`) builds the wheels and the sdist as artifacts
-and publishes nothing, for looking at a release before making it.
+directly at the version the tag names — which is how a hotfix goes out. It has to be
+the highest `vX.Y.Z` tag: the auto-release counts from the highest tag, so a lower
+one (a backport to an older line) is refused rather than published. Running the
+workflow by hand (`workflow_dispatch`) builds the wheels and the sdist as artifacts,
+at a development version, and publishes nothing, for looking at a release before
+making it.
 
 PyPI is reached through [Trusted Publishing](https://docs.pypi.org/trusted-publishers/),
 so there is no token in the repository's secrets. It is set up on PyPI's side: a
@@ -3283,8 +3291,10 @@ project. Until that is done the publish step fails and the wheels are still ther
 workflow artifacts — nothing reaches PyPI without a deliberate step outside this
 repository.
 
-The tag is pushed with the workflow's own `GITHUB_TOKEN`: the ruleset on `main`
-covers the branch, not tags, so no personal token or bypass is involved.
+The tag is created through the Releases API with the workflow's own
+`GITHUB_TOKEN`. The ruleset on `main` covers the branch, not tags, so nothing has to
+bypass it — which is the point: letting the release through would take an
+organisation-level ruleset change and keep a bot writing to the protected branch.
 
 ## Licence
 

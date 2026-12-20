@@ -20,26 +20,32 @@
 #                  the same commits. Two PRs that land together become one release
 #                  rather than two, at the higher of their two levels.
 #   push a v* tag  a hand-cut tag (a hotfix) is built and published directly, at the
-#                  version the tag names; the `release` job is skipped.
+#                  version the tag names; the `release` job is skipped. It has to be
+#                  the highest vX.Y.Z tag: the auto-release counts from the highest
+#                  tag, so a lower one (a backport to an older line) is not a release
+#                  this workflow makes and is refused rather than published.
 #   workflow_dispatch   builds the wheels and sdist without tagging or publishing, to
-#                  eyeball a release before committing to it.
+#                  eyeball a release before committing to it. They carry a
+#                  development version, `X.Y.Z-dev.N` (the patch after the highest
+#                  tag, N commits since the last one), so they cannot be mistaken
+#                  for a release.
 #
-# The tag is the version. Nothing is committed to main for a release: main is
-# protected by a ruleset that requires the release-label check on every update, and
-# a release that had to push a commit to it would need someone allowed to bypass
-# that ruleset. Instead the `release` job pushes only the tag -- the ruleset covers
-# branches, not tags -- and every job that builds or tests stamps the tag's version
-# into pyproject.toml, Cargo.toml and Cargo.lock (tools/bump_version.py X.Y.Z) in its
-# own checkout before it builds, so the wheels, the sdist and `roadgen.__version__`
-# carry it. The version in those files on main is therefore the one they were last
-# committed with, not the latest release; the latest release is the latest `v*` tag,
-# and that is where the `release` job reads it from.
+# The tag is the version. A release commits nothing to main: main is protected by a
+# ruleset that requires the release-label check on every update, and we do not want
+# anything to bypass it -- letting the Actions app through would take an
+# organisation-level ruleset change and would keep a bot writing to the protected
+# branch. Instead the `release` job creates only the tag, through the Releases API
+# with GITHUB_TOKEN (the ruleset covers the branch, not tags), and every job that
+# builds or tests stamps the version into pyproject.toml, Cargo.toml and Cargo.lock
+# of its own checkout (.github/actions/stamp-version) before it builds, so the
+# wheels, the sdist and `roadgen.__version__` carry it. The version in those files
+# on main is therefore just the one they were last committed with; the latest
+# release is the highest `v*` tag, and that is what the `release` job counts from.
 #
-# The tag is pushed with GITHUB_TOKEN, so no personal token is needed. A tag pushed
-# with GITHUB_TOKEN does not start new workflow runs, which is why the build and the
-# publish follow on as jobs in this same run rather than in a separate `on: push:
-# tags` workflow, and why every `v*` tag push that does start a run is a hand-cut one.
-# Keeping every path in one file means one place to trust.
+# A tag created with GITHUB_TOKEN does not start new workflow runs, which is why the
+# build and the publish follow on as jobs in this same run rather than in a separate
+# `on: push: tags` workflow, and why every `v*` tag push that does start a run is a
+# hand-cut one. Keeping every path in one file means one place to trust.
 #
 # Authentication to PyPI is Trusted Publishing, so there is no API token in this
 # repository's secrets. That is configured on PyPI's side -- the project's
@@ -77,7 +83,7 @@ env:
 
 jobs:
   # Read the release labels off every PR merged since the last release and, if any
-  # asks for one, bump the version and push the tag. Runs only on a push to main; a
+  # asks for one, bump the version and create the tag. Runs only on a push to main; a
   # tag push or a manual dispatch skips it and falls straight through to the build.
   release:
     name: cut the release tag
@@ -87,8 +93,7 @@ jobs:
       contents: write
       pull-requests: read   # to list the PRs behind the commits
     outputs:
-      bump: ${{ steps.pr.outputs.bump }}
-      tag: ${{ steps.bump.outputs.tag }}
+      tag: ${{ steps.cut.outputs.tag }}
     steps:
       # The tip of main as it is now, not the commit that started this run: a run
       # that waited its turn releases what the run before it left unreleased.
@@ -137,55 +142,33 @@ jobs:
             fi
           done
           echo "bump=${bump}" >> "$GITHUB_OUTPUT"
-          echo "last=${last}" >> "$GITHUB_OUTPUT"
           echo "Resolved bump level: ${bump}"
 
-      # From the last release's tag, not from the files: nothing commits the version
-      # to main any more, so the files there lag behind the tags. Only a repository
-      # that has never been tagged starts from the version in the files.
-      - name: work out the next version from the last release tag
+      # Counted from the highest release tag, not from the files (main does not carry
+      # the version) and not from `git describe` above, which finds the last tag on
+      # main's history and is only the start of the range of PRs to read.
+      #
+      # The tag is created through the Releases API rather than pushed: the first
+      # run after a change to .github/workflows tags exactly such a commit, and a
+      # GITHUB_TOKEN push of a ref to it can be refused for want of the `workflows`
+      # permission. The tag cannot already exist, being higher than the highest.
+      - name: create the tag and the GitHub release
         if: steps.pr.outputs.bump != 'none'
-        id: bump
+        id: cut
         env:
-          LAST: ${{ steps.pr.outputs.last }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BUMP: ${{ steps.pr.outputs.bump }}
         run: |
           set -euo pipefail
-          next=$(python3 tools/bump_version.py --next "$BUMP" ${LAST:+--from "${LAST#v}"})
-          echo "next=${next}" >> "$GITHUB_OUTPUT"
-          echo "tag=v${next}" >> "$GITHUB_OUTPUT"
-          echo "${LAST:-(no tag)} -> v${next} (${BUMP})"
-
-      - name: fail if the tag already exists
-        if: steps.pr.outputs.bump != 'none'
-        run: |
-          if git rev-parse "refs/tags/${{ steps.bump.outputs.tag }}" >/dev/null 2>&1; then
-            echo "Tag ${{ steps.bump.outputs.tag }} already exists" >&2
+          highest=$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
+          if [ -z "$highest" ]; then
+            echo "::error::No vX.Y.Z tag to count from -- push the first release tag by hand"
             exit 1
           fi
-
-      # The tag only, on the commit this run checked out. Tags are outside the ruleset
-      # on `main`, so GITHUB_TOKEN may push it, and no commit is made: the build jobs
-      # stamp the version from the tag.
-      - name: tag and push the tag
-        if: steps.pr.outputs.bump != 'none'
-        env:
-          TAG: ${{ steps.bump.outputs.tag }}
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$TAG" -m "Release $TAG"
-          git push origin "refs/tags/$TAG"
-
-      - name: GitHub release with generated notes
-        if: steps.pr.outputs.bump != 'none'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release create "${{ steps.bump.outputs.tag }}" \
-            --title "${{ steps.bump.outputs.tag }}" \
-            --generate-notes
+          tag="v$(python3 tools/bump_version.py --next "$BUMP" --from "${highest#v}")"
+          echo "${highest} -> ${tag} (${BUMP})"
+          gh release create "$tag" --target "$(git rev-parse HEAD)" --title "$tag" --generate-notes
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
   # One place to work out, for all three entry points, which commit to build and
   # whether it may be published. Runs even when `release` is skipped (tag push,
@@ -201,32 +184,47 @@ jobs:
       publish: ${{ steps.r.outputs.publish }}
       version: ${{ steps.r.outputs.version }}
     steps:
+      # With every tag, for the development version of a dry run and for the guard
+      # on a published one.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - id: r
         env:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
-          BUMP: ${{ needs.release.outputs.bump }}
           TAG: ${{ needs.release.outputs.tag }}
         run: |
           set -euo pipefail
-          proceed=false; publish=false; ref="$REF_NAME"
+          proceed=false; publish=false; ref="$REF_NAME"; version=""
           if [ "$EVENT" = "push" ] && [[ "$REF" == refs/tags/v* ]]; then
-            # A hand-cut tag: build and publish it. The `release` job pushes its tags
-            # with GITHUB_TOKEN, which starts no run, so a tag push that gets here
-            # was made by a person.
-            proceed=true; publish=true; ref="$REF_NAME"
+            # A hand-cut tag: build and publish it. The `release` job creates its
+            # tags with GITHUB_TOKEN, which starts no run, so a tag push that gets
+            # here was made by a person.
+            proceed=true; publish=true
           elif [ "$EVENT" = "push" ] && [ "$REF" = "refs/heads/main" ]; then
             # The auto-release path: build and publish only if a tag was cut.
-            if [ "$BUMP" != "none" ] && [ -n "$TAG" ]; then
+            if [ -n "$TAG" ]; then
               proceed=true; publish=true; ref="$TAG"
             fi
           elif [ "$EVENT" = "workflow_dispatch" ]; then
-            # A dry run: build the artifacts, publish nothing.
-            proceed=true; publish=false; ref="$REF_NAME"
+            # A dry run: build the artifacts at a development version, publish
+            # nothing.
+            proceed=true; version=$(python3 tools/bump_version.py --dev)
           fi
-          version=""
-          if [ "$publish" = true ]; then version="${ref#v}"; fi
+          if [ "$publish" = true ]; then
+            # Whichever way the tag came, it is published only if it is a release
+            # version and no release tag is higher (see the top of this file).
+            highest=$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
+            if ! [[ "$ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Tag $ref is not vX.Y.Z"; exit 1
+            fi
+            if [ "$ref" != "$highest" ]; then
+              echo "::error::Tag $ref is not the highest release tag ($highest); not publishing it"; exit 1
+            fi
+            version="${ref#v}"
+          fi
           echo "proceed=$proceed" >> "$GITHUB_OUTPUT"
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
@@ -260,27 +258,13 @@ jobs:
         with:
           python-version: "3.11"
 
-      # The tag is the version; the files on main may lag it. Not committed.
-      - name: stamp the tag's version into pyproject, Cargo.toml and Cargo.lock
-        if: needs.resolve.outputs.publish == 'true'
-        run: python3 tools/bump_version.py "$VERSION"
-        env:
-          VERSION: ${{ needs.resolve.outputs.version }}
-
-      # `resolve` already stripped the `v`; stripping it again here would be a
-      # second implementation of the tag scheme in the same file. After the stamp
-      # this checks the stamp: that all three files, the lock file included, moved.
-      - name: the version in the tag must be the version in the package
-        if: needs.resolve.outputs.publish == 'true'
-        run: |
-          PKG=$(grep -m1 '^version' pyproject.toml | cut -d'"' -f2)
-          CRATE=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          echo "tag=$TAG pyproject=$PKG cargo=$CRATE"
-          test "$TAG" = "$PKG" && test "$TAG" = "$CRATE"
-          # And the lock file, which `cargo --locked` would reject if it lagged.
-          cargo metadata --locked --format-version 1 >/dev/null
-        env:
-          TAG: ${{ needs.resolve.outputs.version }}
+      - uses: ./.github/actions/stamp-version
+        with:
+          version: ${{ needs.resolve.outputs.version }}
+      # The lock file has to have taken the stamp too, or every `--locked` build
+      # below fails; this says so first, and why.
+      - name: the lock file agrees with the stamped manifests
+        run: cargo metadata --locked --format-version 1 >/dev/null
 
       - name: Install SUMO
         run: |
@@ -323,12 +307,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve.outputs.ref }}
-      # The tag is the version; the files on main may lag it. Not committed.
-      - name: stamp the tag's version into pyproject, Cargo.toml and Cargo.lock
-        if: needs.resolve.outputs.publish == 'true'
-        run: python3 tools/bump_version.py "$VERSION"
-        env:
-          VERSION: ${{ needs.resolve.outputs.version }}
+      - uses: ./.github/actions/stamp-version
+        with:
+          version: ${{ needs.resolve.outputs.version }}
       - uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
@@ -393,12 +374,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve.outputs.ref }}
-      # The tag is the version; the files on main may lag it. Not committed.
-      - name: stamp the tag's version into pyproject, Cargo.toml and Cargo.lock
-        if: needs.resolve.outputs.publish == 'true'
-        run: python3 tools/bump_version.py "$VERSION"
-        env:
-          VERSION: ${{ needs.resolve.outputs.version }}
+      - uses: ./.github/actions/stamp-version
+        with:
+          version: ${{ needs.resolve.outputs.version }}
       - uses: PyO3/maturin-action@v1
         with:
           command: sdist

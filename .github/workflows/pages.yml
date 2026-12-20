@@ -50,7 +50,10 @@ jobs:
     # Ubuntu 24.04 but not 26.04, which `ubuntu-latest` became.
     runs-on: ubuntu-24.04
     steps:
+      # With every tag, for the development version stamped below.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       # Pyodide 0.28 is CPython 3.13, and pyodide-build cross-compiles with a host
       # interpreter of the same version.
@@ -97,6 +100,12 @@ jobs:
           # so the release asset is named outright and the check is not consulted.
           pyodide xbuildenv install --url \
             "https://github.com/pyodide/pyodide/releases/download/${PYODIDE}/xbuildenv-${PYODIDE}.tar.bz2"
+
+      # The page shows `roadgen.__version__`, and main does not carry the release
+      # version (the release tag is the version), so the wheel is stamped with the
+      # development version of this commit, `X.Y.Z-dev.N`. After rust-cache, whose key
+      # hashes Cargo.lock: stamped first, every commit would miss the cache.
+      - uses: ./.github/actions/stamp-version
 
       # `USE_LEGACY_PLATFORM` is what decides the wheel's platform tag. pyodide-build
       # has moved on to `pyemscripten_*`; Pyodide 0.28 still looks for `pyodide_*`, and
