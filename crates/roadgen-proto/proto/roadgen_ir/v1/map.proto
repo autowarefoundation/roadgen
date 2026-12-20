@@ -90,6 +90,10 @@ message MapMetadata {
   Projection projection = 3;
   TrafficHandedness handedness = 4;
   SamplingConfig sampling = 5;
+  // Whether the map was read from a document another tool wrote rather than
+  // generated. Such a map is validated to the document's precision (a
+  // centimetre), not the builder's; false for a document that does not say.
+  bool imported = 6;
 }
 
 // One cross-section of a road, from `station` until the next one's.

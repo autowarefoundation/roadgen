@@ -671,7 +671,8 @@ def read_opendrive(
 def read_proto(path: str) -> Map:
     """The IR document at `path`, as written by `Map.export_proto` or by any other
     program to the same schema, read as a map that exports like any other and
-    cannot be added to."""
+    cannot be added to. A map first read from OpenDRIVE is validated as it was then,
+    to the file's precision."""
 
 def proto_schema() -> dict[str, str]:
     """The IR's Protocol Buffers schema, `{import path: source}`, for `protoc`."""

@@ -36,12 +36,13 @@
 //! lines nor their lanes: each is dropped, and noted with the road, the lane and the
 //! gap, so the lane ends where the document draws it ending.
 //!
-//! What is left is held to [`Imported::validation`],
-//! [`ValidationConfig::imported`]: positions to the file's precision
+//! The map is marked as read from a file ([`MapMetadata::imported`]), so what is
+//! left is validated against
+//! [`ValidationConfig::imported`](roadgen_core::validation::ValidationConfig::imported),
+//! here and wherever the map goes as IR: positions to the file's precision
 //! ([`roadgen_core::validation::IMPORTED_POSITION_TOLERANCE`]) rather than the
-//! builder's, linked roads compared by where their lanes are — a document can carry
-//! the difference between two reference lines in their `laneOffset` — and grades as
-//! the document draws them, a road on a structure steeper than
+//! builder's, a road link met where any lanes a connection joins across it meet,
+//! and grades as the document draws them, a road on a structure steeper than
 //! [`roadgen_core::structure::STEEPEST`] noted rather than refused. A map roadgen
 //! generated is held to the builder's own checks, as before.
 //!
@@ -90,8 +91,7 @@ use roadgen_core::semantics::RoadType;
 use roadgen_core::topology::{Junction, RoadEnd};
 use roadgen_core::trace::{Relation, Trace};
 use roadgen_core::units::{GeoOrigin, SpeedLimit};
-use roadgen_core::validation::{UnvalidatedMap, ValidatedMap, ValidationConfig};
-use roadgen_core::ValidationError;
+use roadgen_core::validation::UnvalidatedMap;
 
 use crate::error::ImportError;
 
@@ -120,17 +120,6 @@ pub struct Imported {
     /// What each element of the map was read from (format `opendrive`, direction
     /// import). Lists the file when the document was read from one.
     pub trace: Trace,
-    /// What the map is to be validated against: [`ValidationConfig::imported`],
-    /// which holds it to the precision of the file rather than of the builder.
-    /// What the reader dropped or kept to get there is in the approximations.
-    pub validation: ValidationConfig,
-}
-
-impl Imported {
-    /// Validates the map against [`Imported::validation`].
-    pub fn validate(self) -> Result<ValidatedMap, ValidationError> {
-        self.map.validate_with(self.validation)
-    }
 }
 
 /// Reads an OpenDRIVE document from a string.
@@ -311,7 +300,6 @@ impl<'a> Reader<'a> {
             map: UnvalidatedMap::from_map(self.map),
             approximations: self.approximations.finish(),
             trace: self.trace,
-            validation: ValidationConfig::imported(),
         })
     }
 
@@ -493,9 +481,10 @@ impl<'a> Reader<'a> {
             .cloned()
             .ok_or_else(|| {
                 ImportError::Inconsistent(format!(
-                    "{} names lane {lane} of section {section} of {road}, which has no such \
-                     lane",
-                    referrer()
+                    "{} names lane {lane} of section {section} of road {}, which has no \
+                     such lane",
+                    referrer(),
+                    road.local_name()
                 ))
             })
     }
@@ -512,16 +501,12 @@ impl<'a> Reader<'a> {
         lane: i64,
         referrer: impl FnOnce() -> String,
     ) -> Option<LaneId> {
-        let found = self.lanes.get(&(road.clone(), section, lane)).cloned();
-        if found.is_none() {
-            self.approximations.note(format!(
-                "{} names lane {lane} of section {section} of road {}, which has no such \
-                 lane, so the link is dropped",
-                referrer(),
-                road.local_name()
-            ));
+        let found = self.lane_at(road, section, lane, referrer);
+        if let Err(error) = &found {
+            self.approximations
+                .note(format!("{error}, so the link is dropped"));
         }
-        found
+        found.ok()
     }
 
     /// The section of a road at one of its ends.
@@ -643,6 +628,7 @@ fn metadata(
         projection,
         handedness,
         sampling: options.sampling,
+        imported: true,
     }
 }
 

@@ -80,6 +80,35 @@ impl<K: Eq + Hash + Clone, V> Arena<K, V> {
         self.items.iter_mut()
     }
 
+    /// Keeps only the values `keep` accepts, in the order they were inserted.
+    pub fn retain(&mut self, mut keep: impl FnMut(&V) -> bool) {
+        // Where each value moves to, or `None` if it goes.
+        let mut kept = 0;
+        let moved: Vec<Option<usize>> = self
+            .items
+            .iter()
+            .map(|item| {
+                keep(item).then(|| {
+                    kept += 1;
+                    kept - 1
+                })
+            })
+            .collect();
+        if kept == self.items.len() {
+            return;
+        }
+        let mut slots = moved.iter();
+        self.items
+            .retain(|_| slots.next().is_some_and(Option::is_some));
+        self.index.retain(|_, slot| match moved[*slot] {
+            Some(to) => {
+                *slot = to;
+                true
+            }
+            None => false,
+        });
+    }
+
     /// Takes everything out.
     pub fn clear(&mut self) {
         self.items.clear();
@@ -120,5 +149,19 @@ mod tests {
             arena.insert(RoadId::new("a"), 2),
             Err(DuplicateId(RoadId::new("a")))
         );
+    }
+
+    #[test]
+    fn what_is_retained_keeps_its_order_and_its_key() {
+        let mut arena: Arena<RoadId, u8> = Arena::new();
+        for (name, value) in [("a", 1), ("b", 2), ("c", 3), ("d", 4)] {
+            arena.insert(RoadId::new(name), value).unwrap();
+        }
+        arena.retain(|value| value % 2 == 0);
+        assert_eq!(arena.iter().copied().collect::<Vec<_>>(), [2, 4]);
+        assert_eq!(arena.get(&RoadId::new("d")), Some(&4));
+        assert!(!arena.contains(&RoadId::new("a")));
+        arena.insert(RoadId::new("a"), 5).unwrap();
+        assert_eq!(arena.get(&RoadId::new("a")), Some(&5));
     }
 }

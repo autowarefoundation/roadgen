@@ -1906,13 +1906,13 @@ pub fn depth_at(map: &Map, road: &RoadId, station: f64) -> f64 {
 /// road a vehicle could drive: well past any design standard, so only what is
 /// physically wrong is refused. A map read from a file is not refused for it —
 /// the file says how steep its roads are — and the reader reports it instead
-/// ([`crate::ValidationConfig::steepest_grade`]).
+/// ([`crate::ValidationConfig::imported`]).
 pub const STEEPEST: f64 = 0.12;
 
-/// The first place a stretch of road is steeper than `limit`, as `(station,
-/// grade)`, measured over 5 m along its reference line; `None` if it is nowhere
-/// that steep, or the road is not in the map.
-pub fn grade_beyond(map: &Map, span: &RoadSpan, limit: f64) -> Option<(f64, f64)> {
+/// The first place a stretch of road on a structure is steeper than [`STEEPEST`],
+/// as `(station, grade)`, measured over 5 m along its reference line; `None` if it
+/// is nowhere that steep, or the road is not in the map.
+pub fn too_steep(map: &Map, span: &RoadSpan) -> Option<(f64, f64)> {
     let road = map.road(&span.road)?;
     let step = 5.0;
     let mut station = span.from;
@@ -1924,7 +1924,7 @@ pub fn grade_beyond(map: &Map, span: &RoadSpan, limit: f64) -> Option<(f64, f64)
                 .sample_at(station + step, map.metadata.sampling),
         ) {
             let grade = (b.point.z - a.point.z) / step;
-            if grade.abs() > limit {
+            if grade.abs() > STEEPEST {
                 return Some((station, grade));
             }
         }
@@ -1939,7 +1939,7 @@ pub(crate) fn check(
     map: &Map,
     tolerance: f64,
     clearance: Option<f64>,
-    steepest_grade: Option<f64>,
+    grades: bool,
     issues: &mut Vec<ValidationIssue>,
 ) {
     let implausible =
@@ -1996,9 +1996,7 @@ pub(crate) fn check(
                 check_against_land(map, structure, span, tin, issues);
             }
             // A grade no road could have.
-            if let Some((station, grade)) =
-                steepest_grade.and_then(|limit| grade_beyond(map, span, limit))
-            {
+            if let Some((station, grade)) = grades.then(|| too_steep(map, span)).flatten() {
                 issues.push(implausible(
                     name.clone(),
                     format!(

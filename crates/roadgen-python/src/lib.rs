@@ -588,9 +588,6 @@ enum Source {
         notes: Vec<String>,
         /// What each element was read from.
         trace: Box<roadgen_core::trace::Trace>,
-        /// What the map is validated against: a file read from disk is held to
-        /// the file's precision, not the builder's.
-        validation: ValidationConfig,
     },
 }
 
@@ -601,14 +598,12 @@ impl PyMap {
         map: UnvalidatedMap,
         notes: Vec<String>,
         trace: roadgen_core::trace::Trace,
-        validation: ValidationConfig,
     ) -> Self {
         PyMap {
             source: Source::Read {
                 map: Box::new(map),
                 notes,
                 trace: Box::new(trace),
-                validation,
             },
             built: None,
             fingerprint: None,
@@ -621,15 +616,6 @@ impl PyMap {
 }
 
 impl Source {
-    /// What the map is validated against: the builder's own checks for a map built
-    /// here, and what the reader asked for one read from a file.
-    fn validation(&self) -> ValidationConfig {
-        match self {
-            Source::Built(_) => ValidationConfig::default(),
-            Source::Read { validation, .. } => *validation,
-        }
-    }
-
     fn metadata(&self) -> &MapMetadata {
         match self {
             Source::Built(builder) => builder.metadata(),
@@ -673,6 +659,7 @@ impl PyMap {
                 PyValueError::new_err(format!("unknown traffic handedness {handedness:?}"))
             })?,
             sampling: SamplingConfig::new(sampling).map_err(value_error)?,
+            imported: false,
         };
         Ok(PyMap {
             source: Source::Built(Box::new(MapBuilder::new(metadata))),
@@ -1187,7 +1174,7 @@ impl PyMap {
     fn issues(&self) -> PyResult<Vec<String>> {
         let unvalidated = self.build()?;
         Ok(unvalidated
-            .issues(self.source.validation())
+            .issues(ValidationConfig::for_map(unvalidated.as_map()))
             .into_iter()
             .map(|issue| issue.to_string())
             .collect())
@@ -3351,10 +3338,7 @@ impl PyMap {
         if self.built.is_none() {
             let (map, notes) = self.generate()?;
             self.notes = notes;
-            self.built = Some(
-                map.validate_with(self.source.validation())
-                    .map_err(value_error)?,
-            );
+            self.built = Some(map.validate().map_err(value_error)?);
         }
         Ok(())
     }
@@ -3644,8 +3628,8 @@ fn light_cycle_arg(
 ///
 /// `Map.read_warnings()` says what the file stated that the map could not keep,
 /// including each link it dropped because the lanes it joins do not meet or do not
-/// exist. The map is validated as `roadgen_opendrive::Imported::validation` says: to
-/// the file's precision, a centimetre, not the millimetre a generated map is held to.
+/// exist. The map is validated to the file's precision, a centimetre, not the
+/// millimetre a generated map is held to.
 #[pyfunction]
 #[pyo3(name = "read_opendrive")]
 #[pyo3(signature = (path, sampling = 2.0, origin = None, projection = "local_cartesian"))]
@@ -3672,13 +3656,13 @@ fn read_opendrive(
         imported.map,
         imported.approximations,
         imported.trace,
-        imported.validation,
     ))
 }
 
 /// Reads the IR document at `path` — the one `Map.export_proto` wrote, or one
 /// any other program wrote to the same schema — as the map it describes. What
-/// comes back exports like any other map and cannot be added to.
+/// comes back exports like any other map and cannot be added to. A map first read
+/// from OpenDRIVE is validated as it was then, to the file's precision.
 #[pyfunction]
 #[pyo3(name = "read_proto")]
 fn read_proto(path: PathBuf) -> PyResult<PyMap> {
@@ -3686,13 +3670,8 @@ fn read_proto(path: PathBuf) -> PyResult<PyMap> {
     let mut trace = roadgen_core::trace::Trace::imported(roadgen_proto::TRACE_FORMAT);
     trace.files.push(path);
     // Nothing to note: the document is the IR, and nothing was approximated. It is
-    // held to the builder's checks, as the map it was written from was.
-    Ok(PyMap::from_read(
-        map,
-        Vec::new(),
-        trace,
-        ValidationConfig::default(),
-    ))
+    // held to the checks the map it was written from was, which the IR records.
+    Ok(PyMap::from_read(map, Vec::new(), trace))
 }
 
 /// The Protocol Buffers schema of the IR, as `{import path: source}` in

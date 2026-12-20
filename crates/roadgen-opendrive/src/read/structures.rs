@@ -181,9 +181,7 @@ pub fn read(reader: &mut Reader<'_>) -> Result<(), ImportError> {
     // the map is validated without the limit, and each one is said here.
     for placed in reader.map.structures.iter() {
         for span in &placed.carries {
-            if let Some((station, grade)) =
-                structure::grade_beyond(&reader.map, span, structure::STEEPEST)
-            {
+            if let Some((station, grade)) = structure::too_steep(&reader.map, span) {
                 reader.approximations.note(format!(
                     "road {} {} {:.2} % at {station:.0} m on {}, steeper than the {:.0} % a \
                      generated map is held to; it is kept as the document draws it",

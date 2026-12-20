@@ -7,6 +7,9 @@
 //! are linked to by a millimetre. Each is read, the map validates, and what was
 //! changed to read it is reported.
 
+mod common;
+
+use common::says;
 use roadgen_core::map::Lane;
 use roadgen_core::prelude::*;
 use roadgen_opendrive::from_xml;
@@ -138,10 +141,6 @@ const CARLA: &str = r#"<?xml version="1.0" standalone="yes"?>
   </junction>
 </OpenDRIVE>"#;
 
-fn says(notes: &[String], fragment: &str) -> bool {
-    notes.iter().any(|note| note.contains(fragment))
-}
-
 fn only_lane(map: &ValidatedMap, road: &str, section: usize) -> Lane {
     let lanes: Vec<_> = map
         .lanes_of(&RoadId::new(road))
@@ -162,22 +161,22 @@ fn what_carla_leaves_out_is_filled_in_and_said() {
         .unwrap_or_else(|error| panic!("{error}"));
 
     assert!(
-        says(&notes, "2 `<roadMark>`s give no `color`"),
+        says(&notes, &["2 `<roadMark>`s give no `color`"]),
         "{notes:#?}"
     );
     assert!(
-        says(&notes, "4 outline `<cornerLocal>`s give no `height`"),
+        says(&notes, &["4 outline `<cornerLocal>`s give no `height`"]),
         "{notes:#?}"
     );
     assert!(
         says(
             &notes,
-            r#"1 `<object>`s have a `type` OpenDRIVE does not define ("-1")"#
+            &[r#"1 `<object>`s have a `type` OpenDRIVE does not define ("-1")"#]
         ),
         "{notes:#?}"
     );
     // Ancillary data is passed over whatever is in it, and that loses nothing.
-    assert!(!says(&notes, "userData"), "{notes:#?}");
+    assert!(!says(&notes, &["userData"]), "{notes:#?}");
 }
 
 #[test]
@@ -226,7 +225,7 @@ fn a_millimetre_between_linked_roads_and_lanes_is_closed_and_said() {
             .distance_to(road_2.reference_line.start_point())
             < 1e-9
     );
-    assert!(says(&notes, "1 roads end up to 0.0013 m"), "{notes:#?}");
+    assert!(says(&notes, &["1 roads end up to 0.0013 m"]), "{notes:#?}");
 
     // And the connecting road's lane, a millimetre to the side of road 2's, is
     // brought onto it, edges and all, so a Lanelet2 export shares the points.
@@ -242,7 +241,7 @@ fn a_millimetre_between_linked_roads_and_lanes_is_closed_and_said() {
         assert!(gap < 1e-9, "{gap}");
     }
     assert!(
-        says(&notes, "lane connections join lane ends up to"),
+        says(&notes, &["lane connections join lane ends up to"]),
         "{notes:#?}"
     );
 }
@@ -258,19 +257,21 @@ fn more_than_a_hairline_is_not_closed() {
         r#"<geometry s="0.0" x="100.0" y="0.2" hdg="0.0" length="20.0"><line/></geometry>"#,
     );
     let imported = from_xml(&apart).expect("the document should read");
+    let notes = &imported.approximations;
     assert!(
-        imported.approximations.iter().any(|note| [
-            "driving lane -1 of section 0 of road 2 is linked to",
-            "of road 3 in junction 10",
-            "0.200 m apart",
-            "the lane ends there"
-        ]
-        .iter()
-        .all(|fragment| note.contains(fragment))),
-        "{:#?}",
-        imported.approximations
+        says(
+            notes,
+            &[
+                "driving lane -1 of section 0 of road 2 is linked to",
+                "of road 3 in junction 10",
+                "0.200 m apart",
+                "the lane ends there"
+            ]
+        ),
+        "{notes:#?}"
     );
     let map = imported
+        .map
         .validate()
         .unwrap_or_else(|error| panic!("{error}"));
     let incoming = only_lane(&map, "2", 0);

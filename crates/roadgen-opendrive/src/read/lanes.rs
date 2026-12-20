@@ -35,15 +35,18 @@ use roadgen_core::semantics::{
 };
 use roadgen_core::topology::{Direction, LateralSide};
 use roadgen_core::units::{PositiveWidth, SpeedLimit};
+use roadgen_core::validation::IMPORTED_POSITION_TOLERANCE;
 
 use super::Approximations;
 use crate::error::ImportError;
 
 /// The narrowest a lane is allowed to be, metres.
 ///
-/// A millimetre: a lane the document takes to nothing is held here instead, which
-/// is below anything a consumer draws and above the zero `PositiveWidth` refuses.
-const MIN_WIDTH: f64 = 1e-3;
+/// A millimetre, a tenth of the [`IMPORTED_POSITION_TOLERANCE`] the map is
+/// validated to: a lane the document takes to nothing is held here instead, which
+/// is below anything a consumer draws and above the zero `PositiveWidth` refuses,
+/// and moves the lanes beyond it well within the tolerance.
+const MIN_WIDTH: f64 = IMPORTED_POSITION_TOLERANCE / 10.0;
 
 /// One `<laneSection>`: its lanes as the layout takes them, and the number the
 /// document gave each — outwards from the reference line on each side, which is

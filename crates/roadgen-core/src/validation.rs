@@ -10,13 +10,15 @@
 //! number. What is checked is everything that only becomes wrong once objects are
 //! put together — references, reciprocity, and geometry meeting up.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 
 use crate::error::{ValidationError, ValidationIssue};
+use crate::geometry::Point3;
+use crate::id::RoadId;
 use crate::map::{Lane, Map, Projection, Road};
 use crate::semantics::{LaneType, MapObjectKind};
-use crate::topology::{LaneConnection, LaneEnd, RoadEnd, RoadLinkTarget};
+use crate::topology::{Direction, LaneConnection, LaneEnd, LaneEndpoint, RoadEnd, RoadLinkTarget};
 
 /// How far apart two things may be before they count as disconnected.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -33,30 +35,27 @@ pub struct ValidationConfig {
     /// drawn to another — an imported one, from a country whose is lower — gives
     /// its own, and `None` leaves only what a deck physically needs.
     pub clearance: Option<f64>,
-    /// Whether two roads linked end to end must have reference lines that meet.
-    /// The builder lays every road out from a reference line that continues its
-    /// neighbour's, so for a map it generated a gap there is a fault. A document
-    /// from another tool may instead carry the difference in its `laneOffset` — two
-    /// reference lines 3.5 m apart whose lanes are offset by 3.5 m more on one of
-    /// them, and meet — so a map read from one is checked by its lanes: `false`
-    /// compares where the linked roads' lanes are, not their reference lines.
-    pub reference_lines_meet: bool,
-    /// How far a road on a structure may climb or fall per metre, or `None` to
-    /// leave the grade unchecked. By default [`crate::structure::STEEPEST`]: no
-    /// road the generators build is steeper. A map read from a file says how
-    /// steep its roads are, and the reader reports what is steeper rather than
-    /// refusing it.
-    pub steepest_grade: Option<f64>,
+    /// Whether the map was read from a document another tool wrote, which is held
+    /// to what the document says rather than to what the builder makes. Its
+    /// grades are as the document draws them — the reader reports a road on a
+    /// structure steeper than [`crate::structure::STEEPEST`] rather than it being
+    /// refused — and two roads linked end to end meet where any two lanes a
+    /// connection joins across the link do, for a document whose lanes on one
+    /// road start a lane further out than on the other.
+    pub imported: bool,
 }
 
 /// The position tolerance for a map read from a file, metres: a centimetre.
 ///
-/// A file written by another tool is only as exact as that tool: CARLA's maps,
-/// for one, store positions in single precision and round lane widths, and a lane
-/// whose width the document lets reach zero is held a hair above it by the reader,
-/// which moves every lane beyond it by up to that much. Lane ends that miss by
-/// less than this are lanes the document means to meet; the millimetre a generated
-/// map is held to would refuse them for the source's arithmetic, not its intent.
+/// A file written by another tool is only as exact as that tool. The reader
+/// closes the hairline gap it finds at each link, but a lane end it moves drags
+/// the edge it shares with the lane beside it, so what the file rounded — a lane
+/// a few millimetres wide on one road and absent from the next — can leave a link
+/// beside it open by as much. And a lane the document takes to nothing is held at
+/// the reader's narrowest width, a tenth of this, which moves every lane beyond it
+/// by up to that much. Lane ends that miss by less than this are lanes the
+/// document means to meet; the millimetre a generated map is held to would refuse
+/// them for the source's arithmetic, not its intent.
 pub const IMPORTED_POSITION_TOLERANCE: f64 = 1e-2;
 
 impl Default for ValidationConfig {
@@ -65,24 +64,31 @@ impl Default for ValidationConfig {
             position_tolerance: 1e-3,
             width_tolerance: 2e-2,
             clearance: Some(crate::structure::CLEARANCE),
-            reference_lines_meet: true,
-            steepest_grade: Some(crate::structure::STEEPEST),
+            imported: false,
         }
     }
 }
 
 impl ValidationConfig {
     /// The checks a map read from a file is held to: positions to
-    /// [`IMPORTED_POSITION_TOLERANCE`], linked roads compared by their lanes
-    /// rather than their reference lines, and no limit on grade — the file says
-    /// how steep its roads are, and the reader reports a grade steeper than
-    /// [`crate::structure::STEEPEST`]. Everything else as [`Default`].
+    /// [`IMPORTED_POSITION_TOLERANCE`], and [`ValidationConfig::imported`] set.
+    /// Everything else as [`Default`].
     pub fn imported() -> Self {
         ValidationConfig {
             position_tolerance: IMPORTED_POSITION_TOLERANCE,
-            reference_lines_meet: false,
-            steepest_grade: None,
+            imported: true,
             ..ValidationConfig::default()
+        }
+    }
+
+    /// The checks `map` is held to: [`ValidationConfig::imported`] for a map read
+    /// from a file ([`crate::map::MapMetadata::imported`]), the builder's own
+    /// otherwise.
+    pub fn for_map(map: &Map) -> Self {
+        if map.metadata.imported {
+            ValidationConfig::imported()
+        } else {
+            ValidationConfig::default()
         }
     }
 }
@@ -131,14 +137,17 @@ impl UnvalidatedMap {
             &self.0,
             config.position_tolerance.max(1e-2),
             config.clearance,
-            config.steepest_grade,
+            !config.imported,
             &mut issues,
         );
         issues
     }
 
+    /// Validates the map against the checks it is held to,
+    /// [`ValidationConfig::for_map`].
     pub fn validate(self) -> Result<ValidatedMap, ValidationError> {
-        self.validate_with(ValidationConfig::default())
+        let config = ValidationConfig::for_map(&self.0);
+        self.validate_with(config)
     }
 
     pub fn validate_with(self, config: ValidationConfig) -> Result<ValidatedMap, ValidationError> {
@@ -970,6 +979,7 @@ fn cross_section_direction(
 }
 
 fn check_road_links(map: &Map, config: ValidationConfig, issues: &mut Vec<ValidationIssue>) {
+    let gaps = RoadLinkGaps::new(map, config);
     for road in map.roads.iter() {
         for end in [RoadEnd::Start, RoadEnd::End] {
             let Some(target) = road.link.at(end) else {
@@ -1012,7 +1022,7 @@ fn check_road_links(map: &Map, config: ValidationConfig, issues: &mut Vec<Valida
                             gap: 0.0,
                         });
                     }
-                    let Some(gap) = road_link_gap(map, road, end, config) else {
+                    let Some(gap) = gaps.gap(road, end) else {
                         continue;
                     };
                     if gap > config.position_tolerance {
@@ -1033,78 +1043,91 @@ fn check_road_links(map: &Map, config: ValidationConfig, issues: &mut Vec<Valida
     }
 }
 
-/// How far apart two roads linked end to end are where they meet: their reference
-/// lines' ends, or — with [`ValidationConfig::reference_lines_meet`] off — their
-/// lanes'. `None` when the road's `end` is not linked to another road that is in
-/// the map, or either road is a junction connector: a connector's reference line
-/// runs down the middle of its single lane, so it deliberately does *not* meet
-/// the approach's, and what has to meet there is the lane geometry, which the
-/// connections are checked by.
+/// How far apart roads linked end to end are where they meet.
 ///
-/// Compared by the lanes, the gap is the nearer of two: between the roads' centre
-/// lanes — each reference line moved by its `laneOffset`, which is where the lanes
-/// of both are laid out from — and between the ends of any lanes a connection
-/// joins across the link, for a link where one road's lanes start one lane further
-/// out than the other's.
-pub fn road_link_gap(
-    map: &Map,
-    road: &Road,
-    end: RoadEnd,
-    config: ValidationConfig,
-) -> Option<f64> {
-    let Some(RoadLinkTarget::Road(other)) = road.link.at(end) else {
-        return None;
-    };
-    let neighbour = map.roads.get(&other.road)?;
-    if road.is_connector() || neighbour.is_connector() {
-        return None;
-    }
-    let reference = road
-        .endpoint(end)
-        .distance_to(neighbour.endpoint(other.end));
-    if config.reference_lines_meet {
-        return Some(reference);
-    }
-    let sampling = map.metadata.sampling;
-    let centre = |road: &Road, end: RoadEnd| {
-        let station = match end {
-            RoadEnd::Start => 0.0,
-            RoadEnd::End => road.horizontal_length().ok()?,
-        };
-        let frame = road.frame_at(station, sampling).ok()?;
-        Some(frame.origin + frame.left.scaled(road.lane_offset.evaluate(station)))
-    };
-    let mut gap = match (centre(road, end), centre(neighbour, other.end)) {
-        (Some(here), Some(there)) => here.distance_to(there),
-        _ => reference,
-    };
-    let at = |lane: &crate::topology::LaneEndpoint, road: &Road, end: RoadEnd| {
-        map.lanes
-            .get(&lane.lane)
-            .filter(|found| found.road == road.id && lane.end == end.as_lane_end())
-    };
-    for connection in map.connections.iter() {
-        let pair = match (
-            at(&connection.from, road, end),
-            at(&connection.to, neighbour, other.end),
-        ) {
-            (Some(a), Some(b)) => Some((a, b)),
-            _ => match (
-                at(&connection.from, neighbour, other.end),
-                at(&connection.to, road, end),
-            ) {
-                (Some(a), Some(b)) => Some((a, b)),
-                _ => None,
-            },
-        };
-        if let Some((a, b)) = pair {
-            let between = a
-                .endpoint(connection.from.end)
-                .distance_to(b.endpoint(connection.to.end));
-            gap = gap.min(between);
+/// Two roads meet where their centre lanes do: each reference line moved by its
+/// `laneOffset`, which is where the lanes of both are laid out from. The builder
+/// lays a road out from a reference line that continues its neighbour's, with
+/// offsets that agree, so for a map it generated that is where the reference lines
+/// meet; a document from another tool may instead carry the difference in its
+/// `laneOffset` — two reference lines 3.5 m apart whose lanes are offset by 3.5 m
+/// more on one of them, and meet.
+///
+/// For a map read from a file ([`ValidationConfig::imported`]) the gap is also no
+/// wider than between the ends of any two lanes a connection joins across the
+/// link, for a document whose lanes on one road start one lane further out than on
+/// the other.
+pub struct RoadLinkGaps<'a> {
+    map: &'a Map,
+    /// The connections that join a lane at each road end, by road and end; empty
+    /// unless the map is held to [`ValidationConfig::imported`].
+    across: HashMap<(&'a RoadId, RoadEnd), Vec<&'a LaneConnection>>,
+}
+
+impl<'a> RoadLinkGaps<'a> {
+    pub fn new(map: &'a Map, config: ValidationConfig) -> Self {
+        let mut across: HashMap<_, Vec<_>> = HashMap::new();
+        if config.imported {
+            for connection in map.connections.iter() {
+                for endpoint in [&connection.from, &connection.to] {
+                    if let Some(lane) = map.lanes.get(&endpoint.lane) {
+                        across
+                            .entry((&lane.road, endpoint.end.as_road_end()))
+                            .or_default()
+                            .push(connection);
+                    }
+                }
+            }
         }
+        RoadLinkGaps { map, across }
     }
-    Some(gap)
+
+    /// How far `road`'s `end` is from the road it is linked to. `None` when that
+    /// end is not linked to another road that is in the map, or either road is a
+    /// junction connector: a connector's reference line runs down the middle of its
+    /// single lane, so it deliberately does *not* meet the approach's, and what has
+    /// to meet there is the lane geometry, which the connections are checked by.
+    pub fn gap(&self, road: &Road, end: RoadEnd) -> Option<f64> {
+        let Some(RoadLinkTarget::Road(other)) = road.link.at(end) else {
+            return None;
+        };
+        let neighbour = self.map.roads.get(&other.road)?;
+        if road.is_connector() || neighbour.is_connector() {
+            return None;
+        }
+        let sampling = self.map.metadata.sampling;
+        let centre = |road: &Road, end: RoadEnd| {
+            let station = road.station_at_end(end).ok()?;
+            let frame = road.frame_at(station, sampling).ok()?;
+            Some(frame.offset(road.lane_offset.evaluate(station)))
+        };
+        let mut gap = match centre(road, end).zip(centre(neighbour, other.end)) {
+            Some((here, there)) => here.distance_to(there),
+            None => road
+                .endpoint(end)
+                .distance_to(neighbour.endpoint(other.end)),
+        };
+        let at = |endpoint: &LaneEndpoint, road: &Road, end: RoadEnd| {
+            self.map
+                .lanes
+                .get(&endpoint.lane)
+                .filter(|lane| lane.road == road.id && endpoint.end == end.as_lane_end())
+        };
+        for connection in self.across.get(&(&road.id, end)).into_iter().flatten() {
+            let joined = at(&connection.from, road, end)
+                .zip(at(&connection.to, neighbour, other.end))
+                .or_else(|| {
+                    at(&connection.from, neighbour, other.end).zip(at(&connection.to, road, end))
+                });
+            if let Some((from, to)) = joined {
+                let between = from
+                    .endpoint(connection.from.end)
+                    .distance_to(to.endpoint(connection.to.end));
+                gap = gap.min(between);
+            }
+        }
+        Some(gap)
+    }
 }
 
 fn check_connections(map: &Map, config: ValidationConfig, issues: &mut Vec<ValidationIssue>) {
@@ -1163,75 +1186,40 @@ fn check_connections(map: &Map, config: ValidationConfig, issues: &mut Vec<Valid
             });
         }
 
-        let gap = from
-            .endpoint(connection.from.end)
-            .distance_to(to.endpoint(connection.to.end));
+        let (gap, boundary_gap) = connection_gap(from, connection.from.end, to, connection.to.end);
         if gap > config.position_tolerance {
             issues.push(ValidationIssue::ConnectionGap {
                 connection: connection.id.clone(),
                 gap,
             });
         }
-
         // The lane boundaries have to meet too, or the lanelet export cannot share
         // the points that make two lanelets continuous.
-        let boundary_gap = boundary_gap(map, connection.from.end, from, connection.to.end, to);
-        match boundary_gap {
-            Err(detail) => issues.push(ValidationIssue::Geometry { detail }),
-            Ok(gap) if gap > config.position_tolerance => {
-                issues.push(ValidationIssue::GeometryDiscontinuity {
-                    detail: format!(
-                        "the lane boundaries of connection {} do not meet",
-                        connection.id
-                    ),
-                    gap,
-                })
-            }
-            Ok(_) => {}
+        if boundary_gap > config.position_tolerance {
+            issues.push(ValidationIssue::GeometryDiscontinuity {
+                detail: format!(
+                    "the lane boundaries of connection {} do not meet",
+                    connection.id
+                ),
+                gap: boundary_gap,
+            });
         }
     }
 }
 
-/// How far apart the lane ends a connection joins are: the farther of the two
-/// the connection is checked by, its lanes' centres and their paired boundaries
-/// (less the difference in width, which a split or a merge has). `None` when
-/// either lane is not in the map or its geometry cannot be sampled.
-pub fn connection_gap(map: &Map, connection: &LaneConnection) -> Option<f64> {
-    let from = map.lanes.get(&connection.from.lane)?;
-    let to = map.lanes.get(&connection.to.lane)?;
-    let centres = from
-        .endpoint(connection.from.end)
-        .distance_to(to.endpoint(connection.to.end));
-    let boundaries = boundary_gap(map, connection.from.end, from, connection.to.end, to).ok()?;
-    Some(centres.max(boundaries))
+/// How far apart the ends of two lanes a connection joins are, as validation
+/// measures them: between their centres, and between their paired boundaries less
+/// the difference in width, which a split or a merge has. A connection whose lanes
+/// meet is one where both are within the position tolerance.
+pub fn connection_gap(from: &Lane, from_end: LaneEnd, to: &Lane, to_end: LaneEnd) -> (f64, f64) {
+    let centres = from.endpoint(from_end).distance_to(to.endpoint(to_end));
+    (centres, boundary_gap(from_end, from, to_end, to))
 }
 
 /// How far apart the paired boundary endpoints of a connection are.
-fn boundary_gap(
-    map: &Map,
-    from_end: LaneEnd,
-    from: &Lane,
-    to_end: LaneEnd,
-    to: &Lane,
-) -> Result<f64, String> {
-    let config = map.metadata.sampling;
-    let from_travel = from.travel_geometry(config).map_err(|e| e.to_string())?;
-    let to_travel = to.travel_geometry(config).map_err(|e| e.to_string())?;
-    let leaving = from_end == from.direction.exit_end();
-    let entering = to_end == to.direction.entry_end();
-    let (from_left, from_right) = if leaving {
-        (from_travel.left.end_point(), from_travel.right.end_point())
-    } else {
-        (
-            from_travel.left.start_point(),
-            from_travel.right.start_point(),
-        )
-    };
-    let (to_left, to_right) = if entering {
-        (to_travel.left.start_point(), to_travel.right.start_point())
-    } else {
-        (to_travel.left.end_point(), to_travel.right.end_point())
-    };
+fn boundary_gap(from_end: LaneEnd, from: &Lane, to_end: LaneEnd, to: &Lane) -> f64 {
+    let (from_left, from_right) = travel_edges_at(from, from_end);
+    let (to_left, to_right) = travel_edges_at(to, to_end);
     // Lanes of different widths legitimately meet at a split or a merge; only the
     // narrower overlap has to line up, so compare the gap against the width
     // difference where they actually meet.
@@ -1249,7 +1237,21 @@ fn boundary_gap(
     } else {
         straight
     };
-    Ok((gap - slack).max(0.0))
+    (gap - slack).max(0.0)
+}
+
+/// The ends of a lane's boundaries at one of its ends, as the driver's left and
+/// right: what [`Lane::travel_geometry`] would give there, without reversing the
+/// curves to get it.
+fn travel_edges_at(lane: &Lane, end: LaneEnd) -> (Point3, Point3) {
+    let at = |curve: &crate::geometry::Curve3| match end {
+        LaneEnd::Start => curve.start_point(),
+        LaneEnd::End => curve.end_point(),
+    };
+    match lane.direction {
+        Direction::Forward => (at(&lane.left_boundary), at(&lane.right_boundary)),
+        Direction::Backward => (at(&lane.right_boundary), at(&lane.left_boundary)),
+    }
 }
 
 /// Whether a connection joins two pavements, which have no direction of travel:

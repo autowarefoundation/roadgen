@@ -4,12 +4,15 @@
 //! millimetres apart once a lane the document takes to nothing is held above it; a
 //! pavement linked to one of another width; a lane link to a lane that is not
 //! there; a ramp steeper than any road roadgen builds; a driving lane linked to
-//! the one beside it with no taper. Each is read, the map validates against
-//! [`Imported::validation`], and what was dropped is said — road, lane and gap.
-//! The builder's own checks still refuse what they refused.
+//! the one beside it with no taper. Each is read, the map validates — as a map
+//! read from a file, [`ValidationConfig::imported`] — and what was dropped is said:
+//! road, lane and gap. The builder's own checks still refuse what they refused.
 
+mod common;
+
+use common::says;
 use roadgen_core::prelude::*;
-use roadgen_core::validation::IMPORTED_POSITION_TOLERANCE;
+use roadgen_core::{RoadLink, ValidationConfig};
 use roadgen_opendrive::{from_xml, Imported};
 
 /// A straight road along x at height 0 and `y`, `length` long, with the given
@@ -66,14 +69,33 @@ fn document(roads: &[String]) -> String {
 
 const LANE: (f64, f64, f64, f64) = (3.5, 0.0, 0.0, 0.0);
 
-fn read(xml: &str) -> Imported {
-    from_xml(xml).unwrap_or_else(|error| panic!("{error}"))
+/// The map the document reads as, and what the reader said about it.
+fn read(xml: &str) -> (UnvalidatedMap, Vec<String>) {
+    let Imported {
+        map,
+        approximations,
+        ..
+    } = from_xml(xml).unwrap_or_else(|error| panic!("{error}"));
+    (map, approximations)
 }
 
-fn says(notes: &[String], fragments: &[&str]) -> bool {
-    notes
-        .iter()
-        .any(|note| fragments.iter().all(|fragment| note.contains(fragment)))
+/// The map, validated as a map read from a file is.
+fn validated(map: UnvalidatedMap) -> ValidatedMap {
+    map.validate().unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// What the builder's own checks, which a generated map is held to, refuse.
+fn strict_error(map: &UnvalidatedMap) -> String {
+    map.clone()
+        .validate_with(ValidationConfig::default())
+        .expect_err("the builder's own checks refuse it")
+        .to_string()
+}
+
+fn road_link<'a>(map: &'a ValidatedMap, road: &str) -> &'a RoadLink {
+    &map.road(&RoadId::new(road))
+        .expect("the road is there")
+        .link
 }
 
 /// The lane of `road`'s section `section` the document numbers `number` on the
@@ -122,38 +144,21 @@ fn offset_link(offset: f64) -> String {
 
 #[test]
 fn linked_roads_are_compared_by_their_lanes_not_their_reference_lines() {
-    let imported = read(&offset_link(-3.5));
-    let notes = imported.approximations.clone();
+    let (map, notes) = read(&offset_link(-3.5));
     assert!(!says(&notes, &["dropped"]), "{notes:#?}");
 
-    // The builder's own check compares the reference lines, which miss by 3.5 m.
-    let strict = imported
-        .map
-        .clone()
-        .validate()
-        .expect_err("the reference lines are 3.5 m apart");
-    assert!(strict.to_string().contains("do not meet"), "{strict}");
-
-    let map = imported
-        .validate()
-        .unwrap_or_else(|error| panic!("{error}"));
+    let map = validated(map);
     let from = lane_id(&map, "1", 0, -1);
     let to = lane_id(&map, "2", 0, -1);
     assert_eq!(map.successors(&from), vec![to]);
-    assert!(map
-        .road(&RoadId::new("1"))
-        .unwrap()
-        .link
-        .successor
-        .is_some());
+    assert!(road_link(&map, "1").successor.is_some());
 }
 
 #[test]
 fn linked_roads_whose_lanes_do_not_meet_either_are_unlinked_and_said() {
     // No offset to make up the 3.5 m: neither the reference lines nor the lanes
     // meet, so the lane link and then the road link are dropped.
-    let imported = read(&offset_link(0.0));
-    let notes = imported.approximations.clone();
+    let (map, notes) = read(&offset_link(0.0));
     assert!(
         says(
             &notes,
@@ -173,22 +178,10 @@ fn linked_roads_whose_lanes_do_not_meet_either_are_unlinked_and_said() {
         ),
         "{notes:#?}"
     );
-    let map = imported
-        .validate()
-        .unwrap_or_else(|error| panic!("{error}"));
+    let map = validated(map);
     assert!(map.successors(&lane_id(&map, "1", 0, -1)).is_empty());
-    assert!(map
-        .road(&RoadId::new("1"))
-        .unwrap()
-        .link
-        .successor
-        .is_none());
-    assert!(map
-        .road(&RoadId::new("2"))
-        .unwrap()
-        .link
-        .predecessor
-        .is_none());
+    assert!(road_link(&map, "1").successor.is_none());
+    assert!(road_link(&map, "2").predecessor.is_none());
 }
 
 #[test]
@@ -231,21 +224,14 @@ fn a_file_is_held_to_a_centimetre_not_a_millimetre() {
             ),
         ),
     ]);
-    let imported = read(&xml);
-    let notes = imported.approximations.clone();
+    let (map, notes) = read(&xml);
     assert!(!says(&notes, &["dropped"]), "{notes:#?}");
 
-    let strict = imported
-        .map
-        .clone()
-        .validate()
-        .expect_err("the lanes are millimetres apart");
-    assert!(strict.to_string().contains("connection"), "{strict}");
+    // The millimetre a generated map is held to refuses it.
+    let strict = strict_error(&map);
+    assert!(strict.contains("connection"), "{strict}");
 
-    assert!(imported.validation.position_tolerance == IMPORTED_POSITION_TOLERANCE);
-    let map = imported
-        .validate()
-        .unwrap_or_else(|error| panic!("{error}"));
+    let map = validated(map);
     for (from, to) in [(-1, -1), (-3, -2)] {
         assert_eq!(
             map.successors(&lane_id(&map, "1", 0, from)),
@@ -300,8 +286,7 @@ fn a_pavement_link_that_cannot_be_kept_is_dropped_and_said() {
             ),
         ),
     ]);
-    let imported = read(&xml);
-    let notes = imported.approximations.clone();
+    let (map, notes) = read(&xml);
     assert!(
         says(
             &notes,
@@ -314,9 +299,7 @@ fn a_pavement_link_that_cannot_be_kept_is_dropped_and_said() {
         ),
         "{notes:#?}"
     );
-    let map = imported
-        .validate()
-        .unwrap_or_else(|error| panic!("{error}"));
+    let map = validated(map);
     assert!(map.successors(&lane_id(&map, "1", 0, -2)).is_empty());
     // The road and its driving lane carry on as the document says.
     assert_eq!(
@@ -364,8 +347,7 @@ fn a_link_to_a_lane_that_is_not_there_is_dropped_and_said() {
         ]
         .join("\n"),
     )]);
-    let imported = read(&xml);
-    let notes = imported.approximations.clone();
+    let (map, notes) = read(&xml);
     assert!(
         says(
             &notes,
@@ -378,9 +360,7 @@ fn a_link_to_a_lane_that_is_not_there_is_dropped_and_said() {
         ),
         "{notes:#?}"
     );
-    let map = imported
-        .validate()
-        .unwrap_or_else(|error| panic!("{error}"));
+    let map = validated(map);
     // The shoulder's own link, written on the first section, still holds.
     assert_eq!(
         map.successors(&lane_id(&map, "1", 0, -2)),
@@ -413,24 +393,14 @@ fn a_ramp_steeper_than_roadgen_builds_is_said_not_refused() {
     </objects>
   </road>"#,
     );
-    let imported = read(&document(&[ramp]));
-    let notes = imported.approximations.clone();
+    let (map, notes) = read(&document(&[ramp]));
     assert!(
         says(&notes, &["road 1 climbs 15.00 %", "steeper than the 12 %"]),
         "{notes:#?}"
     );
-    let strict = imported
-        .map
-        .clone()
-        .validate()
-        .expect_err("15 % is steeper than the builder allows");
-    assert!(
-        strict.to_string().contains("no road is that steep"),
-        "{strict}"
-    );
-    let map = imported
-        .validate()
-        .unwrap_or_else(|error| panic!("{error}"));
+    let strict = strict_error(&map);
+    assert!(strict.contains("no road is that steep"), "{strict}");
+    let map = validated(map);
     assert_eq!(map.structures.len(), 1);
 }
 
@@ -461,8 +431,7 @@ fn a_merge_with_no_taper_ends_the_lane_that_does_not_narrow() {
         ]
         .join("\n"),
     )]);
-    let imported = read(&xml);
-    let notes = imported.approximations.clone();
+    let (map, notes) = read(&xml);
     assert!(
         says(
             &notes,
@@ -475,9 +444,7 @@ fn a_merge_with_no_taper_ends_the_lane_that_does_not_narrow() {
         ),
         "{notes:#?}"
     );
-    let map = imported
-        .validate()
-        .unwrap_or_else(|error| panic!("{error}"));
+    let map = validated(map);
     assert!(map.successors(&lane_id(&map, "1", 0, -2)).is_empty());
     assert_eq!(
         map.successors(&lane_id(&map, "1", 0, -1)),
