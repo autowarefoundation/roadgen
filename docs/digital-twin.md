@@ -259,7 +259,6 @@ give points, pictures and poses.
 ## What it does not do
 
 - An edit of a road or of the land makes the whole map's surface again, not that road's.
-
 - There are no levels of detail; tiles and `region` are what keeps a large scene small.
 - An asset's `collision` model is kept with the map and is not written to CARLA's package,
   which says so: CARLA makes its own.
