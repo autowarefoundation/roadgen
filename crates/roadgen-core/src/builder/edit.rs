@@ -309,7 +309,6 @@ impl MapBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::prelude::*;
 
     fn lanes(width: f64) -> Vec<LaneSpec> {
         [Direction::Forward, Direction::Backward]
