@@ -83,7 +83,9 @@ jobs:
           # for the importer that reads a document knowing nothing of roadgen.
           pip install maturin pytest pandas pyarrow sumolib protobuf grpcio-tools
           maturin build --release --out dist
-          pip install --find-links dist roadgen
+          # By its file: by name, pip takes the release on PyPI, whose version is higher
+          # than the one the manifests hold between releases.
+          pip install dist/*.whl
       - name: Test
         run: python -m pytest tests/python -q
         env:
@@ -95,7 +97,7 @@ jobs:
         run: |
           python -m venv /tmp/commonroad
           /tmp/commonroad/bin/pip install pytest lxml commonroad-io
-          /tmp/commonroad/bin/pip install --find-links dist roadgen
+          /tmp/commonroad/bin/pip install dist/*.whl
           /tmp/commonroad/bin/python -m pytest tests/python/test_commonroad.py -q
 
   # The scene in Blender: its tests skip without the `bpy` package, which is large and is
@@ -115,7 +117,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libgl1 libegl1 libsm6 libxi6 libxfixes3 libxkbcommon0 libxrender1 libxxf86vm1
           pip install maturin pytest numpy pillow "bpy==5.3.1"
           maturin build --release --out dist
-          pip install --find-links dist roadgen
+          pip install dist/*.whl
           python -c "import bpy"
       - name: Test
         run: python -m pytest tests/python -q -k "blender or scene or project or evaluate or joins"
