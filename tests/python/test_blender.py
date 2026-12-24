@@ -1,0 +1,304 @@
+"""The scene in a Blender that is there: kept up with the map, and rendered.
+
+Skipped without the `bpy` package. Everything is in one process, as it is when used."""
+
+import math
+
+import pytest
+
+import roadgen
+from roadgen.frames import Camera, Transform
+from roadgen.modeling import Model, attach
+
+bpy = pytest.importorskip("bpy")
+numpy = pytest.importorskip("numpy")
+
+from roadgen import blender  # noqa: E402
+
+SIGN = "object/trafficsign/main_0/end/stop"
+
+
+def box(size=1.0, height=2.0, color="#a04020"):
+    model = Model("box")
+    model.box((-size, -size, 0), (size, size, height), model.material("Paint", color))
+    return model
+
+
+@pytest.fixture
+def town(tmp_path):
+    m = roadgen.Map(name="town")
+    m.asset_root = tmp_path
+    main = m.add_road(
+        start=(0, 0, 0),
+        end=(100, 0, 0),
+        lanes=[
+            roadgen.Lane(3.5, "forward", left_marking="broken"),
+            roadgen.Lane(2.0, "forward", type_="sidewalk", height=(0.15, 0.15)),
+            roadgen.Lane(3.5, "backward"),
+        ],
+        name="main",
+    )
+    m.add_traffic_sign(main.lane(0), "stop")
+    m.fix_ground()
+    for name, x in (("a", 30), ("b", 40)):
+        attach(m, name, box(), position=(x, 10, 0), semantic_class="building")
+    return m
+
+
+@pytest.fixture
+def scene(town):
+    return blender.import_map(town, clear=True, tile_size=50.0)
+
+
+def down(name="down", centre=(35, 5, 0), extent=(40, 20)):
+    return blender.bev_camera(name, centre, extent, 0.25)
+
+
+def fingerprint():
+    """Everything of Blender's that is somebody's to look at, by name."""
+    out = {}
+    for thing in bpy.data.objects:
+        held = [thing.name, tuple(tuple(row) for row in thing.matrix_world), thing.data and thing.data.name]
+        if thing.type == "MESH":
+            co = numpy.empty(len(thing.data.vertices) * 3, "f4")
+            thing.data.vertices.foreach_get("co", co)
+            held += [co.tobytes(), tuple(slot.material and slot.material.name for slot in thing.material_slots)]
+        out[thing.get("roadgen_id", thing.name)] = out.get(
+            thing.get("roadgen_id", thing.name), ()
+        ) + tuple(held)
+    return out
+
+
+def test_everything_is_there_and_says_what_it_is(scene):
+    assert {t.get("roadgen_id") for t in bpy.data.objects} >= set(scene.state.objects)
+    road = scene.object("road/lane/main/0@0_-1")
+    assert road["roadgen_class"] == "road" and road["roadgen_tile"] == "0_-1"
+    assert road.users_collection[0].name == "RoadGen Tile 0_-1 Roads"
+    assert scene.object("asset/a").users_collection[0].name == "RoadGen Tile 0_0 Assets"
+    # Where the map has it, to a millimetre, whatever its own origin is.
+    corners = [road.matrix_world @ v.co for v in road.data.vertices]
+    low, high = scene.state.objects["road/lane/main/0@0_-1"]["bounds"]
+    assert min(c.x for c in corners) == pytest.approx(low[0], abs=1e-3)
+    assert max(c.y for c in corners) == pytest.approx(high[1], abs=1e-3)
+
+
+def test_assets_of_one_file_are_one_mesh(town, tmp_path):
+    shared = tmp_path / "assets" / "a.glb"
+    for number in range(5):
+        town.add_asset("tree%d" % number, shared, position=(number * 5, 30, 0))
+    scene = blender.import_map(town, clear=True)
+    meshes = {scene._parts("asset/tree%d" % n)[0].data.name for n in range(5)}
+    assert len(meshes) == 1
+
+
+def test_an_update_touches_what_changed_and_nothing_else(town, scene):
+    mine = bpy.data.objects.new("mine", bpy.data.meshes.new("mine"))
+    bpy.context.scene.collection.objects.link(mine)
+    bpy.context.view_layer.update()
+    before = fingerprint()
+    town.update_asset("a", position=(31, 11, 0))
+    patch = scene.update()
+    bpy.context.view_layer.update()
+    after = fingerprint()
+    assert set(patch.ids()) == {"asset/a"}
+    assert {name for name in after if after[name] != before.get(name)} == {"asset/a"}
+    assert before.keys() == after.keys()
+    assert scene.object("asset/a").location.x == 31
+    assert not scene.update()
+
+
+def test_what_is_swapped_out_is_let_go(town, scene):
+    count = lambda: (len(bpy.data.meshes), len(bpy.data.materials), len(bpy.data.objects))  # noqa: E731
+    before = count()
+    for height in (3.0, 4.0, 5.0):
+        attach(town, "a", box(height=height), position=(30, 10, 0), semantic_class="building")
+        assert scene.update().ids("REPLACE_ASSET") == ["asset/a"]
+        assert count() == before
+    town.remove_asset("a")
+    scene.update()
+    assert "asset/a" not in {t.get("roadgen_id") for t in bpy.data.objects}
+
+
+def test_the_scene_kept_up_is_the_scene_made_anew(town, scene, tmp_path):
+    town.update_lane("lane/main/0", width=[(0, 3.5), (50, 4.5), (100, 3.5)])
+    attach(town, "stop", box(0.3), elements=[SIGN])
+    town.update_asset("b", position=(45, 12, 0))
+    scene.update()
+    kept = scene.render(tmp_path / "kept", [down()], passes=("depth", "semantic", "element"))
+    scene = blender.import_map(town, clear=True, tile_size=50.0)
+    new = scene.render(tmp_path / "new", [down()], passes=("depth", "semantic", "element"))
+    assert kept["revision"] == new["revision"]
+    for name in ("down_depth.npy", "down_element.npy"):
+        numpy.testing.assert_array_equal(
+            numpy.load(tmp_path / "kept" / name), numpy.load(tmp_path / "new" / name)
+        )
+    semantic = [(tmp_path / f / "down_semantic.png").read_bytes() for f in ("kept", "new")]
+    assert semantic[0] == semantic[1]
+
+
+def test_what_somebody_deleted_or_renamed_is_found(scene):
+    scene.object("asset/a").name = "a house"
+    assert not scene.update()
+    assert scene.object("asset/a").name == "a house"
+    bpy.data.objects.remove(scene.object("asset/a"))
+    assert scene.update().ids() == ["asset/a"]
+    assert scene.object("asset/a") is not None
+
+
+def test_a_patch_for_another_state_is_made_one_for_this(town, scene):
+    town.update_asset("a", position=(31, 10, 0))
+    missed = scene.manager.update()
+    town.update_asset("b", position=(41, 10, 0))
+    patch = scene.manager.update()
+    done = scene.apply(patch)
+    assert set(done.ids()) == {"asset/a", "asset/b"} and patch.ids() == ["asset/b"]
+    assert not scene.apply(patch)
+    assert not scene.apply(done)
+    assert missed.after == patch.before
+
+
+def test_the_sky_changes_and_no_mesh_does(town, scene, tmp_path):
+    revision, before = town.surface_revision, fingerprint()
+    patch = scene.set_environment("sunset", sun_elevation_deg=10)
+    assert patch.counts() == {"UPDATE_ENVIRONMENT": 1}
+    after = fingerprint()
+    del before["RoadGen Sun"], after["RoadGen Sun"]
+    assert before == after and town.surface_revision == revision
+    assert not scene.set_environment(sun_elevation_deg=10)
+    scene.set_environment("night")
+    assert "RoadGen Sun" not in bpy.data.objects
+    assert len([w for w in bpy.data.worlds if w.get("roadgen_world")]) == 1
+
+
+def test_the_masks_are_of_what_is_there(scene, tmp_path):
+    done = scene.render(tmp_path, [down()], passes=blender.PASSES)
+    load = lambda name: numpy.load(tmp_path / ("down_%s.npy" % name))  # noqa: E731
+    # The middle of asset a, two metres up, 200 over the ground the camera hangs.
+    row, column = int((15 - 10) / 0.25), int((30 - 15) / 0.25)
+    assert load("depth")[row, column] == pytest.approx(198.0, abs=1e-3)
+    assert load("normal")[row, column] == pytest.approx((0, 0, 1), abs=1e-3)
+    names = {held["instance"]: held["id"] for held in done["objects"]}
+    assert names[load("instance")[row, column]] == "asset/a"
+    # And the lane under y = -1.
+    element = load("element")[int((15 + 1) / 0.25), column]
+    assert done["elements"][element - 1] == "lane/main/0"
+
+
+def test_a_camera_sees_a_point_where_the_frames_have_it(town, scene, tmp_path):
+    camera = Camera(
+        "odd", 320, 200, 300, 360, 100, 120, pose=Transform.looking_at((20, 0, 5), (30, 9, 1))
+    )
+    scene.render(tmp_path, [camera], passes=("depth", "instance"))
+    u, v, _ = camera.project((29, 9, 2))
+    depth = numpy.load(tmp_path / "odd_depth.npy")
+    eye, ray = camera.ray(int(u) + 3, int(v) + 3)
+    forward = camera.pose.rotation()
+    along = sum(r * row[2] for r, row in zip(ray, forward))
+    far = depth[int(v) + 3, int(u) + 3] / along
+    # On one of the two faces of the box that are towards the camera.
+    point = [e + far * r for e, r in zip(eye, ray)]
+    assert min(abs(point[0] - 29), abs(point[1] - 9)) < 2e-3
+
+
+def test_an_overlay_is_seen_where_it_was_laid(town, scene, tmp_path):
+    from roadgen.blender import _write_png
+
+    # Green at the top, blue at the bottom.
+    pixels = numpy.zeros((8, 8, 3))
+    pixels[:4, :, 1] = pixels[4:, :, 2] = 255
+    _write_png(tmp_path / "paint.png", pixels)
+    scene.set_environment(sun=False, zenith=(1, 1, 1), horizon=(1, 1, 1))
+    scene.manager.set_overlay("paint", tmp_path / "paint.png", (30, -1.5), (4, 2), heading=0.0)
+    patch = scene.update()
+    assert set(patch.counts()) == {"UPDATE_TEXTURE"}
+    scene.render(tmp_path, [down()], passes=("rgb",), samples=4)
+    seen = scene._pixels(str(tmp_path / "down_rgb.png"))
+    at = lambda x, y: seen[int((15 - y) / 0.25), int((x - 15) / 0.25), :3]  # noqa: E731
+    # Its top is towards the east.
+    assert at(30.6, -1.5).argmax() == 1 and at(29.4, -1.5).argmax() == 2
+    assert numpy.ptp(at(32.0, -1.5)) < 0.1
+
+
+def test_fog_is_thicker_farther_away(scene, tmp_path):
+    camera = Camera("far", 64, 48, 60, pose=Transform.looking_at((0, 0, 3), (100, 0, 0)))
+    scene.set_environment("clear", fog_density=0.03, fog_color=(1, 0, 0))
+    scene.render(tmp_path, [camera], passes=("rgb",), samples=2)
+    seen = scene._pixels(str(tmp_path / "far_rgb.png"))
+    assert seen[10, 32, 0] > 0.95 and seen[10, 32, 1] < 0.05  # the sky
+    assert seen[47, 32, 1] > 0.1  # the road beneath
+
+
+def test_a_scene_is_taken_up_where_it_was_left(town, scene, tmp_path):
+    scene.set_camera("front", camera=Camera("front", 64, 48, 60))
+    scene.manager.set_look("asset/b", color=(0, 1, 0))
+    scene.update()
+    scene.save(tmp_path / "scene.blend")
+    blender._clear(bpy)
+    again = blender.open_scene(tmp_path / "scene.blend", town)
+    assert not again.update() and list(again.cameras) == ["front"]
+    town.update_asset("a", position=(33, 10, 0))
+    assert again.update().ids() == ["asset/a"]
+
+
+def test_a_folder_is_followed(town, tmp_path):
+    from roadgen.scene import SceneManager
+
+    manager = SceneManager(town, tile_size=50.0)
+    manager.update().state.write(tmp_path / "scene")
+    scene = blender.load(tmp_path / "scene")
+    town.update_asset("a", position=(33, 10, 0))
+    manager.update().state.write(tmp_path / "scene")
+    assert scene.sync(tmp_path / "scene").ids() == ["asset/a"]
+    with pytest.raises(blender.BlenderError):
+        scene.update()
+
+
+def test_a_blender_is_started_for_a_folder(town, tmp_path):
+    from roadgen.scene import SceneManager
+
+    SceneManager(town).update().state.write(tmp_path / "scene")
+    done = blender.render(tmp_path / "scene", [down()], tmp_path / "out", passes=("semantic",))
+    assert done["renders"][0]["files"] == {"semantic": "down_semantic.png"}
+    with pytest.raises(blender.BlenderError):
+        blender.render(tmp_path / "nothing", [down()], tmp_path / "out")
+
+
+def test_a_cube_is_the_sky_all_round(scene, tmp_path):
+    from roadgen.blender import _write_png
+
+    colors = {
+        "px": (255, 0, 0),
+        "nx": (0, 255, 255),
+        "py": (0, 255, 0),
+        "ny": (255, 0, 255),
+        "pz": (0, 0, 255),
+        "nz": (255, 255, 0),
+    }
+    (tmp_path / "cube").mkdir()
+    for name, color in colors.items():
+        _write_png(tmp_path / "cube" / (name + ".png"), numpy.full((8, 8, 3), color))
+    scene.set_environment(skybox=str(tmp_path / "cube"), sun=False, ambient_strength=0.0)
+    towards = {"px": (1, 0, 0.3), "nx": (-1, 0, 0.3), "py": (0, 1, 0.3), "ny": (0, -1, 0.3), "pz": (0.05, 0, 1)}
+    cameras = [
+        Camera(name, 16, 16, 60, pose=Transform.looking_at((50, 0, 50), [50 + x, y, 50 + z]))
+        for name, (x, y, z) in towards.items()
+    ]
+    scene.render(tmp_path, cameras, passes=("rgb",), samples=1)
+    for name in towards:
+        seen = scene._pixels(str(tmp_path / ("%s_rgb.png" % name)))[8, 8, :3] * 255
+        assert seen == pytest.approx(colors[name], abs=3), name
+    # Turned a quarter clockwise, the north is in the east.
+    scene.set_environment(rotation_deg=90)
+    scene.render(tmp_path, cameras[:1], passes=("rgb",), samples=1)
+    seen = scene._pixels(str(tmp_path / "px_rgb.png"))[8, 8, :3] * 255
+    assert seen == pytest.approx(colors["py"], abs=3)
+
+
+def test_a_model_made_in_blender_is_an_asset(town, scene, tmp_path):
+    def post(bpy, height):
+        bpy.ops.mesh.primitive_cylinder_add(radius=0.1, depth=height, location=(0, 0, height / 2))
+
+    blender.model_asset(post, tmp_path / "post.glb", 3.0)
+    town.add_asset("post", tmp_path / "post.glb", position=(10, 10, 0))
+    [mesh] = town.asset_meshes(["post"])
+    assert mesh.bounds[1][2] == pytest.approx(3.0) and math.isclose(mesh.bounds[0][2], 0, abs_tol=1e-6)
