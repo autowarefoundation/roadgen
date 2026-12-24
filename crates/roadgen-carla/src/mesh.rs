@@ -61,6 +61,19 @@ pub struct Mesh {
     /// whose name holds `Yellow`, so the colours have to be slots of one mesh rather
     /// than two meshes of one colour.
     pub slots: Vec<usize>,
+    /// The IR elements the mesh is made for, by their IDs, the most specific first:
+    /// a lane and then its road, a building and then its parts. Empty for a surface
+    /// no element of the IR states, which the land round an unstated terrain is.
+    ///
+    /// None of the files CARLA imports carries this; it is what
+    /// [`crate::scene`] hands on so that a mesh can be found from the element it
+    /// draws, and an element from whatever pixel shows it.
+    pub elements: Vec<String>,
+    /// Which of `elements` each triangle belongs to, parallel to `triangles`:
+    /// the lines painted on a road are one mesh, and each is some lane's boundary.
+    pub owners: Vec<Option<usize>>,
+    /// The element the next triangles pushed belong to.
+    owner: Option<usize>,
 }
 
 impl Mesh {
@@ -73,7 +86,60 @@ impl Mesh {
             triangles: Vec::new(),
             materials: vec![material],
             slots: Vec::new(),
+            elements: Vec::new(),
+            owners: Vec::new(),
+            owner: None,
         }
+    }
+
+    /// From here on, every triangle added is `element`'s, until the next call.
+    pub fn begin(&mut self, element: impl ToString) {
+        let element = element.to_string();
+        let index = match self.elements.iter().position(|held| *held == element) {
+            Some(index) => index,
+            None => {
+                self.elements.push(element);
+                self.elements.len() - 1
+            }
+        };
+        self.owner = Some(index);
+    }
+
+    /// Names another element the mesh is made for, which owns none of its
+    /// triangles by itself: the road a lane's surface is part of.
+    pub fn also(&mut self, element: impl ToString) {
+        let element = element.to_string();
+        if !self.elements.contains(&element) {
+            self.elements.push(element);
+        }
+    }
+
+    /// Makes the whole mesh `element`'s, whatever has been added to it already
+    /// without an owner of its own.
+    pub fn belongs_to(&mut self, element: impl ToString) {
+        self.begin(element);
+        let owner = self.owner;
+        for held in &mut self.owners {
+            if held.is_none() {
+                *held = owner;
+            }
+        }
+    }
+
+    /// The mesh turned by `heading` about the vertical through its origin and then
+    /// moved to `position`: a post's mesh, which is drawn round its own foot, where
+    /// it stands.
+    pub fn placed(&self, position: Point3, heading: f64) -> Mesh {
+        let (sin, cos) = heading.sin_cos();
+        let mut mesh = self.clone();
+        for point in &mut mesh.positions {
+            *point = Point3::new(
+                position.x + point.x * cos - point.y * sin,
+                position.y + point.x * sin + point.y * cos,
+                position.z + point.z,
+            );
+        }
+        mesh
     }
 
     pub fn is_empty(&self) -> bool {
@@ -264,6 +330,7 @@ impl Mesh {
     fn push_triangle(&mut self, triangle: [u32; 3], slot: usize) {
         self.triangles.push(triangle);
         self.slots.push(slot);
+        self.owners.push(self.owner);
     }
 
     /// Whether every triangle uses the same slot, which is what lets the FBX say so

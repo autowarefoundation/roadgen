@@ -96,7 +96,7 @@ pub use map::{
 pub use semantics::{
     BoundaryMarking, FormOfWay, LaneType, LightArrow, LightBulb, LightColor, LightHead, MapObject,
     MapObjectKind, MarkingColor, ObjectGeometry, PavedSurface, Pavement, PavementProfile,
-    RoadMarking, RoadType, TrafficRule, UnpavedSurface,
+    RoadMarking, RoadType, SemanticClass, TrafficRule, UnpavedSurface,
 };
 pub use site::Site;
 pub use structure::{

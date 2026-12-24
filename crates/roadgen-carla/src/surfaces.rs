@@ -106,6 +106,11 @@ pub struct SurfaceConfig {
     /// displaces it, along the road and across it, at most: a feature finer than
     /// this is sampled at its own resolution instead.
     pub relief_cell: f64,
+    /// A zebra crossing's bar, across the road, and then the gap after it.
+    pub crosswalk_bar: f64,
+    pub crosswalk_gap: f64,
+    /// How deep a stop line is painted, along the road.
+    pub stop_line_depth: f64,
 }
 
 impl Default for SurfaceConfig {
@@ -125,6 +130,9 @@ impl Default for SurfaceConfig {
             ground_extent: 150.0,
             ground_cell: 10.0,
             relief_cell: 0.1,
+            crosswalk_bar: crate::crosswalks::BAR,
+            crosswalk_gap: crate::crosswalks::GAP,
+            stop_line_depth: crate::crosswalks::STOP_LINE_DEPTH,
         }
     }
 }
@@ -196,8 +204,12 @@ pub fn build(map: &Map, map_name: &str, config: &SurfaceConfig) -> Vec<Mesh> {
             let extra = layout.relief_rungs(map, road, &within);
             let refined = refine(&within, &extra, &layout);
             let surface: &[Cross] = refined.as_deref().unwrap_or(&within);
+            let first = meshes.len();
             layout.surfaces(surface, map_name, &mut ordinal, &mut meshes);
             layout.markings(surface, map_name, config, &mut ordinal, &mut meshes);
+            for mesh in &mut meshes[first..] {
+                mesh.also(&road.id);
+            }
             // The land meets the road only where the road is on the ground: a
             // stretch on a bridge has the land under it, one in a tunnel the land
             // over it, and neither has a verge.
@@ -225,7 +237,15 @@ pub fn build(map: &Map, map_name: &str, config: &SurfaceConfig) -> Vec<Mesh> {
     };
     land.bores(crate::structures::bores(map));
     land.decks(crate::structures::decks(map));
-    if let Some(terrain) = land.mesh(ground.as_ref(), verge, map_name, &mut ordinal) {
+    if let Some(mut terrain) = land.mesh(ground.as_ref(), verge, map_name, &mut ordinal) {
+        // One mesh over every surface the map states, so it is the first's only
+        // where there is no other.
+        if let [surface] = map.tin_surfaces.iter().collect::<Vec<_>>()[..] {
+            terrain.belongs_to(&surface.id);
+        }
+        for surface in map.tin_surfaces.iter() {
+            terrain.also(&surface.id);
+        }
         meshes.push(terrain);
     }
     meshes.extend(crate::water::meshes(map, map_name, &mut ordinal));
@@ -781,6 +801,7 @@ impl<'a> Layout<'a> {
             // Both gutters come out of one lane, so a lane narrow enough for either to
             // be clamped has to be checked against their sum rather than against each.
             let (inner_gutter, outer_gutter) = share(inner_gutter, outer_gutter);
+            let first = out.len();
 
             if inner_gutter > 0.0 {
                 self.band(
@@ -860,6 +881,11 @@ impl<'a> Layout<'a> {
                     ordinals,
                     out,
                 );
+            }
+            // Everything the lane is surfaced with, its kerb included, is the
+            // lane's.
+            for mesh in &mut out[first..] {
+                mesh.belongs_to(&lane.id);
             }
         }
     }
@@ -1105,6 +1131,7 @@ impl<'a> Layout<'a> {
                 Some(lane) => lane.left_marking,
                 None => self.lanes[cut - 1].right_marking,
             };
+            mesh.begin(&self.lanes[cut.min(self.lanes.len() - 1)].id);
             let lines: &[f64] = match boundary.marking {
                 RoadMarking::None | RoadMarking::Curbstone => continue,
                 RoadMarking::Solid | RoadMarking::Broken => &[0.0],
@@ -1221,23 +1248,29 @@ impl<'a> Layout<'a> {
                 // rail on the outside of the face.
                 let lift = move |station: f64| edge_rise(side, station);
                 let ground = |_: f64| 0.0;
-                let (first, second): (Lift, Lift) = if side == 0 {
+                let (one, other): (Lift, Lift) = if side == 0 {
                     (Box::new(ground), Box::new(lift))
                 } else {
                     (Box::new(lift), Box::new(ground))
                 };
+                let already = out.len();
                 self.band(
                     rungs,
                     move |cuts| cuts[cut],
                     move |cuts| cuts[cut],
-                    first,
-                    second,
+                    one,
+                    other,
                     Role::Curb,
                     materials::CURB,
                     map_name,
                     ordinals,
                     out,
                 );
+                let lane = self.lanes[if side == 0 { first } else { last }];
+                for mesh in &mut out[already..] {
+                    mesh.belongs_to(&lane.id);
+                    mesh.also(&lane.road);
+                }
             }
             crate::terrain::Flank { rail, toe }
         });
@@ -1359,6 +1392,8 @@ fn puddles(map: &Map, map_name: &str, ordinals: &mut Ordinals) -> Vec<Mesh> {
             materials::STILL_WATER,
         );
         mesh.sheet(&positions, &triangles, 0);
+        mesh.belongs_to(&feature.id);
+        mesh.also(&feature.road);
         out.push(mesh);
     }
     out
@@ -1503,6 +1538,7 @@ pub fn buildings(map: &Map, map_name: &str, ordinals: &mut Ordinals) -> Vec<Mesh
             Role::Building,
             wall_material(&building.kind),
         );
+        mesh.begin(&building.id);
         let walls = mesh.materials[0];
         let parts = map.parts_of(&building.id);
         // The door goes on the part that stands on the ground, which is the lowest
@@ -1513,6 +1549,7 @@ pub fn buildings(map: &Map, map_name: &str, ordinals: &mut Ordinals) -> Vec<Mesh
             .fold(f64::INFINITY, f64::min);
         for part in parts {
             let solid = &part.solid;
+            mesh.begin(&part.id);
             let faces = solid.shell();
             // `Solid::shell` returns the base, then one quad per wall, then the roof:
             // the split is the footprint's own vertex count, which is exact where

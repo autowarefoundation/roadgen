@@ -305,6 +305,7 @@ pub fn meshes(
             Role::Structure,
             material,
         );
+        mesh.begin(&structure.id);
         match &structure.kind {
             StructureKind::Bridge(bridge) => {
                 let carried: Vec<Vec<Row>> = structure
@@ -331,8 +332,10 @@ pub fn meshes(
                         MapObjectKind::Barrier { structure: Some(of), .. } if *of == structure.id
                     )
                 }) {
+                    mesh.begin(&parapet.id);
                     crate::barriers::raise(&mut mesh, parapet, map.metadata.sampling);
                 }
+                mesh.begin(&structure.id);
                 for support in &bridge.supports {
                     let ring = support.footprint.points();
                     let top = support.footprint.lowest();
@@ -369,6 +372,7 @@ pub fn meshes(
                                     material,
                                 ),
                             ));
+                            mesh.begin(&structure.id);
                         }
                         bore(
                             &mut mesh,

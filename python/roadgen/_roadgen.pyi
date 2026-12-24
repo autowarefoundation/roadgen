@@ -390,6 +390,21 @@ class Map:
         sun_azimuth: Optional[float] = None,
         trace: bool = True,
     ) -> dict[str, Any]: ...
+    def meshes(
+        self,
+        name: Optional[str] = None,
+        buildings: Optional[str] = None,
+        furniture: Optional[bool] = None,
+    ) -> list[Mesh]:
+        """Every mesh of the map's 3D scene: the triangles `export_carla` writes, each
+        with what it is and which IR elements it draws."""
+    def set_surface(self, **settings: float) -> None:
+        """Sets how the roads' surface is built, in metres, for every export that builds
+        one: `kerb_height`, `gutter_width`, `marking_width`, `marking_rise`, `dash_on`,
+        `dash_off`, `crosswalk_bar`, `crosswalk_gap`, `stop_line_depth`, `verge_width`,
+        `ground_extent`, `ground_cell`, `relief_cell`."""
+    def surface(self) -> dict[str, float]:
+        """Every setting `set_surface` takes, as it is."""
     def export_pointcloud_map(
         self,
         directory: str,
@@ -626,6 +641,36 @@ class Map:
     def successors(self, lane: str) -> list[str]: ...
     def lane_centerline(self, lane: str) -> list[Point]: ...
 
+class Mesh:
+    """One mesh of the map's scene, in the map's frame: metres, right-handed, x east,
+    y north, z up."""
+
+    name: str
+    semantic_class: str
+    semantic_id: int
+    elements: list[str]
+    generation: str
+    vertex_count: int
+    triangle_count: int
+    vertices: list[Point]
+    triangles: list[tuple[int, int, int]]
+    uvs: list[tuple[float, float]]
+    materials: list[str]
+    material_indices: list[int]
+    element_indices: list[int]
+    def vertex_bytes(self) -> bytes:
+        """`vertices` as little-endian float64."""
+    def normal_bytes(self) -> bytes:
+        """A unit normal per vertex, as little-endian float64."""
+    def uv_bytes(self) -> bytes:
+        """`uvs` as little-endian float64."""
+    def triangle_bytes(self) -> bytes:
+        """`triangles` as little-endian uint32."""
+    def material_bytes(self) -> bytes:
+        """`material_indices` as little-endian int32."""
+    def element_bytes(self) -> bytes:
+        """`element_indices` as little-endian int32: -1 where no element is stated."""
+
 class Trace:
     """The IR dump and trace files of one map, joined.
 
@@ -673,6 +718,12 @@ def read_proto(path: str) -> Map:
     program to the same schema, read as a map that exports like any other and
     cannot be added to. A map first read from OpenDRIVE is validated as it was then,
     to the file's precision."""
+
+def mesh_materials() -> dict[str, dict[str, Any]]:
+    """Every material a mesh may name: colour, roughness and texture."""
+
+def semantic_classes() -> dict[str, int]:
+    """Every semantic class and its number in CARLA's segmentation."""
 
 def proto_schema() -> dict[str, str]:
     """The IR's Protocol Buffers schema, `{import path: source}`, for `protoc`."""

@@ -86,6 +86,7 @@ pub mod mesh;
 pub mod obj;
 pub mod package;
 pub mod pointcloud;
+pub mod scene;
 pub mod script;
 pub mod structures;
 pub mod surfaces;
@@ -109,6 +110,7 @@ pub use materials::Material;
 pub use mesh::Mesh;
 pub use package::{Descriptor, MapEntry, PropEntry, TextureManifest, WaterMaterials};
 pub use pointcloud::{PointCloudConfig, PointCloudMap};
+pub use scene::{scene, SceneMesh};
 pub use surfaces::SurfaceConfig;
 pub use tags::{Folder, Label, Role};
 

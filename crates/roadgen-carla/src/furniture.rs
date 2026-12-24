@@ -640,6 +640,7 @@ fn light(
         Role::TrafficLight,
         materials::STEEL,
     );
+    mesh.begin(&object.id);
     let steel = mesh.slot_for(materials::STEEL);
     let housing = mesh.slot_for(materials::HOUSING);
     let mut lamps = Mesh::new(
@@ -647,6 +648,7 @@ fn light(
         Role::TrafficLight,
         materials::LAMP_RED,
     );
+    lamps.begin(&object.id);
     // Every head has the three, in this order, whatever its bulbs show.
     for material in [
         materials::LAMP_RED,
@@ -769,6 +771,7 @@ fn sign(
         Role::TrafficSign,
         materials::STEEL,
     );
+    mesh.begin(&object.id);
     let steel = mesh.slot_for(materials::STEEL);
     let face = mesh.slot_for(match kind {
         SignKind::Stop => materials::PLATE_RED,

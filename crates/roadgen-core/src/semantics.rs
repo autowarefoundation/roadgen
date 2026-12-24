@@ -648,6 +648,111 @@ impl TrafficRule {
     }
 }
 
+/// What a surface of the 3D scene is, for whoever segments a picture of it.
+///
+/// One list for everything that draws the map, so that a rendered mask and CARLA's
+/// semantic camera say the same thing about the same road: [`id`](Self::id) is the
+/// value CARLA's `CityObjectLabel` gives the class. A kerb and a gutter are classes
+/// of their own by name and pavement by number, which is what CARLA files them as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SemanticClass {
+    Road,
+    RoadMarking,
+    Sidewalk,
+    Curb,
+    Gutter,
+    Terrain,
+    Water,
+    Structure,
+    Building,
+    Wall,
+    Fence,
+    GuardRail,
+    Pole,
+    TrafficLight,
+    TrafficSign,
+    Vegetation,
+    /// Street furniture and anything else that stands still.
+    Static,
+    Other,
+}
+
+impl SemanticClass {
+    pub const ALL: [SemanticClass; 18] = [
+        SemanticClass::Road,
+        SemanticClass::RoadMarking,
+        SemanticClass::Sidewalk,
+        SemanticClass::Curb,
+        SemanticClass::Gutter,
+        SemanticClass::Terrain,
+        SemanticClass::Water,
+        SemanticClass::Structure,
+        SemanticClass::Building,
+        SemanticClass::Wall,
+        SemanticClass::Fence,
+        SemanticClass::GuardRail,
+        SemanticClass::Pole,
+        SemanticClass::TrafficLight,
+        SemanticClass::TrafficSign,
+        SemanticClass::Vegetation,
+        SemanticClass::Static,
+        SemanticClass::Other,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SemanticClass::Road => "road",
+            SemanticClass::RoadMarking => "road_marking",
+            SemanticClass::Sidewalk => "sidewalk",
+            SemanticClass::Curb => "curb",
+            SemanticClass::Gutter => "gutter",
+            SemanticClass::Terrain => "terrain",
+            SemanticClass::Water => "water",
+            SemanticClass::Structure => "structure",
+            SemanticClass::Building => "building",
+            SemanticClass::Wall => "wall",
+            SemanticClass::Fence => "fence",
+            SemanticClass::GuardRail => "guard_rail",
+            SemanticClass::Pole => "pole",
+            SemanticClass::TrafficLight => "traffic_light",
+            SemanticClass::TrafficSign => "traffic_sign",
+            SemanticClass::Vegetation => "vegetation",
+            SemanticClass::Static => "static",
+            SemanticClass::Other => "other",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<SemanticClass> {
+        let value = value.to_ascii_lowercase().replace(['-', ' '], "_");
+        SemanticClass::ALL
+            .into_iter()
+            .find(|class| class.as_str() == value)
+    }
+
+    /// The value CARLA's semantic segmentation gives this class
+    /// (`CityObjectLabel`), which is what a rendered mask holds too.
+    pub fn id(self) -> u8 {
+        match self {
+            SemanticClass::Road => 1,
+            SemanticClass::Sidewalk | SemanticClass::Curb | SemanticClass::Gutter => 2,
+            SemanticClass::Building => 3,
+            SemanticClass::Wall => 4,
+            SemanticClass::Fence => 5,
+            SemanticClass::Pole => 6,
+            SemanticClass::TrafficLight => 7,
+            SemanticClass::TrafficSign => 8,
+            SemanticClass::Vegetation => 9,
+            SemanticClass::Terrain => 10,
+            SemanticClass::Static => 20,
+            SemanticClass::Other => 22,
+            SemanticClass::Water => 23,
+            SemanticClass::RoadMarking => 24,
+            SemanticClass::Structure => 26,
+            SemanticClass::GuardRail => 28,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

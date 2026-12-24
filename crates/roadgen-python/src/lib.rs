@@ -33,6 +33,7 @@ use roadgen_buildings::Rules as BuildingRules;
 use roadgen_carla::environment::{self, HeapSpec, PadSpec, PitSpec, RampSpec};
 
 mod highway;
+mod scene;
 mod trace;
 
 fn value_error<E: std::fmt::Display>(error: E) -> PyErr {
@@ -576,6 +577,8 @@ pub struct PyMap {
     /// What generating the places onto the map last came to: where a rule could
     /// not be kept, or only just.
     notes: Vec<String>,
+    /// How the roads' surface is built, for every export that builds one.
+    surface: roadgen_carla::SurfaceConfig,
 }
 
 /// Where a map comes from: the builder its roads are added to, or a file it was
@@ -611,6 +614,7 @@ impl PyMap {
             land: None,
             places: environment::Places::default(),
             notes: Vec::new(),
+            surface: roadgen_carla::SurfaceConfig::default(),
         }
     }
 }
@@ -669,6 +673,7 @@ impl PyMap {
             land: None,
             places: environment::Places::default(),
             notes: Vec::new(),
+            surface: roadgen_carla::SurfaceConfig::default(),
         })
     }
 
@@ -3394,6 +3399,7 @@ impl PyMap {
             Some(name) => roadgen_carla::PackageConfig::new(name),
             None => roadgen_carla::PackageConfig::for_map(map),
         };
+        config.surfaces = self.surface;
         if let Some(package) = package {
             config = config.with_package(package);
         }
@@ -3787,6 +3793,9 @@ fn _roadgen(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<highway::PyCorridorPlan>()?;
     module.add_class::<PyAlignment>()?;
     module.add_class::<trace::PyTrace>()?;
+    module.add_class::<scene::PyMesh>()?;
+    module.add_function(wrap_pyfunction!(scene::mesh_materials, module)?)?;
+    module.add_function(wrap_pyfunction!(scene::semantic_classes, module)?)?;
     module.add_function(wrap_pyfunction!(read_opendrive, module)?)?;
     module.add_function(wrap_pyfunction!(read_proto, module)?)?;
     module.add_function(wrap_pyfunction!(proto_schema, module)?)?;

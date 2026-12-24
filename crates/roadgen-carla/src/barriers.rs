@@ -67,6 +67,7 @@ pub fn berms(map: &Map, map_name: &str, ordinals: &mut Ordinals) -> Vec<Mesh> {
             role,
             material,
         );
+        mesh.begin(&object.id);
         solid(&mut mesh, object, *height, slope, sampling);
         meshes.push(mesh);
     }

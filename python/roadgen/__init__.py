@@ -116,12 +116,14 @@ from ._roadgen import (
     Lane,
     LaneRef,
     Map,
+    Mesh,
     Pit,
     Road,
     Trace,
     __version__,
     building_presets,
     building_rules,
+    mesh_materials,
     proto_schema,
     read_opendrive,
     read_proto,
@@ -130,6 +132,7 @@ from ._roadgen import (
     render_gpudrive,
     render_opendrive,
     render_sumo,
+    semantic_classes,
 )
 from .furniture import CarlaFurnitureError, carla_furniture
 from .pack_assets import CarlaPackAssetsError, carla_pack_assets
@@ -148,6 +151,7 @@ __all__ = [
     "Lane",
     "LaneRef",
     "Map",
+    "Mesh",
     "Pit",
     "Road",
     "TextureError",
@@ -155,6 +159,7 @@ __all__ = [
     "__version__",
     "building_presets",
     "building_rules",
+    "mesh_materials",
     "fetch_textures",
     "carla_furniture",
     "CarlaFurnitureError",
@@ -175,5 +180,6 @@ __all__ = [
     "read_proto",
     "render_opendrive",
     "render_sumo",
+    "semantic_classes",
     "texture_manifest",
 ]
