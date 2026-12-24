@@ -8,13 +8,16 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::asset::{Asset, Evidence, MarkingStyle};
+use crate::buildings::{Building, BuildingPart, Frontage, Solid};
 use crate::error::{BuildError, GeometryError};
 use crate::geometry::{
     Arc3, Bezier3, Curve3, LaneHeight, Point3, Poly3Piece, Poly3Profile, Polyline3, SamplingConfig,
     Taper, UnitVector3, Vector3, VerticalProfile, WidthProfile,
 };
 use crate::id::{
-    ConnectionId, InterchangeId, JunctionId, LaneId, ObjectId, RoadId, SurfaceFeatureId,
+    AssetId, BuildingId, BuildingPartId, ConnectionId, InterchangeId, JunctionId, LaneId, ObjectId,
+    RoadId, SurfaceFeatureId,
 };
 use crate::layout::{self, RoadGeometry, SectionLayout};
 use crate::map::{CrossSection, Lane, Map, MapMetadata, Road};
@@ -30,6 +33,7 @@ use crate::topology::{
     Direction, Junction, LaneConnection, LaneEnd, LaneEndpoint, LateralSide, RoadEnd, RoadEndpoint,
     RoadLink, RoadLinkTarget,
 };
+use crate::trace::IrRef;
 use crate::units::{PositiveWidth, SpeedLimit};
 use crate::validation::UnvalidatedMap;
 
@@ -356,6 +360,10 @@ pub struct MapBuilder {
     structures: Vec<(Vec<RoadSpan>, StructureSpec)>,
     interchanges: Vec<InterchangeSpec>,
     surface_features: Vec<SurfaceFeature>,
+    buildings: Vec<(Building, Vec<BuildingPart>)>,
+    assets: Vec<Asset>,
+    evidence: Vec<Evidence>,
+    marking_styles: Vec<MarkingStyle>,
     auto_road: usize,
     auto_junction: usize,
     auto_object: usize,
@@ -382,6 +390,10 @@ impl MapBuilder {
             structures: Vec::new(),
             interchanges: Vec::new(),
             surface_features: Vec::new(),
+            buildings: Vec::new(),
+            assets: Vec::new(),
+            evidence: Vec::new(),
+            marking_styles: Vec::new(),
             auto_road: 0,
             auto_junction: 0,
             auto_object: 0,
@@ -1009,6 +1021,75 @@ impl MapBuilder {
         Ok(())
     }
 
+    /// Stands a building where one was seen, rather than where a grammar puts one:
+    /// a single part over `footprint`, up to `solid`'s roof.
+    pub fn add_building(
+        &mut self,
+        name: &str,
+        kind: impl Into<String>,
+        solid: Solid,
+        levels: u32,
+        frontage: Option<Frontage>,
+    ) -> Result<BuildingId, BuildError> {
+        let id = BuildingId::new(name);
+        if self.buildings.iter().any(|(held, _)| held.id == id) {
+            return Err(BuildError::DuplicateId(id.to_string()));
+        }
+        let part = BuildingPart {
+            id: BuildingPartId::new(format!("{name}/0")),
+            building: id.clone(),
+            solid,
+            kind: None,
+            levels: levels.max(1),
+        };
+        let building = Building {
+            id: id.clone(),
+            parts: vec![part.id.clone()],
+            kind: kind.into(),
+            frontage,
+        };
+        self.buildings.push((building, vec![part]));
+        Ok(id)
+    }
+
+    /// Puts a 3D model on the map, in place of the one of the same identifier if
+    /// there is one. What it names is checked when the map is validated, since a
+    /// building may not have been generated yet.
+    pub fn set_asset(&mut self, asset: Asset) {
+        match self.assets.iter_mut().find(|held| held.id == asset.id) {
+            Some(held) => *held = asset,
+            None => self.assets.push(asset),
+        }
+    }
+
+    pub fn assets(&self) -> &[Asset] {
+        &self.assets
+    }
+
+    /// Takes a model off the map, and the evidence for it. False when it is not
+    /// there.
+    pub fn remove_asset(&mut self, id: &AssetId) -> bool {
+        let before = self.assets.len();
+        self.assets.retain(|asset| asset.id != *id);
+        self.evidence
+            .retain(|held| held.element != IrRef::Asset(id.clone()));
+        self.assets.len() < before
+    }
+
+    /// Says how an element came to be known, in place of what was said before.
+    pub fn set_evidence(&mut self, evidence: Evidence) {
+        self.evidence
+            .retain(|held| held.element != evidence.element);
+        self.evidence.push(evidence);
+    }
+
+    /// Says how one lane boundary is painted, in place of what was said before.
+    pub fn set_marking_style(&mut self, style: MarkingStyle) {
+        self.marking_styles
+            .retain(|held| (&held.lane, held.side) != (&style.lane, style.side));
+        self.marking_styles.push(style);
+    }
+
     fn push_object(&mut self, key: String, spec: ObjectSpec) -> Result<ObjectId, BuildError> {
         let id = ObjectId::new(key);
         if self.object_index.contains_key(&id) {
@@ -1189,6 +1270,26 @@ impl Generator {
                 .insert(feature.id.clone(), feature)
                 .map_err(|duplicate| BuildError::DuplicateId(duplicate.0.to_string()))?;
         }
+        for (building, parts) in std::mem::take(&mut self.builder.buildings) {
+            for part in parts {
+                self.map
+                    .building_parts
+                    .insert(part.id.clone(), part)
+                    .map_err(|duplicate| BuildError::DuplicateId(duplicate.0.to_string()))?;
+            }
+            self.map
+                .buildings
+                .insert(building.id.clone(), building)
+                .map_err(|duplicate| BuildError::DuplicateId(duplicate.0.to_string()))?;
+        }
+        for asset in std::mem::take(&mut self.builder.assets) {
+            self.map
+                .assets
+                .insert(asset.id.clone(), asset)
+                .map_err(|duplicate| BuildError::DuplicateId(duplicate.0.to_string()))?;
+        }
+        self.map.evidence = std::mem::take(&mut self.builder.evidence);
+        self.map.marking_styles = std::mem::take(&mut self.builder.marking_styles);
         Ok(UnvalidatedMap::from_map(self.map))
     }
 

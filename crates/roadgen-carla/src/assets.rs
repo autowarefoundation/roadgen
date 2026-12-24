@@ -1,0 +1,791 @@
+//! The 3D models put on the map, read.
+//!
+//! An [`Asset`] names a file, and this turns the file into the same [`Mesh`] the rest
+//! of the crate is made of, so that a sign somebody modelled goes wherever a generated
+//! one does: into the scene, into the props CARLA imports, into the point cloud.
+//!
+//! Two formats are read. **glTF** (`.glb`, `.gltf`) is what modelling tools export and
+//! what a program that models should write: triangles, materials and pictures in one
+//! file. Its axes are its own — `y` up — and it is turned into the asset's frame, `z`
+//! up, the way every reader of glTF into such a world turns it, Blender included:
+//! `(x, y, z)` becomes `(x, -z, y)`. **Wavefront** (`.obj`) says nothing about axes, so
+//! it is read as already being in the asset's frame, `z` up and in metres.
+//!
+//! Anything else — `.blend`, `.fbx` — is for a program that has that format's own
+//! reader to convert first, and is refused here with that advice rather than left out
+//! in silence: an asset that replaces an element and cannot be read is a hole.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use base64::Engine as _;
+use sha2::{Digest, Sha256};
+
+use roadgen_core::asset::{Asset, AssetMode};
+use roadgen_core::geometry::{Point3, Vector3};
+use roadgen_core::id::AssetId;
+use roadgen_core::semantics::SemanticClass;
+
+use crate::error::ExportError;
+use crate::fbx::{self, Paint};
+use crate::furniture::{Furniture, Placed};
+use crate::materials::{self, TEXTURE_DIRECTORY};
+use crate::mesh::Mesh;
+use crate::scene::SceneAsset;
+use crate::tags::{self, Role};
+
+/// A material of a model, as its file says it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelMaterial {
+    pub name: String,
+    /// Linear RGB, 0 to 1.
+    pub color: [f64; 3],
+    pub roughness: f64,
+    /// The picture that colours it, if any: an index into [`Model::images`].
+    pub image: Option<usize>,
+}
+
+/// A picture a model carries: its bytes, as the file has them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Image {
+    /// `png` or `jpg`.
+    pub extension: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+/// A model, in its asset's own frame: metres, `z` up.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Model {
+    /// Its triangles, with [`Mesh::materials`] indexing `materials` here and not the
+    /// crate's own table.
+    pub mesh: Mesh,
+    pub materials: Vec<ModelMaterial>,
+    pub images: Vec<Image>,
+}
+
+fn wrong(path: &Path, detail: impl std::fmt::Display) -> ExportError {
+    ExportError::Asset(format!("{}: {detail}", path.display()))
+}
+
+/// The role a model's mesh is given, which says how the rest of the crate files it.
+pub fn role_of(class: SemanticClass) -> Role {
+    match class {
+        SemanticClass::Building => Role::Building,
+        SemanticClass::TrafficLight => Role::TrafficLight,
+        SemanticClass::TrafficSign => Role::TrafficSign,
+        _ => Role::Structure,
+    }
+}
+
+/// The folder CARLA's tagger reads as this class: the spellings of its
+/// `GetLabelByFolderName`.
+pub fn folder_of(class: SemanticClass) -> &'static str {
+    match class {
+        SemanticClass::Road | SemanticClass::Gutter => "Road",
+        SemanticClass::RoadMarking => "RoadLine",
+        SemanticClass::Sidewalk | SemanticClass::Curb => "SideWalk",
+        SemanticClass::Terrain => "Terrain",
+        SemanticClass::Water => "Water",
+        SemanticClass::Structure => "Bridge",
+        SemanticClass::Building => "Building",
+        SemanticClass::Wall => "Wall",
+        SemanticClass::Fence => "Fence",
+        SemanticClass::GuardRail => "GuardRail",
+        SemanticClass::Pole => "Pole",
+        SemanticClass::TrafficLight => "TrafficLight",
+        SemanticClass::TrafficSign => "TrafficSign",
+        SemanticClass::Vegetation => "Vegetation",
+        SemanticClass::Static => "Static",
+        SemanticClass::Other => "Other",
+    }
+}
+
+/// Where an asset's file is: its `uri` under `root`, or the `uri` itself when that
+/// is absolute.
+pub fn path_of(asset: &Asset, root: &Path) -> PathBuf {
+    root.join(&asset.uri)
+}
+
+/// Reads an asset's model, and checks it is still the file that was put on the map.
+pub fn load(asset: &Asset, root: &Path) -> Result<Model, ExportError> {
+    let path = path_of(asset, root);
+    let bytes = fs::read(&path).map_err(|error| {
+        wrong(
+            &path,
+            format!("the model of {} could not be read: {error}", asset.id),
+        )
+    })?;
+    if let Some(stated) = &asset.sha256 {
+        let actual = digest(&bytes);
+        if *stated != actual {
+            return Err(wrong(
+                &path,
+                format!(
+                    "it is not the file {} was put on the map with: its SHA-256 is \
+                     {actual}, and {stated} was stated. Put the asset on the map again \
+                     to take the file as it is now",
+                    asset.id
+                ),
+            ));
+        }
+    }
+    let mut model = read(&path, &bytes)?;
+    model.mesh.role = role_of(asset.class);
+    model.mesh.name = asset.id.to_string();
+    for element in &asset.elements {
+        model.mesh.also(element);
+    }
+    // One element is what the whole model is of; of several, no triangle says whose
+    // it is.
+    if let [element] = &asset.elements[..] {
+        model.mesh.belongs_to(element);
+    }
+    Ok(model)
+}
+
+/// The SHA-256 of a file's bytes in lower-case hex, as [`Asset::sha256`] holds it.
+pub fn digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Reads a model from a file's bytes, in the format its name says it is.
+pub fn read(path: &Path, bytes: &[u8]) -> Result<Model, ExportError> {
+    let extension = path
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let model = match extension.as_str() {
+        "glb" | "gltf" => gltf_model(path, bytes)?,
+        "obj" => obj_model(path, bytes)?,
+        _ => {
+            return Err(wrong(
+                path,
+                "not a format roadgen reads: a model is glTF (`.glb`, `.gltf`) or \
+                 Wavefront (`.obj`). `roadgen.blender.convert` turns what Blender can \
+                 open into the first",
+            ))
+        }
+    };
+    if model.mesh.is_empty() {
+        return Err(wrong(path, "it has no triangles in it"));
+    }
+    if model.mesh.positions.iter().any(|p| !p.is_finite()) {
+        return Err(wrong(path, "it has a vertex that is nowhere"));
+    }
+    Ok(model)
+}
+
+fn empty() -> Model {
+    Model {
+        mesh: Mesh::new("", Role::Structure, 0),
+        materials: Vec::new(),
+        images: Vec::new(),
+    }
+}
+
+/// The triangles of every mesh in the file's scene, each where its node puts it.
+fn gltf_model(path: &Path, bytes: &[u8]) -> Result<Model, ExportError> {
+    let document = gltf::Gltf::from_slice(bytes).map_err(|error| wrong(path, error))?;
+    let folder = path.parent().unwrap_or(Path::new(""));
+    let outside = |uri: &str| -> Result<Vec<u8>, ExportError> {
+        match uri.strip_prefix("data:") {
+            Some(data) => {
+                let (_, data) = data
+                    .split_once(";base64,")
+                    .ok_or_else(|| wrong(path, "a data URI in it is not base64"))?;
+                base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .map_err(|error| wrong(path, error))
+            }
+            None => {
+                let file = folder.join(uri.replace("%20", " "));
+                fs::read(&file).map_err(|error| wrong(&file, error))
+            }
+        }
+    };
+    let buffers = document
+        .buffers()
+        .map(|buffer| match buffer.source() {
+            gltf::buffer::Source::Bin => document
+                .blob
+                .clone()
+                .ok_or_else(|| wrong(path, "it has no binary part and refers to it")),
+            gltf::buffer::Source::Uri(uri) => outside(uri),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut model = empty();
+    for image in document.images() {
+        let (kind, bytes) = match image.source() {
+            gltf::image::Source::View { view, mime_type } => {
+                let buffer = &buffers[view.buffer().index()];
+                let bytes = buffer
+                    .get(view.offset()..view.offset() + view.length())
+                    .ok_or_else(|| wrong(path, "a picture in it runs past its end"))?;
+                (mime_type.to_owned(), bytes.to_vec())
+            }
+            gltf::image::Source::Uri { uri, mime_type } => {
+                (mime_type.unwrap_or(uri).to_owned(), outside(uri)?)
+            }
+        };
+        let kind = kind.to_ascii_lowercase();
+        model.images.push(Image {
+            extension: if kind.contains("jpg") || kind.contains("jpeg") {
+                "jpg"
+            } else {
+                "png"
+            },
+            bytes,
+        });
+    }
+    for material in document.materials() {
+        let surface = material.pbr_metallic_roughness();
+        let [r, g, b, _] = surface.base_color_factor();
+        model.materials.push(ModelMaterial {
+            name: material.name().map_or_else(
+                || format!("Material_{}", model.materials.len()),
+                str::to_owned,
+            ),
+            color: [r, g, b].map(f64::from),
+            roughness: f64::from(surface.roughness_factor()),
+            image: surface
+                .base_color_texture()
+                .map(|texture| texture.texture().source().index()),
+        });
+    }
+    model.mesh.materials = (0..model.materials.len()).collect();
+
+    let scene = document
+        .default_scene()
+        .or_else(|| document.scenes().next())
+        .ok_or_else(|| wrong(path, "it has no scene"))?;
+    let mut nodes: Vec<(gltf::Node, Matrix)> = scene.nodes().map(|node| (node, IDENTITY)).collect();
+    nodes.reverse();
+    while let Some((node, parent)) = nodes.pop() {
+        let matrix = times(&parent, &node.transform().matrix());
+        let children: Vec<_> = node.children().map(|child| (child, matrix)).collect();
+        nodes.extend(children.into_iter().rev());
+        for primitive in node.mesh().iter().flat_map(|mesh| mesh.primitives()) {
+            add_primitive(path, &mut model, &primitive, &matrix, &buffers)?;
+        }
+    }
+    Ok(model)
+}
+
+/// A glTF matrix: columns of rows.
+type Matrix = [[f64; 4]; 4];
+const IDENTITY: Matrix = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+fn times(a: &Matrix, b: &[[f32; 4]; 4]) -> Matrix {
+    let mut out = [[0.0; 4]; 4];
+    for (column, held) in out.iter_mut().enumerate() {
+        for (row, value) in held.iter_mut().enumerate() {
+            *value = (0..4).map(|k| a[k][row] * f64::from(b[column][k])).sum();
+        }
+    }
+    out
+}
+
+fn add_primitive(
+    path: &Path,
+    model: &mut Model,
+    primitive: &gltf::Primitive,
+    matrix: &Matrix,
+    buffers: &[Vec<u8>],
+) -> Result<(), ExportError> {
+    use gltf::mesh::Mode;
+    let mode = primitive.mode();
+    if !matches!(
+        mode,
+        Mode::Triangles | Mode::TriangleStrip | Mode::TriangleFan
+    ) {
+        // Points and lines, which nothing here draws.
+        return Ok(());
+    }
+    let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
+    let Some(positions) = reader.read_positions() else {
+        return Ok(());
+    };
+    let positions: Vec<Point3> = positions
+        .map(|p| {
+            let [x, y, z] = p.map(f64::from);
+            let at = |row: usize| {
+                matrix[0][row] * x + matrix[1][row] * y + matrix[2][row] * z + matrix[3][row]
+            };
+            // glTF's y up to the asset's z up.
+            Point3::new(at(0), -at(2), at(1))
+        })
+        .collect();
+    let count = positions.len();
+    let uvs: Vec<[f64; 2]> = match reader.read_tex_coords(0) {
+        Some(coordinates) => coordinates
+            .into_f32()
+            // From glTF's origin at the picture's top to every other format's at its
+            // bottom.
+            .map(|[u, v]| [f64::from(u), 1.0 - f64::from(v)])
+            .collect(),
+        None => vec![[0.0; 2]; count],
+    };
+    let indices: Vec<u32> = match reader.read_indices() {
+        Some(indices) => indices.into_u32().collect(),
+        None => (0..count as u32).collect(),
+    };
+    if uvs.len() != count || indices.iter().any(|&index| index as usize >= count) {
+        return Err(wrong(path, "its triangles name vertices it does not have"));
+    }
+    let mut triangles: Vec<[u32; 3]> = match mode {
+        Mode::Triangles => indices
+            .chunks_exact(3)
+            .map(|t| [t[0], t[1], t[2]])
+            .collect(),
+        Mode::TriangleStrip => indices
+            .windows(3)
+            .enumerate()
+            .map(|(i, t)| {
+                if i % 2 == 0 {
+                    [t[0], t[1], t[2]]
+                } else {
+                    [t[1], t[0], t[2]]
+                }
+            })
+            .collect(),
+        _ => indices
+            .windows(2)
+            .skip(1)
+            .map(|t| [indices[0], t[0], t[1]])
+            .collect(),
+    };
+    // A node that mirrors its mesh turns every face inside out, which glTF says to
+    // put right.
+    let axis =
+        |column: usize| Vector3::new(matrix[column][0], matrix[column][1], matrix[column][2]);
+    if axis(0).cross(axis(1)).dot(axis(2)) < 0.0 {
+        for triangle in &mut triangles {
+            triangle.swap(1, 2);
+        }
+    }
+    let material = match primitive.material().index() {
+        Some(index) => index,
+        None => plain(model),
+    };
+    let slot = model.mesh.slot_for(material);
+    model.mesh.append(&positions, &uvs, &triangles, slot);
+    Ok(())
+}
+
+/// The material of a surface that names none: light grey.
+fn plain(model: &mut Model) -> usize {
+    const NAME: &str = "Default";
+    match model.materials.iter().position(|held| held.name == NAME) {
+        Some(index) => index,
+        None => {
+            model.materials.push(ModelMaterial {
+                name: NAME.into(),
+                color: [0.8; 3],
+                roughness: 0.8,
+                image: None,
+            });
+            model.materials.len() - 1
+        }
+    }
+}
+
+/// A Wavefront file: faces of any number of corners, and the colours of the `.mtl`
+/// beside it.
+fn obj_model(path: &Path, bytes: &[u8]) -> Result<Model, ExportError> {
+    let text = String::from_utf8_lossy(bytes);
+    let folder = path.parent().unwrap_or(Path::new(""));
+    let mut model = empty();
+    model.mesh.materials.clear();
+    let mut positions: Vec<Point3> = Vec::new();
+    let mut coordinates: Vec<[f64; 2]> = Vec::new();
+    let mut library: HashMap<String, usize> = HashMap::new();
+    let mut slot = None;
+    for (number, line) in text.lines().enumerate() {
+        let malformed = || wrong(path, format!("line {} is malformed: {line}", number + 1));
+        let mut words = line.split_whitespace();
+        let Some(keyword) = words.next() else {
+            continue;
+        };
+        let numbers = |words: std::str::SplitWhitespace| -> Result<Vec<f64>, ExportError> {
+            words
+                .map(|word| word.parse().map_err(|_| malformed()))
+                .collect()
+        };
+        match keyword {
+            "v" => match numbers(words)?[..] {
+                [x, y, z, ..] => positions.push(Point3::new(x, y, z)),
+                _ => return Err(malformed()),
+            },
+            "vt" => match numbers(words)?[..] {
+                [u, v, ..] => coordinates.push([u, v]),
+                [u] => coordinates.push([u, 0.0]),
+                _ => return Err(malformed()),
+            },
+            "mtllib" => {
+                let file = folder.join(line[keyword.len()..].trim());
+                // A library that is not there leaves its materials grey, as every
+                // reader of the format does.
+                if let Ok(text) = fs::read_to_string(&file) {
+                    mtl(&text, folder, &mut model, &mut library);
+                }
+            }
+            "usemtl" => {
+                let name = line[keyword.len()..].trim();
+                let index = match library.get(name) {
+                    Some(&index) => index,
+                    None => {
+                        let index = plain(&mut model);
+                        library.insert(name.to_owned(), index);
+                        index
+                    }
+                };
+                slot = Some(model.mesh.slot_for(index));
+            }
+            "f" => {
+                let mut corners = Vec::new();
+                let mut uvs = Vec::new();
+                for word in words {
+                    let mut parts = word.split('/');
+                    let mut index = |count: usize| -> Option<usize> {
+                        let value: i64 = parts.next()?.parse().ok()?;
+                        // Counted from one, or back from the last one so far.
+                        let index = if value < 0 {
+                            count as i64 + value
+                        } else {
+                            value - 1
+                        };
+                        usize::try_from(index).ok().filter(|&index| index < count)
+                    };
+                    corners.push(positions[index(positions.len()).ok_or_else(malformed)?]);
+                    uvs.push(index(coordinates.len()).map_or([0.0; 2], |at| coordinates[at]));
+                }
+                if corners.len() < 3 {
+                    return Err(malformed());
+                }
+                let slot = match slot {
+                    Some(slot) => slot,
+                    None => {
+                        let index = plain(&mut model);
+                        *slot.insert(model.mesh.slot_for(index))
+                    }
+                };
+                // Corners of its own for each face, so that a box has edges.
+                let fan: Vec<[u32; 3]> = (1..corners.len() as u32 - 1)
+                    .map(|k| [0, k, k + 1])
+                    .collect();
+                model.mesh.append(&corners, &uvs, &fan, slot);
+            }
+            _ => {}
+        }
+    }
+    Ok(model)
+}
+
+fn mtl(text: &str, folder: &Path, model: &mut Model, library: &mut HashMap<String, usize>) {
+    let mut current = None;
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        let Some(keyword) = words.next() else {
+            continue;
+        };
+        let rest = line.trim_start()[keyword.len()..].trim();
+        if keyword == "newmtl" {
+            library.insert(rest.to_owned(), model.materials.len());
+            current = Some(model.materials.len());
+            model.materials.push(ModelMaterial {
+                name: rest.to_owned(),
+                color: [0.8; 3],
+                roughness: 0.8,
+                image: None,
+            });
+            continue;
+        }
+        let Some(index) = current else {
+            continue;
+        };
+        match keyword {
+            "Kd" => {
+                let color: Vec<f64> = words.filter_map(|word| word.parse().ok()).collect();
+                if let [r, g, b] = color[..] {
+                    model.materials[index].color = [r, g, b];
+                }
+            }
+            "Pr" => {
+                if let Ok(roughness) = rest.parse() {
+                    model.materials[index].roughness = roughness;
+                }
+            }
+            "map_Kd" => {
+                if let Ok(bytes) = fs::read(folder.join(rest)) {
+                    let jpeg = bytes.starts_with(&[0xff, 0xd8]);
+                    model.materials[index].image = Some(model.images.len());
+                    model.images.push(Image {
+                        extension: if jpeg { "jpg" } else { "png" },
+                        bytes,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What the models' surfaces are drawn in, behind the crate's own materials, so that
+/// a file may hold a generated sign and a modelled one; and the pictures to go with it.
+#[derive(Debug, Clone)]
+pub struct Palette {
+    paints: Vec<Paint>,
+    /// Where each asset's own materials begin.
+    begins: HashMap<AssetId, usize>,
+    pictures: Vec<(String, Vec<u8>)>,
+}
+
+impl Default for Palette {
+    fn default() -> Self {
+        Palette {
+            paints: fbx::paints(),
+            begins: HashMap::new(),
+            pictures: Vec::new(),
+        }
+    }
+}
+
+impl Palette {
+    pub fn paints(&self) -> &[Paint] {
+        &self.paints
+    }
+
+    /// Every picture, with its path in the map's folder.
+    pub fn pictures(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.pictures
+            .iter()
+            .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+    }
+
+    /// Where the asset's materials begin, adding them if they are not here yet.
+    fn begin(&mut self, entry: &SceneAsset) -> usize {
+        if let Some(&begin) = self.begins.get(&entry.asset.id) {
+            return begin;
+        }
+        let begin = self.paints.len();
+        let name = tags::sanitize(entry.asset.id.as_str());
+        let path = |index: usize| {
+            let extension = entry.model.images[index].extension;
+            format!("{TEXTURE_DIRECTORY}/{name}_{index}.{extension}")
+        };
+        for material in &entry.model.materials {
+            let picture = material.image.filter(|&at| at < entry.model.images.len());
+            self.paints.push(Paint {
+                name: format!("M_{name}_{}", tags::sanitize(&material.name)),
+                color: material.color,
+                roughness: material.roughness,
+                pictures: picture
+                    .map(|index| (format!("{name}_{index}"), path(index), "DiffuseColor"))
+                    .into_iter()
+                    .collect(),
+            });
+        }
+        for (index, image) in entry.model.images.iter().enumerate() {
+            self.pictures.push((path(index), image.bytes.clone()));
+        }
+        self.begins.insert(entry.asset.id.clone(), begin);
+        begin
+    }
+}
+
+/// An asset's mesh scaled and turned as it stands, about its own origin, seen from a
+/// frame turned `heading`: what is left for whoever places it is that heading and the
+/// asset's position. Its materials are `palette`'s.
+pub fn local_mesh(entry: &SceneAsset, heading: f64, name: String, palette: &mut Palette) -> Mesh {
+    let begin = palette.begin(entry);
+    let position = entry.asset.placement.position;
+    let mut mesh = entry.mesh.clone();
+    for point in &mut mesh.positions {
+        *point = Point3::ORIGIN + (*point - position);
+    }
+    let mut mesh = mesh.placed(Point3::ORIGIN, -heading);
+    mesh.name = name;
+    for material in &mut mesh.materials {
+        *material += begin;
+    }
+    mesh
+}
+
+/// Which of a light's lamps a material is, going by its name.
+fn lamp_of(name: &str) -> Option<usize> {
+    let name = name.to_ascii_lowercase();
+    if !name.contains("lamp") {
+        return None;
+    }
+    [
+        ("red", materials::LAMP_RED),
+        ("amber", materials::LAMP_AMBER),
+        ("yellow", materials::LAMP_AMBER),
+        ("green", materials::LAMP_GREEN),
+    ]
+    .into_iter()
+    .find_map(|(word, lamp)| name.contains(word).then_some(lamp))
+}
+
+/// Gives every light and sign that an asset replaces the asset's mesh in place of its
+/// own, and stands it where the asset stands: the signal in the `.xodr`, the actor and
+/// the `map_logic.json` all follow, because all of them read [`Placed`]. Returns the
+/// assets that are not one of these, for somebody else to place.
+///
+/// An asset of several signs is the first one's mesh and the others' none, each still
+/// standing where the asset does.
+pub fn dress<'a>(
+    furniture: &mut Furniture,
+    models: &'a [SceneAsset],
+    palette: &mut Palette,
+) -> Vec<&'a SceneAsset> {
+    let mut standing = Vec::new();
+    for entry in models {
+        let mut worn = false;
+        let replaces = |placed: &Placed| {
+            entry.asset.mode == AssetMode::Replace
+                && entry
+                    .asset
+                    .elements
+                    .iter()
+                    .any(|element| element.as_str() == Some(placed.object.as_str()))
+        };
+        let all = furniture.lights.iter_mut().chain(&mut furniture.signs);
+        for placed in all.filter(|placed| replaces(placed)) {
+            let heading = entry.asset.placement.heading();
+            placed.position = entry.asset.placement.position;
+            placed.heading = heading;
+            placed.signal.position = placed.position;
+            placed.signal.heading = Some(heading);
+            let name = placed.mesh.name.clone();
+            let lamps_name = placed.lamps.as_ref().map(|lamps| lamps.name.clone());
+            placed.mesh = Mesh::new(name.clone(), placed.role, materials::STEEL);
+            placed.lamps = None;
+            placed.arm_length = 0.0;
+            if worn {
+                continue;
+            }
+            worn = true;
+            let mesh = local_mesh(entry, heading, name, palette);
+            match lamps_name {
+                Some(lamps_name) => {
+                    (placed.mesh, placed.lamps) = split_lamps(mesh, lamps_name, palette);
+                }
+                None => placed.mesh = mesh,
+            }
+        }
+        if !worn {
+            standing.push(entry);
+        }
+    }
+    standing
+}
+
+/// A light's model as its post and its lamps, which CARLA wants as two meshes with
+/// the lamps in the crate's own three materials; no lamps when no material is one.
+fn split_lamps(mesh: Mesh, name: String, palette: &Palette) -> (Mesh, Option<Mesh>) {
+    let lamp_of_slot: Vec<Option<usize>> = mesh
+        .materials
+        .iter()
+        .map(|&material| lamp_of(&palette.paints[material].name))
+        .collect();
+    if !mesh.slots.iter().any(|&slot| lamp_of_slot[slot].is_some()) {
+        return (mesh, None);
+    }
+    let mut post = Mesh::new(mesh.name.clone(), mesh.role, mesh.materials[0]);
+    post.materials = mesh.materials.clone();
+    let mut lamps = Mesh::new(name, mesh.role, materials::LAMP_RED);
+    lamps.slot_for(materials::LAMP_AMBER);
+    lamps.slot_for(materials::LAMP_GREEN);
+    for (triangle, &slot) in mesh.triangles.iter().zip(&mesh.slots) {
+        let corners = triangle.map(|index| mesh.positions[index as usize]);
+        let uvs = triangle.map(|index| mesh.uvs[index as usize]);
+        match lamp_of_slot[slot] {
+            Some(lamp) => {
+                let slot = lamps.slot_for(lamp);
+                lamps.append(&corners, &uvs, &[[0, 1, 2]], slot);
+            }
+            None => post.append(&corners, &uvs, &[[0, 1, 2]], slot),
+        }
+    }
+    for part in [&mut post, &mut lamps] {
+        for element in &mesh.elements {
+            part.also(element);
+        }
+    }
+    (post, Some(lamps))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One triangle, `(0,0,0) (1,0,0) (0,2,0)` in glTF's own axes, under nodes.
+    fn triangle(nodes: &str) -> Vec<u8> {
+        let mut data = Vec::new();
+        for value in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0, 0.0] {
+            data.extend(value.to_le_bytes());
+        }
+        let data = base64::engine::general_purpose::STANDARD.encode(data);
+        format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],
+            "nodes":{nodes},"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3",
+            "min":[0,0,0],"max":[1,2,0]}}],
+            "bufferViews":[{{"buffer":0,"byteLength":36}}],
+            "buffers":[{{"byteLength":36,"uri":"data:application/octet-stream;base64,{data}"}}]}}"#
+        )
+        .into_bytes()
+    }
+
+    fn corners(bytes: &[u8]) -> Vec<Point3> {
+        let mesh = read(Path::new("a.gltf"), bytes).expect("a model").mesh;
+        mesh.triangles[0]
+            .iter()
+            .map(|&index| mesh.positions[index as usize])
+            .collect()
+    }
+
+    #[test]
+    fn a_gltfs_y_is_up() {
+        let read = corners(&triangle(r#"[{"mesh":0}]"#));
+        assert_eq!(read[1], Point3::new(1.0, 0.0, 0.0));
+        assert_eq!(read[2], Point3::new(0.0, 0.0, 2.0));
+    }
+
+    #[test]
+    fn a_mesh_stands_where_all_its_nodes_put_it() {
+        let read = corners(&triangle(
+            r#"[{"children":[1],"translation":[10,0,0]},{"mesh":0,"scale":[2,2,2],"translation":[0,1,0]}]"#,
+        ));
+        assert_eq!(read[0], Point3::new(10.0, 0.0, 1.0));
+        assert_eq!(read[1], Point3::new(12.0, 0.0, 1.0));
+        assert_eq!(read[2], Point3::new(10.0, 0.0, 5.0));
+    }
+
+    #[test]
+    fn a_mirrored_mesh_still_faces_the_same_way() {
+        let facing = |points: &[Point3]| (points[1] - points[0]).cross(points[2] - points[0]).y;
+        let plain = corners(&triangle(r#"[{"mesh":0}]"#));
+        let mirrored = corners(&triangle(r#"[{"mesh":0,"scale":[-1,1,1]}]"#));
+        assert!(facing(&plain) * facing(&mirrored) > 0.0);
+    }
+
+    #[test]
+    fn a_file_of_nothing_is_an_error() {
+        assert!(read(Path::new("a.obj"), b"v 0 0 0\n").is_err());
+        assert!(read(Path::new("a.obj"), b"v 0 0 0\nf 1 2 3\n").is_err());
+        assert!(read(Path::new("a.glb"), b"glTF").is_err());
+        assert!(read(Path::new("a.fbx"), b"; FBX").is_err());
+    }
+}

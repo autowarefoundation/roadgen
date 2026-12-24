@@ -317,6 +317,24 @@ impl Mesh {
         }
     }
 
+    /// Adds triangles that are already mapped, their coordinates in repeats of the
+    /// texture rather than in metres: a model's, which its file says.
+    pub fn append(
+        &mut self,
+        positions: &[Point3],
+        uvs: &[[f64; 2]],
+        triangles: &[[u32; 3]],
+        slot: usize,
+    ) {
+        debug_assert_eq!(positions.len(), uvs.len());
+        let base = self.positions.len() as u32;
+        self.positions.extend_from_slice(positions);
+        self.uvs.extend_from_slice(uvs);
+        for triangle in triangles {
+            self.push_triangle(triangle.map(|index| base + index), slot);
+        }
+    }
+
     /// Metres of surface per repeat of the texture in `slot`, or [`TEXTURE_SCALE`]
     /// for a material without one.
     fn texture_scale(&self, slot: usize) -> f64 {

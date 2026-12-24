@@ -120,6 +120,12 @@ pub struct IrCatalog {
     /// before surface features existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surface_features: Vec<SurfaceFeatureEntry>,
+    /// Left out when empty: a map with no model from outside dumps as it did before
+    /// there could be one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<AssetEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<EvidenceEntry>,
     /// `sha256:<hex>` of the whole IR — geometry, sampling, footprints and every
     /// other field the entries above leave out — so the fingerprint covers what the
     /// exports are written from, and not only what a lookup reads.
@@ -263,6 +269,28 @@ pub struct SurfaceFeatureEntry {
     pub length: f64,
     pub offset: f64,
     pub width: f64,
+}
+
+/// A 3D model from outside, and what it is the model of.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssetEntry {
+    pub id: String,
+    pub uri: String,
+    pub mode: String,
+    pub class: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elements: Vec<String>,
+}
+
+/// Whether an element was seen or filled in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvidenceEntry {
+    pub element: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -599,6 +627,27 @@ impl IrCatalog {
                     width: feature.width,
                 })
                 .collect(),
+            assets: map
+                .assets
+                .iter()
+                .map(|asset| AssetEntry {
+                    id: asset.id.to_string(),
+                    uri: asset.uri.clone(),
+                    mode: asset.mode.as_str().into(),
+                    class: asset.class.as_str().into(),
+                    elements: asset.elements.iter().map(ToString::to_string).collect(),
+                })
+                .collect(),
+            evidence: map
+                .evidence
+                .iter()
+                .map(|evidence| EvidenceEntry {
+                    element: evidence.element.to_string(),
+                    kind: evidence.kind.as_str().into(),
+                    confidence: evidence.confidence,
+                    source: evidence.source.clone(),
+                })
+                .collect(),
             geometry: geometry_digest(map),
         }
     }
@@ -648,6 +697,10 @@ fn geometry_digest(map: &Map) -> String {
     map.grade_separations.iter().for_each(|x| feed(x));
     map.interchanges.iter().for_each(|x| feed(x));
     map.surface_features.iter().for_each(|x| feed(x));
+    // Nothing is fed for a map that has none, which keeps its digest what it was.
+    map.assets.iter().for_each(|x| feed(x));
+    map.evidence.iter().for_each(|x| feed(x));
+    map.marking_styles.iter().for_each(|x| feed(x));
     sha256_tag(&digest.0.finalize())
 }
 

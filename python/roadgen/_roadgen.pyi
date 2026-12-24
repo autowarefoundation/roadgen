@@ -504,6 +504,78 @@ class Map:
     ) -> str:
         """Puts a levelled yard on the map, with `buildings` (a preset or a grammar)
         on lots along the roads beside it; returns its land cover's id."""
+    asset_root: str
+    def add_asset(
+        self,
+        asset_id: str,
+        file: str,
+        elements: Optional[Sequence[str]] = None,
+        position: Optional[Point] = None,
+        heading: Optional[float] = None,
+        orientation: Optional[tuple[float, float, float, float]] = None,
+        scale: float | tuple[float, float, float] | None = None,
+        semantic_class: Optional[str] = None,
+        mode: Optional[str] = None,
+    ) -> str:
+        """Puts a 3D model on the map: a .glb, .gltf or .obj in metres, its foot at
+        the origin, z up, +x the way it faces. `mode` is `replace` — nothing is
+        generated for `elements` — or `add`. The pose of the model of one element
+        is `brief`'s where it is left out."""
+    def update_asset(
+        self,
+        asset_id: str,
+        file: Optional[str] = None,
+        elements: Optional[Sequence[str]] = None,
+        position: Optional[Point] = None,
+        heading: Optional[float] = None,
+        orientation: Optional[tuple[float, float, float, float]] = None,
+        scale: float | tuple[float, float, float] | None = None,
+        semantic_class: Optional[str] = None,
+        mode: Optional[str] = None,
+    ) -> None: ...
+    def remove_asset(self, asset_id: str) -> None: ...
+    def assets(self) -> list[dict[str, Any]]: ...
+    def asset(self, asset_id: str) -> dict[str, Any]: ...
+    def asset_meshes(self) -> list[Mesh]:
+        """The assets' meshes, where they stand: what completes `meshes`."""
+    def generation(self, element: str) -> str:
+        """`procedural`, `explicit` or `hybrid`."""
+    def brief(self, element: str) -> Optional[dict[str, Any]]:
+        """What modelling `element` takes: `kind`, `semantic_class`, `position`,
+        `heading`, `low`, `high`, `outline`."""
+    def set_evidence(
+        self,
+        element: str,
+        kind: str,
+        confidence: Optional[float] = None,
+        source: Optional[str] = None,
+    ) -> None:
+        """Says an element was `observed` or `inferred`."""
+    def evidence(self) -> dict[str, dict[str, Any]]: ...
+    def set_marking_style(
+        self,
+        lane: str,
+        side: str,
+        width: Optional[float] = None,
+        dash: Optional[tuple[float, float]] = None,
+        offset: float = 0.0,
+    ) -> None:
+        """How one boundary's line is painted; the boundary itself stays."""
+    def add_building(
+        self,
+        name: str,
+        outline: Sequence[Point],
+        height: float,
+        kind: str = "building",
+        roof: str = "flat",
+        roof_height: float = 0.0,
+        roof_direction: float = 0.0,
+        levels: Optional[int] = None,
+        road: Optional[str] = None,
+        station: float = 0.0,
+        side: str = "right",
+    ) -> str:
+        """Stands a building on `outline`; returns its id."""
     def add_barrier(self, lane: LaneRef, kind: str = "berm", height: float = 1.5) -> str:
         """Stands a barrier along the whole of `lane`; returns the object's id."""
     def add_surface_feature(
@@ -650,12 +722,14 @@ class Mesh:
     semantic_id: int
     elements: list[str]
     generation: str
+    asset: Optional[str]
     vertex_count: int
     triangle_count: int
     vertices: list[Point]
     triangles: list[tuple[int, int, int]]
     uvs: list[tuple[float, float]]
     materials: list[str]
+    material_colors: list[tuple[float, float, float, float]]
     material_indices: list[int]
     element_indices: list[int]
     def vertex_bytes(self) -> bytes:

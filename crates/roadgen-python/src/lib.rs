@@ -32,6 +32,7 @@ use roadgen_core::validation::{UnvalidatedMap, ValidatedMap, ValidationConfig};
 use roadgen_buildings::Rules as BuildingRules;
 use roadgen_carla::environment::{self, HeapSpec, PadSpec, PitSpec, RampSpec};
 
+mod assets;
 mod highway;
 mod scene;
 mod trace;
@@ -579,6 +580,8 @@ pub struct PyMap {
     notes: Vec<String>,
     /// How the roads' surface is built, for every export that builds one.
     surface: roadgen_carla::SurfaceConfig,
+    /// Where the files of the map's assets are kept.
+    asset_root: PathBuf,
 }
 
 /// Where a map comes from: the builder its roads are added to, or a file it was
@@ -615,6 +618,7 @@ impl PyMap {
             places: environment::Places::default(),
             notes: Vec::new(),
             surface: roadgen_carla::SurfaceConfig::default(),
+            asset_root: PathBuf::new(),
         }
     }
 }
@@ -674,6 +678,7 @@ impl PyMap {
             places: environment::Places::default(),
             notes: Vec::new(),
             surface: roadgen_carla::SurfaceConfig::default(),
+            asset_root: PathBuf::new(),
         })
     }
 
@@ -2087,6 +2092,15 @@ impl PyMap {
                 .as_ref()
                 .map(|path| path.to_string_lossy()),
         )?;
+        report.set_item("assets", written.assets)?;
+        report.set_item(
+            "assets_fbx",
+            written
+                .assets_fbx
+                .iter()
+                .map(|path| path.to_string_lossy())
+                .collect::<Vec<_>>(),
+        )?;
         report.set_item("lights", written.lights)?;
         report.set_item("signs", written.signs)?;
         report.set_item("meshes", written.meshes)?;
@@ -3400,6 +3414,7 @@ impl PyMap {
             None => roadgen_carla::PackageConfig::for_map(map),
         };
         config.surfaces = self.surface;
+        config.assets = self.asset_root.clone();
         if let Some(package) = package {
             config = config.with_package(package);
         }
@@ -3674,10 +3689,13 @@ fn read_opendrive(
 fn read_proto(path: PathBuf) -> PyResult<PyMap> {
     let map = roadgen_proto::read(&path).map_err(value_error)?;
     let mut trace = roadgen_core::trace::Trace::imported(roadgen_proto::TRACE_FORMAT);
+    let folder = path.parent().map(PathBuf::from).unwrap_or_default();
     trace.files.push(path);
     // Nothing to note: the document is the IR, and nothing was approximated. It is
     // held to the checks the map it was written from was, which the IR records.
-    Ok(PyMap::from_read(map, Vec::new(), trace))
+    let mut read = PyMap::from_read(map, Vec::new(), trace);
+    read.asset_root = folder;
+    Ok(read)
 }
 
 /// The Protocol Buffers schema of the IR, as `{import path: source}` in

@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::arena::Arena;
+use crate::asset::{Asset, Evidence, MarkingStyle};
 use crate::buildings::{Building, BuildingPart};
 use crate::error::GeometryError;
 use crate::geometry::{
@@ -16,9 +17,9 @@ use crate::geometry::{
     WidthProfile,
 };
 use crate::id::{
-    BuildingId, BuildingPartId, ConnectionId, GradeSeparationId, InterchangeId, JunctionId,
-    LandCoverId, LaneId, ObjectId, RoadId, SiteId, StructureId, SurfaceFeatureId, TinBreaklineId,
-    TinSurfaceId,
+    AssetId, BuildingId, BuildingPartId, ConnectionId, GradeSeparationId, InterchangeId,
+    JunctionId, LandCoverId, LaneId, ObjectId, RoadId, SiteId, StructureId, SurfaceFeatureId,
+    TinBreaklineId, TinSurfaceId,
 };
 use crate::land_cover::LandCover;
 use crate::semantics::{
@@ -568,6 +569,13 @@ pub struct Map {
     /// humps and roughness, each in its road's own `(s, t)`. Empty unless the
     /// caller added some; see [`crate::surface`].
     pub surface_features: Arena<SurfaceFeatureId, SurfaceFeature>,
+    /// The 3D models from outside put on the map; see [`crate::asset`]. Empty
+    /// unless the caller added some, like the two below.
+    pub assets: Arena<AssetId, Asset>,
+    /// How elements and assets came to be known: seen, or filled in.
+    pub evidence: Vec<Evidence>,
+    /// How particular lane boundaries are painted.
+    pub marking_styles: Vec<MarkingStyle>,
 }
 
 impl Map {
@@ -590,6 +598,9 @@ impl Map {
             grade_separations: Arena::new(),
             interchanges: Arena::new(),
             surface_features: Arena::new(),
+            assets: Arena::new(),
+            evidence: Vec::new(),
+            marking_styles: Vec::new(),
         }
     }
 

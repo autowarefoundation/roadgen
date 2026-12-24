@@ -206,7 +206,7 @@ pub fn build(map: &Map, map_name: &str, config: &SurfaceConfig) -> Vec<Mesh> {
             let surface: &[Cross] = refined.as_deref().unwrap_or(&within);
             let first = meshes.len();
             layout.surfaces(surface, map_name, &mut ordinal, &mut meshes);
-            layout.markings(surface, map_name, config, &mut ordinal, &mut meshes);
+            layout.markings(map, surface, map_name, config, &mut ordinal, &mut meshes);
             for mesh in &mut meshes[first..] {
                 mesh.also(&road.id);
             }
@@ -1112,6 +1112,7 @@ impl<'a> Layout<'a> {
     /// same mesh.
     fn markings(
         &self,
+        map: &Map,
         rungs: &[Cross],
         map_name: &str,
         config: &SurfaceConfig,
@@ -1132,6 +1133,23 @@ impl<'a> Layout<'a> {
                 None => self.lanes[cut - 1].right_marking,
             };
             mesh.begin(&self.lanes[cut.min(self.lanes.len() - 1)].id);
+            // The line's own style, from whichever lane beside it has one.
+            let style = self
+                .lanes
+                .get(cut)
+                .and_then(|lane| map.marking_style(&lane.id, LateralSide::Left))
+                .or_else(|| {
+                    let lane = self.lanes[cut.checked_sub(1)?];
+                    map.marking_style(&lane.id, LateralSide::Right)
+                });
+            let mut config = *config;
+            let mut aside = 0.0;
+            if let Some(style) = style {
+                config.marking_width = style.width.unwrap_or(config.marking_width);
+                (config.dash_on, config.dash_off) =
+                    style.dash.unwrap_or((config.dash_on, config.dash_off));
+                aside = style.offset;
+            }
             let lines: &[f64] = match boundary.marking {
                 RoadMarking::None | RoadMarking::Curbstone => continue,
                 RoadMarking::Solid | RoadMarking::Broken => &[0.0],
@@ -1145,7 +1163,7 @@ impl<'a> Layout<'a> {
                 MarkingColor::Yellow => materials::MARKING_YELLOW,
             });
             for (index, side) in lines.iter().enumerate() {
-                let shift = side * config.marking_width;
+                let shift = side * config.marking_width + aside;
                 // On the surface the line is painted on: the higher of the two lanes
                 // either side of it, as the IR lifts them, at each station.
                 let lift = |station: f64| {
@@ -1164,7 +1182,7 @@ impl<'a> Layout<'a> {
                     RoadMarking::SolidBroken => index == 1,
                     _ => false,
                 };
-                paint(&mut mesh, &rail, config, broken, slot);
+                paint(&mut mesh, &rail, &config, broken, slot);
             }
         }
         out.push(mesh);
@@ -1532,12 +1550,18 @@ fn dashes(rail: &[(Point3, Vector3)], on: f64, off: f64) -> Vec<Vec<(Point3, Vec
 /// and tiles laid flat read as a mistake.
 pub fn buildings(map: &Map, map_name: &str, ordinals: &mut Ordinals) -> Vec<Mesh> {
     let mut meshes = Vec::new();
+    let replaced = map.replaced();
     for building in map.buildings.iter() {
         let mut mesh = Mesh::new(
             mesh_name(map_name, Role::Building, ordinals.take(Role::Building)),
             Role::Building,
             wall_material(&building.kind),
         );
+        // A building or a part somebody modelled is drawn by its model alone. Its
+        // ordinal is taken all the same, so that the others keep their names.
+        if replaced.contains(building.id.as_str()) {
+            continue;
+        }
         mesh.begin(&building.id);
         let walls = mesh.materials[0];
         let parts = map.parts_of(&building.id);
@@ -1548,6 +1572,9 @@ pub fn buildings(map: &Map, map_name: &str, ordinals: &mut Ordinals) -> Vec<Mesh
             .map(|part| part.solid.base_height())
             .fold(f64::INFINITY, f64::min);
         for part in parts {
+            if replaced.contains(part.id.as_str()) {
+                continue;
+            }
             let solid = &part.solid;
             mesh.begin(&part.id);
             let faces = solid.shell();

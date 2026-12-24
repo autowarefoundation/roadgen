@@ -95,6 +95,13 @@ texture coordinates run downstream, for a material that pans its normals to flow
 — and one for lakes and ponds. The script written beside the package does all of
 it.
 
+What is not generated is modelled, by hand or by a program, and joined to what is.
+An asset is a `.glb` or an `.obj` tied to the elements it is the model of, which are
+then not generated as well; `brief` says how large to make it and which way it faces:
+
+    m.brief(sign)                              # {'position': …, 'low': …, 'high': …}
+    m.add_asset("stop_sign", "assets/stop_sign.glb", elements=[sign])
+
 Every export also writes a trace file beside what it wrote — which element of the
 file each road, lane, junction and object became — and `export_ir` writes the map's
 own elements. Loaded together they follow one element across formats:
@@ -134,6 +141,7 @@ from ._roadgen import (
     render_sumo,
     semantic_classes,
 )
+from . import modeling
 from .furniture import CarlaFurnitureError, carla_furniture
 from .pack_assets import CarlaPackAssetsError, carla_pack_assets
 from .pack_level import CarlaPackLevelError, carla_pack_level
@@ -160,6 +168,7 @@ __all__ = [
     "building_presets",
     "building_rules",
     "mesh_materials",
+    "modeling",
     "fetch_textures",
     "carla_furniture",
     "CarlaFurnitureError",

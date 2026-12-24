@@ -65,6 +65,11 @@ macro_rules! define_id {
 }
 
 define_id!(
+    /// Identifies a 3D model from outside put on the map, e.g. `asset/stop_sign_3`.
+    AssetId,
+    "asset"
+);
+define_id!(
     /// Identifies a road, e.g. `road/north`.
     RoadId,
     "road"

@@ -14,6 +14,7 @@ const FILES: &[&str] = &[
     "roadgen_ir/v1/semantics.proto",
     "roadgen_ir/v1/structure.proto",
     "roadgen_ir/v1/environment.proto",
+    "roadgen_ir/v1/asset.proto",
     "roadgen_ir/v1/map.proto",
 ];
 

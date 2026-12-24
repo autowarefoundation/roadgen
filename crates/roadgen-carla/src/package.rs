@@ -196,6 +196,10 @@ pub struct FurnitureManifest {
     /// The town, when it was exported as props: meshes in the map's own
     /// coordinates already, so each stands at the origin, unturned.
     pub buildings: Vec<BuildingProp>,
+    /// The models put on the map that are no light's and no sign's. Left out of a
+    /// package that has none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<StoodAsset>,
     /// The lamps of the map's lit tunnels, for the script to hang as lights.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tunnel_lamps: Vec<TunnelLampEntry>,
@@ -206,6 +210,17 @@ pub struct FurnitureManifest {
 pub struct TunnelLampEntry {
     pub position: [f64; 3],
     pub heading: f64,
+}
+
+/// One model put on the map, as a prop: already scaled and turned the way it stands,
+/// about its own origin, so that placing it is moving it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StoodAsset {
+    pub name: String,
+    pub asset: String,
+    /// The IR's asset.
+    pub id: String,
+    pub position: [f64; 3],
 }
 
 /// One building, as a prop for the script to stand in the level.

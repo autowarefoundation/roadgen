@@ -9,6 +9,7 @@ use std::fmt::Display;
 use std::hash::Hash;
 
 use roadgen_core::arena::{Arena, DuplicateId};
+use roadgen_core::asset::{Asset, AssetMode, Evidence, EvidenceKind, MarkingStyle, Placement};
 use roadgen_core::buildings::{
     Building, BuildingPart, Footprint, Frontage, Roof, RoofShape, Solid,
 };
@@ -18,9 +19,9 @@ use roadgen_core::geometry::{
     SamplingConfig, Taper, WidthProfile,
 };
 use roadgen_core::id::{
-    BuildingId, BuildingPartId, ConnectionId, GradeSeparationId, InterchangeId, JunctionId,
-    LandCoverId, LaneId, ObjectId, RoadId, SiteId, StructureId, SurfaceFeatureId, TinBreaklineId,
-    TinSurfaceId,
+    AssetId, BuildingId, BuildingPartId, ConnectionId, GradeSeparationId, InterchangeId,
+    JunctionId, LandCoverId, LaneId, ObjectId, RoadId, SiteId, StructureId, SurfaceFeatureId,
+    TinBreaklineId, TinSurfaceId,
 };
 use roadgen_core::land_cover::LandCover;
 use roadgen_core::map::{
@@ -29,7 +30,7 @@ use roadgen_core::map::{
 use roadgen_core::semantics::{
     BoundaryMarking, FormOfWay, LaneType, LightArrow, LightBulb, LightColor, LightHead, MapObject,
     MapObjectKind, MarkingColor, ObjectGeometry, PavedSurface, Pavement, PavementProfile,
-    RoadMarking, RoadType, TrafficRule, UnpavedSurface,
+    RoadMarking, RoadType, SemanticClass, TrafficRule, UnpavedSurface,
 };
 use roadgen_core::site::Site;
 use roadgen_core::structure::{
@@ -45,6 +46,7 @@ use roadgen_core::topology::{
     Direction, Junction, LaneConnection, LaneEnd, LaneEndpoint, LateralSide, RoadEnd, RoadEndpoint,
     RoadLink, RoadLinkTarget,
 };
+use roadgen_core::trace::IrRef;
 use roadgen_core::units::{GeoOrigin, PositiveWidth, SpeedLimit};
 
 use crate::error::{invalid, Indexed, Within};
@@ -88,7 +90,10 @@ pub(crate) fn map(message: &v1::Map) -> Result<Map> {
         grade_separations => grade_separation,
         interchanges => interchange,
         surface_features => surface_feature,
+        assets => asset,
     }
+    map.evidence = each(&message.evidence, "evidence", evidence)?;
+    map.marking_styles = each(&message.marking_styles, "marking_styles", marking_style)?;
     // A rut's path is laid out against its lane, which the document does not
     // carry: it follows from the lanes, as it did when the map was built. One
     // whose lane is missing is left as it is, for validation to refuse.
@@ -108,6 +113,15 @@ pub(crate) fn map(message: &v1::Map) -> Result<Map> {
         }
     }
     Ok(map)
+}
+
+/// Decodes every message of `field`, in order.
+fn each<M, V>(messages: &[M], field: &str, decode: impl Fn(&M) -> Result<V>) -> Result<Vec<V>> {
+    messages
+        .iter()
+        .enumerate()
+        .map(|(index, message)| decode(message).within(Indexed(field, index)))
+        .collect()
 }
 
 /// Decodes every message of `field` into `arena`, in order, refusing an
@@ -478,6 +492,87 @@ fn speed_limit(mps: Option<f64>, name: &str) -> Result<Option<SpeedLimit>> {
         .transpose()
         .map_err(invalid)
         .within(name)
+}
+
+fn element(text: &str) -> Result<IrRef> {
+    IrRef::parse(text).ok_or_else(|| invalid(format!("{text:?} is no element's identifier")))
+}
+
+fn asset(message: &v1::Asset) -> Result<Asset> {
+    Ok(Asset {
+        id: AssetId::from_raw(&message.id),
+        uri: message.uri.clone(),
+        sha256: message.sha256.clone(),
+        elements: each(&message.elements, "elements", |text| element(text))?,
+        placement: field(&message.placement, "placement", placement)?,
+        class: semantic_class(message.semantic_class)?,
+        mode: match enumerated(message.mode, "mode")? {
+            v1::AssetMode::Replace => AssetMode::Replace,
+            v1::AssetMode::Add => AssetMode::Add,
+            v1::AssetMode::Unspecified => return unspecified("mode"),
+        },
+    })
+}
+
+fn placement(message: &v1::Placement) -> Result<Placement> {
+    let turn = required(&message.orientation).within("orientation")?;
+    let scale = required(&message.scale).within("scale")?;
+    Ok(Placement {
+        position: point_at(&message.position, "position")?,
+        orientation: [turn.w, turn.x, turn.y, turn.z],
+        scale: [scale.x, scale.y, scale.z],
+    })
+}
+
+fn semantic_class(raw: i32) -> Result<SemanticClass> {
+    Ok(match enumerated(raw, "semantic_class")? {
+        v1::SemanticClass::Road => SemanticClass::Road,
+        v1::SemanticClass::RoadMarking => SemanticClass::RoadMarking,
+        v1::SemanticClass::Sidewalk => SemanticClass::Sidewalk,
+        v1::SemanticClass::Curb => SemanticClass::Curb,
+        v1::SemanticClass::Gutter => SemanticClass::Gutter,
+        v1::SemanticClass::Terrain => SemanticClass::Terrain,
+        v1::SemanticClass::Water => SemanticClass::Water,
+        v1::SemanticClass::Structure => SemanticClass::Structure,
+        v1::SemanticClass::Building => SemanticClass::Building,
+        v1::SemanticClass::Wall => SemanticClass::Wall,
+        v1::SemanticClass::Fence => SemanticClass::Fence,
+        v1::SemanticClass::GuardRail => SemanticClass::GuardRail,
+        v1::SemanticClass::Pole => SemanticClass::Pole,
+        v1::SemanticClass::TrafficLight => SemanticClass::TrafficLight,
+        v1::SemanticClass::TrafficSign => SemanticClass::TrafficSign,
+        v1::SemanticClass::Vegetation => SemanticClass::Vegetation,
+        v1::SemanticClass::Static => SemanticClass::Static,
+        v1::SemanticClass::Other => SemanticClass::Other,
+        v1::SemanticClass::Unspecified => return unspecified("semantic_class"),
+    })
+}
+
+fn evidence(message: &v1::Evidence) -> Result<Evidence> {
+    Ok(Evidence {
+        element: element(&message.element).within("element")?,
+        kind: match enumerated(message.kind, "kind")? {
+            v1::EvidenceKind::Observed => EvidenceKind::Observed,
+            v1::EvidenceKind::Inferred => EvidenceKind::Inferred,
+            v1::EvidenceKind::Unspecified => return unspecified("kind"),
+        },
+        confidence: message.confidence,
+        source: message.source.clone(),
+    })
+}
+
+fn marking_style(message: &v1::MarkingStyle) -> Result<MarkingStyle> {
+    Ok(MarkingStyle {
+        lane: LaneId::from_raw(&message.lane),
+        side: side(message.side)?,
+        width: message.width,
+        dash: match (message.dash_length, message.dash_gap) {
+            (Some(length), Some(gap)) => Some((length, gap)),
+            (None, None) => None,
+            _ => return Err(invalid("a dash has a length and a gap, or neither")),
+        },
+        offset: message.offset,
+    })
 }
 
 fn surface_feature(message: &v1::SurfaceFeature) -> Result<SurfaceFeature> {

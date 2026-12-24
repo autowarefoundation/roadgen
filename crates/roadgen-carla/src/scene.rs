@@ -10,8 +10,14 @@
 //! Nothing here generates geometry. A road drawn a second time for a renderer would be
 //! a second opinion about where the road is.
 
+use std::sync::Arc;
+
+use roadgen_core::asset::Asset;
 use roadgen_core::semantics::{MapObjectKind, SemanticClass};
 use roadgen_core::ValidatedMap;
+
+use crate::assets::{self, Model};
+use crate::error::ExportError;
 
 use crate::mesh::Mesh;
 use crate::tags::Role;
@@ -24,11 +30,43 @@ pub struct SceneMesh {
     pub class: SemanticClass,
 }
 
+/// One asset of the scene: the model somebody put on the map, standing where it was
+/// put.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneAsset {
+    pub asset: Asset,
+    /// The model's triangles in the IR's frame, its materials indices into
+    /// `model.materials`.
+    pub mesh: Mesh,
+    /// The model as its file has it.
+    pub model: Arc<Model>,
+}
+
+/// Every asset on the map, read and stood where it is placed. An asset whose file
+/// cannot be read is an error and not a gap: it may be all that draws its elements.
+pub fn models(map: &ValidatedMap, config: &PackageConfig) -> Result<Vec<SceneAsset>, ExportError> {
+    let mut out: Vec<SceneAsset> = Vec::new();
+    for asset in map.assets.iter() {
+        let model = Arc::new(assets::load(asset, &config.assets)?);
+        let mut mesh = model.mesh.clone();
+        for point in &mut mesh.positions {
+            *point = asset.placement.apply(*point);
+        }
+        out.push(SceneAsset {
+            asset: asset.clone(),
+            mesh,
+            model,
+        });
+    }
+    Ok(out)
+}
+
 /// Every mesh of the map's scene: the roads and the land first, then the town, then
 /// the lights and signs where they stand, each in the order the package has them.
 ///
 /// The town is here wherever `config` would have the package put it, unless it is
-/// omitted, and the furniture unless there is none.
+/// omitted, and the furniture unless there is none. What an asset replaces is not
+/// here: [`models`] has what is drawn instead.
 pub fn scene(map: &ValidatedMap, config: &PackageConfig) -> Vec<SceneMesh> {
     let mut meshes = surfaces::build(map, &config.map, &config.surfaces);
     if config.buildings != crate::BuildingPlacement::Omitted {
@@ -37,7 +75,11 @@ pub fn scene(map: &ValidatedMap, config: &PackageConfig) -> Vec<SceneMesh> {
     }
     if let Some(settings) = &config.furniture {
         let furniture = furniture::build(map, &config.map, &config.surfaces, settings);
+        let replaced = map.replaced();
         for placed in furniture.iter() {
+            if replaced.contains(placed.object.as_str()) {
+                continue;
+            }
             for mesh in std::iter::once(&placed.mesh).chain(placed.lamps.as_ref()) {
                 meshes.push(mesh.placed(placed.position, placed.heading));
             }

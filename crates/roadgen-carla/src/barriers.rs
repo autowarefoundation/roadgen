@@ -34,6 +34,7 @@ const STEP: f64 = 2.0;
 pub fn berms(map: &Map, map_name: &str, ordinals: &mut Ordinals) -> Vec<Mesh> {
     let sampling = map.metadata.sampling;
     let mut meshes = Vec::new();
+    let replaced = map.replaced();
     for object in map.objects.iter() {
         let MapObjectKind::Barrier {
             kind,
@@ -67,6 +68,9 @@ pub fn berms(map: &Map, map_name: &str, ordinals: &mut Ordinals) -> Vec<Mesh> {
             role,
             material,
         );
+        if replaced.contains(object.id.as_str()) {
+            continue;
+        }
         mesh.begin(&object.id);
         solid(&mut mesh, object, *height, slope, sampling);
         meshes.push(mesh);

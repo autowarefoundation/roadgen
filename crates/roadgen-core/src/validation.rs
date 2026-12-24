@@ -133,6 +133,9 @@ impl UnvalidatedMap {
         check_land_covers(&self.0, &mut issues);
         check_surface_features(&self.0, &mut issues);
         check_sites(&self.0, &mut issues);
+        for (feature, detail) in crate::asset::problems(&self.0) {
+            issues.push(ValidationIssue::ImplausibleFeature { feature, detail });
+        }
         crate::structure::check(
             &self.0,
             config.position_tolerance.max(1e-2),

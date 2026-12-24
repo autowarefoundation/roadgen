@@ -1,0 +1,118 @@
+// The 3D models from outside put on the map, and what is said of elements beside
+// what they are: how each came to be known, and how a line is painted.
+
+syntax = "proto3";
+
+package roadgen_ir.v1;
+
+import "roadgen_ir/v1/geometry.proto";
+import "roadgen_ir/v1/topology.proto";
+
+// Whether an asset stands in for what a generator makes of its elements.
+enum AssetMode {
+  ASSET_MODE_UNSPECIFIED = 0;
+  // Its elements are drawn by it alone. Never names a road, a lane, the land or
+  // paint, whose shape is the IR's.
+  ASSET_MODE_REPLACE = 1;
+  // It is drawn beside whatever a generator draws of its elements.
+  ASSET_MODE_ADD = 2;
+}
+
+// What a surface is, for whoever segments a picture of it. Not CARLA's numbers.
+enum SemanticClass {
+  SEMANTIC_CLASS_UNSPECIFIED = 0;
+  SEMANTIC_CLASS_ROAD = 1;
+  SEMANTIC_CLASS_ROAD_MARKING = 2;
+  SEMANTIC_CLASS_SIDEWALK = 3;
+  SEMANTIC_CLASS_CURB = 4;
+  SEMANTIC_CLASS_GUTTER = 5;
+  SEMANTIC_CLASS_TERRAIN = 6;
+  SEMANTIC_CLASS_WATER = 7;
+  SEMANTIC_CLASS_STRUCTURE = 8;
+  SEMANTIC_CLASS_BUILDING = 9;
+  SEMANTIC_CLASS_WALL = 10;
+  SEMANTIC_CLASS_FENCE = 11;
+  SEMANTIC_CLASS_GUARD_RAIL = 12;
+  SEMANTIC_CLASS_POLE = 13;
+  SEMANTIC_CLASS_TRAFFIC_LIGHT = 14;
+  SEMANTIC_CLASS_TRAFFIC_SIGN = 15;
+  SEMANTIC_CLASS_VEGETATION = 16;
+  SEMANTIC_CLASS_STATIC = 17;
+  SEMANTIC_CLASS_OTHER = 18;
+}
+
+// A unit quaternion.
+message Quaternion {
+  double w = 1;
+  double x = 2;
+  double y = 3;
+  double z = 4;
+}
+
+// Where an asset's own frame stands in the map's: a point of the asset is scaled
+// along the asset's axes, then turned, then moved. Nothing else moves it.
+//
+// The asset's own frame is metres, z up; for something that faces somewhere, +x is
+// the way it faces and the origin is its foot. A glTF file, whose own convention is
+// y up, is read into that frame by turning its y up to z, as every reader of glTF
+// into a z-up world does.
+message Placement {
+  Point3 position = 1;
+  // From the asset's axes to the map's.
+  Quaternion orientation = 2;
+  // Along the asset's axes; every component more than zero.
+  Vector3 scale = 3;
+}
+
+// A 3D model from outside, put on the map.
+message Asset {
+  // e.g. `asset/stop_sign_3`.
+  string id = 1;
+  // The file, relative to wherever the map's assets are kept, or absolute.
+  string uri = 2;
+  // The file's SHA-256 in lower-case hex, when one was taken.
+  optional string sha256 = 3;
+  // The identifiers of what it is the model of, of any kind. Several assets may
+  // name one element, and one asset several; none for something the IR has no
+  // element for, such as a tree.
+  repeated string elements = 4;
+  Placement placement = 5;
+  SemanticClass semantic_class = 6;
+  AssetMode mode = 7;
+}
+
+enum EvidenceKind {
+  EVIDENCE_KIND_UNSPECIFIED = 0;
+  // A sensor saw it.
+  EVIDENCE_KIND_OBSERVED = 1;
+  // It was filled in: from its neighbours, from a rule, from a guess.
+  EVIDENCE_KIND_INFERRED = 2;
+}
+
+// How an element came to be on the map. An element with none is one nobody said
+// anything about.
+message Evidence {
+  // The identifier of an element, or of an asset.
+  string element = 1;
+  EvidenceKind kind = 2;
+  // 0 to 1.
+  optional double confidence = 3;
+  // What it was seen in or inferred from, in the caller's words.
+  optional string source = 4;
+}
+
+// How one boundary of one lane is painted, where that is not how the map's other
+// lines are. The boundary itself does not move: this is about the paint.
+message MarkingStyle {
+  // A `Lane.id`.
+  string lane = 1;
+  // Which boundary, along the reference line as `Lane.left_marking` has it.
+  LateralSide side = 2;
+  // Metres.
+  optional double width = 3;
+  // A broken line's paint and the gap after it, metres. Both or neither.
+  optional double dash_length = 4;
+  optional double dash_gap = 5;
+  // How far the line is from the boundary, metres to the left.
+  double offset = 6;
+}

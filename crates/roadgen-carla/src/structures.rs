@@ -292,6 +292,7 @@ pub fn meshes(
     ordinals: &mut Ordinals,
 ) -> Vec<Mesh> {
     let mut out = Vec::new();
+    let replaced = map.replaced();
     for structure in map.structures.iter() {
         let material = match &structure.kind {
             StructureKind::Bridge(Bridge {
@@ -305,6 +306,10 @@ pub fn meshes(
             Role::Structure,
             material,
         );
+        // One somebody modelled is drawn by its model, parapets and all.
+        if replaced.contains(structure.id.as_str()) {
+            continue;
+        }
         mesh.begin(&structure.id);
         match &structure.kind {
             StructureKind::Bridge(bridge) => {
@@ -332,6 +337,9 @@ pub fn meshes(
                         MapObjectKind::Barrier { structure: Some(of), .. } if *of == structure.id
                     )
                 }) {
+                    if replaced.contains(parapet.id.as_str()) {
+                        continue;
+                    }
                     mesh.begin(&parapet.id);
                     crate::barriers::raise(&mut mesh, parapet, map.metadata.sampling);
                 }

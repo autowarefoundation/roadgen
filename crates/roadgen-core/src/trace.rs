@@ -19,9 +19,9 @@ use std::fmt;
 use std::path::PathBuf;
 
 use crate::id::{
-    BuildingId, BuildingPartId, ConnectionId, GradeSeparationId, InterchangeId, JunctionId,
-    LandCoverId, LaneId, ObjectId, RoadId, SiteId, StructureId, SurfaceFeatureId, TinBreaklineId,
-    TinSurfaceId,
+    AssetId, BuildingId, BuildingPartId, ConnectionId, GradeSeparationId, InterchangeId,
+    JunctionId, LandCoverId, LaneId, ObjectId, RoadId, SiteId, StructureId, SurfaceFeatureId,
+    TinBreaklineId, TinSurfaceId,
 };
 
 /// Any element of the IR, by its identifier.
@@ -49,6 +49,8 @@ pub enum IrRef {
     Interchange(InterchangeId),
     /// A rut, a pothole, a puddle, a hump or a stretch of roughness.
     SurfaceFeature(SurfaceFeatureId),
+    /// A 3D model from outside, put on the map.
+    Asset(AssetId),
 }
 
 impl IrRef {
@@ -79,7 +81,31 @@ impl IrRef {
             GradeSeparationId::PREFIX => IrRef::GradeSeparation(GradeSeparationId::from_raw(text)),
             InterchangeId::PREFIX => IrRef::Interchange(InterchangeId::from_raw(text)),
             SurfaceFeatureId::PREFIX => IrRef::SurfaceFeature(SurfaceFeatureId::from_raw(text)),
+            AssetId::PREFIX => IrRef::Asset(AssetId::from_raw(text)),
             _ => return None,
+        })
+    }
+
+    /// The element's identifier; `None` for a rule, which has none.
+    pub fn as_str(&self) -> Option<&str> {
+        Some(match self {
+            IrRef::Road(id) => id.as_str(),
+            IrRef::Lane(id) => id.as_str(),
+            IrRef::Junction(id) => id.as_str(),
+            IrRef::Connection(id) => id.as_str(),
+            IrRef::Object(id) => id.as_str(),
+            IrRef::Building(id) => id.as_str(),
+            IrRef::BuildingPart(id) => id.as_str(),
+            IrRef::Rule(_) => return None,
+            IrRef::Site(id) => id.as_str(),
+            IrRef::TinSurface(id) => id.as_str(),
+            IrRef::TinBreakline(id) => id.as_str(),
+            IrRef::LandCover(id) => id.as_str(),
+            IrRef::Structure(id) => id.as_str(),
+            IrRef::GradeSeparation(id) => id.as_str(),
+            IrRef::Interchange(id) => id.as_str(),
+            IrRef::SurfaceFeature(id) => id.as_str(),
+            IrRef::Asset(id) => id.as_str(),
         })
     }
 }
@@ -87,26 +113,17 @@ impl IrRef {
 impl fmt::Display for IrRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            IrRef::Road(id) => f.write_str(id.as_str()),
-            IrRef::Lane(id) => f.write_str(id.as_str()),
-            IrRef::Junction(id) => f.write_str(id.as_str()),
-            IrRef::Connection(id) => f.write_str(id.as_str()),
-            IrRef::Object(id) => f.write_str(id.as_str()),
-            IrRef::Building(id) => f.write_str(id.as_str()),
-            IrRef::BuildingPart(id) => f.write_str(id.as_str()),
             IrRef::Rule(index) => write!(f, "{}/{index}", IrRef::RULE_PREFIX),
-            IrRef::Site(id) => f.write_str(id.as_str()),
-            IrRef::TinSurface(id) => f.write_str(id.as_str()),
-            IrRef::TinBreakline(id) => f.write_str(id.as_str()),
-            IrRef::LandCover(id) => f.write_str(id.as_str()),
-            IrRef::Structure(id) => f.write_str(id.as_str()),
-            IrRef::GradeSeparation(id) => f.write_str(id.as_str()),
-            IrRef::Interchange(id) => f.write_str(id.as_str()),
-            IrRef::SurfaceFeature(id) => f.write_str(id.as_str()),
+            named => f.write_str(named.as_str().unwrap_or_default()),
         }
     }
 }
 
+impl From<AssetId> for IrRef {
+    fn from(id: AssetId) -> Self {
+        IrRef::Asset(id)
+    }
+}
 impl From<SurfaceFeatureId> for IrRef {
     fn from(id: SurfaceFeatureId) -> Self {
         IrRef::SurfaceFeature(id)

@@ -215,9 +215,15 @@ def stand(mesh, label, position, heading, lift=0.0):
 
 def place(entry, kind, lamps):
     """Spawns one prop where its entry says, and returns the actor or None."""
+    if not entry["asset"]:
+        # Part of a model that stands as another entry's: several signs, one post.
+        return None
     mesh = prepare(entry["asset"], kind, lamps)
     if mesh is None:
         return None
+    if kind == "light" and "lamps_asset" not in entry:
+        # A light somebody modelled without lamps: it stands, and does not switch.
+        return stand(mesh, entry["name"], entry["position"], entry["heading"], lift=1.0)
     if kind == "light":
         lamp_mesh = prepare(entry.get("lamps_asset", ""), "lamps", lamps)
         if lamp_mesh is None:
@@ -265,7 +271,7 @@ signs = 0
 marked = 0
 for entry in manifest.get("signs", []):
     actor = place(entry, "sign", lamps)
-    if actor is not None:
+    if actor is not None or not entry["asset"]:
         signs += 1
         if mark(entry):
             marked += 1
@@ -277,6 +283,15 @@ for entry in manifest.get("buildings", []):
     mesh = prepare(entry["asset"], "building", lamps)
     if mesh is not None and stand(mesh, entry["name"], [0.0, 0.0, 0.0], 0.0) is not None:
         buildings += 1
+
+# The models put on the map, each already turned the way it stands.
+models = 0
+for entry in manifest.get("assets", []):
+    mesh = prepare(entry["asset"], "model", lamps)
+    if mesh is not None and stand(mesh, entry["name"], entry["position"], 0.0) is not None:
+        models += 1
+if models:
+    say("stood %d models" % models)
 
 # The lamps of the lit tunnels: lights, not meshes, hung under the ceiling.
 hung = 0

@@ -73,7 +73,9 @@
 //! # }
 //! ```
 
+pub mod assets;
 pub mod barriers;
+pub mod brief;
 pub mod crosswalks;
 pub mod environment;
 pub mod error;
@@ -103,6 +105,7 @@ use roadgen_core::semantics::MapObjectKind;
 use roadgen_core::trace::{Relation, Trace};
 use roadgen_core::ValidatedMap;
 
+pub use brief::{brief, Brief};
 pub use environment::{HeapSpec, PadSpec, PitSpec, Places, RampSpec};
 pub use error::ExportError;
 pub use furniture::{FurnitureConfig, SignKind};
@@ -110,7 +113,7 @@ pub use materials::Material;
 pub use mesh::Mesh;
 pub use package::{Descriptor, MapEntry, PropEntry, TextureManifest, WaterMaterials};
 pub use pointcloud::{PointCloudConfig, PointCloudMap};
-pub use scene::{scene, SceneMesh};
+pub use scene::{models, scene, SceneAsset, SceneMesh};
 pub use surfaces::SurfaceConfig;
 pub use tags::{Folder, Label, Role};
 
@@ -174,6 +177,9 @@ pub struct PackageConfig {
     /// The Unreal materials the script gives the map's running and standing
     /// water, written into the descriptor.
     pub water: package::WaterMaterials,
+    /// Where the files of the map's assets are kept, which their `uri`s are
+    /// relative to.
+    pub assets: PathBuf,
 }
 
 impl Default for PackageConfig {
@@ -197,6 +203,7 @@ impl PackageConfig {
             sun_altitude: 45.0,
             sun_azimuth: -50.0,
             water: package::WaterMaterials::default(),
+            assets: PathBuf::new(),
         }
     }
 
@@ -269,6 +276,11 @@ pub struct Package {
     pub furniture: Option<PathBuf>,
     /// CARLA's `map_logic.json`, written beside the `.xodr` when there are lights.
     pub map_logic: Option<PathBuf>,
+    /// The FBX of the models put on the map, one per semantic class, but for those
+    /// that are a light's or a sign's, which are in the two above.
+    pub assets_fbx: Vec<PathBuf>,
+    /// How many models there are, wherever they went.
+    pub assets: usize,
     /// How many traffic lights and signs were built.
     pub lights: usize,
     pub signs: usize,
@@ -318,6 +330,12 @@ pub fn write_pointcloud_map<E: std::fmt::Display>(
         let mut ordinals = surfaces::Ordinals::default();
         meshes.extend(surfaces::buildings(map, &config.map, &mut ordinals));
     }
+    // And whatever somebody modelled, which a LiDAR sees as well as anything.
+    meshes.extend(
+        scene::models(map, config)?
+            .into_iter()
+            .map(|entry| entry.mesh),
+    );
     let points = pointcloud::sample(&meshes, pointcloud.spacing)
         .into_iter()
         .map(|point| locate(point).map_err(|error| ExportError::Projection(error.to_string())))
@@ -354,6 +372,8 @@ pub fn write_traced(
     if config.map.is_empty() {
         return Err(ExportError::Name("the map has no name".into()));
     }
+    // Before anything is written: a model that cannot be read is found out now.
+    let models = scene::models(map, config)?;
     let root = directory.as_ref();
     let folder = root.join(&config.map);
     let textures = folder.join(materials::TEXTURE_DIRECTORY);
@@ -366,11 +386,15 @@ pub fn write_traced(
     // The furniture before the OpenDRIVE, because the OpenDRIVE is told where it
     // stands: a signal written anywhere but at the foot of its pole is a signal
     // CARLA puts a pole of its own under.
-    let furniture = config
+    let mut furniture = config
         .furniture
         .as_ref()
         .map(|settings| furniture::build(map, &config.map, &config.surfaces, settings))
         .unwrap_or_default();
+    // A light or a sign somebody modelled stands where its model does and is drawn
+    // by it; everything else the package says of it stays.
+    let mut palette = assets::Palette::default();
+    let standing = assets::dress(&mut furniture, &models, &mut palette);
     // CARLA's GNSS sensor takes the map's geographic origin from `+lat_0`/`+lon_0`
     // in the header and reads nothing else of the string, so the header is written
     // with the origin in those two places whatever the map's projection.
@@ -422,9 +446,20 @@ pub fn write_traced(
     // A lit tunnel's lamps are hung by the furniture's script, with or without
     // any other furniture to stand.
     let lit = !structures::tunnel_lamps(map).is_empty();
-    if !furniture.is_empty() || !town.is_empty() || lit {
+    let mut assets_fbx = Vec::new();
+    let placing = !furniture.is_empty() || !town.is_empty() || lit || !standing.is_empty();
+    if placing {
+        let (paths, stood) = write_assets(
+            &folder,
+            config,
+            &standing,
+            &mut palette,
+            &mut props,
+            &mut trace,
+        )?;
+        assets_fbx = paths;
         let written = write_furniture(
-            map, &folder, config, &furniture, &town, &mut props, &mut trace,
+            map, &folder, config, &furniture, &town, &palette, stood, &mut props, &mut trace,
         )?;
         lights_fbx = written.lights_fbx;
         signs_fbx = written.signs_fbx;
@@ -436,7 +471,12 @@ pub fn write_traced(
     // town, wherever it went, since a pedestrian walks round a building whether it
     // is a prop or part of the map.
     let obj_path = folder.join(format!("{}.obj", config.map));
-    let walkable: Vec<Mesh> = meshes.iter().chain(town.iter()).cloned().collect();
+    let walkable: Vec<Mesh> = meshes
+        .iter()
+        .chain(town.iter())
+        .chain(models.iter().map(|entry| &entry.mesh))
+        .cloned()
+        .collect();
     write_text(&obj_path, &obj::document(&walkable, map))?;
 
     let descriptor = Descriptor {
@@ -462,14 +502,7 @@ pub fn write_traced(
             .iter()
             .any(|&m| m == materials::FLOWING_WATER || m == materials::STILL_WATER)
     });
-    write_text(
-        &script_path,
-        &script::script(
-            config,
-            !furniture.is_empty() || !town.is_empty() || lit,
-            water,
-        ),
-    )?;
+    write_text(&script_path, &script::script(config, placing, water))?;
     make_executable(&script_path)?;
 
     let wanted: Vec<usize> = {
@@ -528,6 +561,8 @@ pub fn write_traced(
         props: props_path,
         lights_fbx,
         signs_fbx,
+        assets: map.assets.len(),
+        assets_fbx,
         furniture: furniture_path,
         map_logic: map_logic_path,
         lights: furniture.lights.len(),
@@ -553,15 +588,76 @@ struct WrittenFurniture {
     map_logic: Option<PathBuf>,
 }
 
+/// Writes the models that are no light's and no sign's as props, a file for each
+/// class, since a file has one tag; and the pictures of every model, those included.
+fn write_assets(
+    folder: &Path,
+    config: &PackageConfig,
+    standing: &[&SceneAsset],
+    palette: &mut assets::Palette,
+    props: &mut Vec<PropEntry>,
+    trace: &mut Trace,
+) -> Result<(Vec<PathBuf>, Vec<package::StoodAsset>), ExportError> {
+    let mut files: BTreeMap<&str, Vec<Mesh>> = BTreeMap::new();
+    let mut stood = Vec::new();
+    for entry in standing {
+        let tag = assets::folder_of(entry.asset.class);
+        let name = format!("{}_{}", config.map, tags::sanitize(entry.asset.id.as_str()));
+        let prop = format!("{}_Assets_{tag}", config.map);
+        files
+            .entry(tag)
+            .or_default()
+            .push(assets::local_mesh(entry, 0.0, name.clone(), palette));
+        trace.link(
+            entry.asset.id.clone(),
+            format!("actor:{name}"),
+            Relation::Exact,
+        );
+        let position = entry.asset.placement.position;
+        stood.push(package::StoodAsset {
+            asset: package::prop_asset_path(&config.package, tag, &prop, &name),
+            name,
+            id: entry.asset.id.to_string(),
+            position: [position.x, position.y, position.z],
+        });
+    }
+    for (path, bytes) in palette.pictures() {
+        let path = folder.join(path);
+        fs::write(&path, bytes)
+            .map_err(|error| ExportError::Io(format!("{}: {error}", path.display())))?;
+    }
+    let mut paths = Vec::new();
+    for (tag, meshes) in files {
+        let prop = format!("{}_Assets_{tag}", config.map);
+        let file = format!("{prop}.fbx");
+        let path = folder.join(&file);
+        write_text(
+            &path,
+            &fbx::document_in(&meshes, palette.paints(), creator()),
+        )?;
+        props.push(PropEntry {
+            name: prop,
+            source: relative(&config.map, &file),
+            size: "medium".to_owned(),
+            tag: tag.to_owned(),
+        });
+        paths.push(path);
+    }
+    Ok((paths, stood))
+}
+
 /// Writes the lights and the signs as props, the manifest that places them and
 /// the `map_logic.json` that makes CARLA adopt the lights, and records in `trace`
 /// which actor each IR object is placed as.
+#[allow(clippy::too_many_arguments)]
 fn write_furniture(
     map: &ValidatedMap,
     folder: &Path,
     config: &PackageConfig,
     furniture: &furniture::Furniture,
     town: &[Mesh],
+    palette: &assets::Palette,
+    stood: Vec<package::StoodAsset>,
     props: &mut Vec<PropEntry>,
     trace: &mut Trace,
 ) -> Result<WrittenFurniture, ExportError> {
@@ -584,10 +680,15 @@ fn write_furniture(
         let meshes: Vec<Mesh> = placed
             .iter()
             .flat_map(|placed| std::iter::once(&placed.mesh).chain(placed.lamps.as_ref()))
+            // One model of several signs is in the file once, as the first's.
+            .filter(|mesh| !mesh.is_empty())
             .cloned()
             .collect();
         let path = folder.join(&file);
-        write_text(&path, &fbx::document(&meshes, creator()))?;
+        write_text(
+            &path,
+            &fbx::document_in(&meshes, palette.paints(), creator()),
+        )?;
         props.push(PropEntry {
             name: prop.clone(),
             source: relative(&config.map, &file),
@@ -603,12 +704,15 @@ fn write_furniture(
             );
             placements[index].push(package::Placement {
                 name: placed.mesh.name.clone(),
-                asset: package::prop_asset_path(
-                    &config.package,
-                    tag.as_str(),
-                    &prop,
-                    &placed.mesh.name,
-                ),
+                asset: match placed.mesh.is_empty() {
+                    true => String::new(),
+                    false => package::prop_asset_path(
+                        &config.package,
+                        tag.as_str(),
+                        &prop,
+                        &placed.mesh.name,
+                    ),
+                },
                 lamps_asset: placed.lamps.as_ref().map(|lamps| {
                     package::prop_asset_path(&config.package, tag.as_str(), &prop, &lamps.name)
                 }),
@@ -650,6 +754,7 @@ fn write_furniture(
                 ),
             })
             .collect(),
+        assets: stood,
         tunnel_lamps: structures::tunnel_lamps(map)
             .into_iter()
             .map(|lamp| package::TunnelLampEntry {
@@ -1019,6 +1124,37 @@ pub fn check(map: &ValidatedMap, config: &PackageConfig) -> Vec<String> {
             }
         }
         _ => {}
+    }
+
+    match scene::models(map, config) {
+        Err(error) => warnings.push(format!("the package cannot be written: {error}")),
+        Ok(models) if !models.is_empty() => {
+            warnings.push(format!(
+                "{} models are props, placed by the package's script rather than by \
+                 CARLA's importer, like the lights and signs",
+                models.len()
+            ));
+            let mut furniture = config
+                .furniture
+                .as_ref()
+                .map(|settings| furniture::build(map, &config.map, &config.surfaces, settings))
+                .unwrap_or_default();
+            assets::dress(&mut furniture, &models, &mut assets::Palette::default());
+            for light in furniture
+                .lights
+                .iter()
+                .filter(|light| light.lamps.is_none())
+            {
+                warnings.push(format!(
+                    "the model of {} has no lamps CARLA can switch, so CARLA stands a light \
+                     of its own at the signal beside it: give the model a mesh for each \
+                     lamp with a material whose name holds `lamp` and `red`, `amber` or \
+                     `green`",
+                    light.object
+                ));
+            }
+        }
+        Ok(_) => {}
     }
 
     if materials::manifest(&[materials::ASPHALT])

@@ -6,12 +6,15 @@
 //! `numpy.frombuffer` and Blender's `foreach_set` take without a copy per number and
 //! which need nothing of Python but itself.
 
+use std::sync::Arc;
+
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
+use roadgen_carla::assets::Model;
 use roadgen_carla::materials::MATERIALS;
-use roadgen_carla::{SceneMesh, SurfaceConfig};
+use roadgen_carla::{SceneAsset, SceneMesh, SurfaceConfig};
 use roadgen_core::semantics::SemanticClass;
 
 use crate::PyMap;
@@ -21,6 +24,15 @@ use crate::PyMap;
 #[pyclass(name = "Mesh", module = "roadgen", frozen, skip_from_py_object)]
 pub struct PyMesh {
     inner: SceneMesh,
+    /// The asset it is the model of, and the model, whose materials it then has.
+    asset: Option<(String, Arc<Model>)>,
+}
+
+/// A material a mesh has a slot for, wherever it came from.
+struct Look<'a> {
+    name: &'a str,
+    color: [f64; 3],
+    roughness: f64,
 }
 
 fn bytes<const N: usize>(values: impl Iterator<Item = [u8; N]>) -> Vec<u8> {
@@ -54,11 +66,20 @@ impl PyMesh {
         self.inner.mesh.elements.clone()
     }
 
-    /// How the mesh came to be: always `procedural`, since these are the ones
-    /// roadgen generates.
+    /// How the mesh came to be: `procedural`, generated from the map, or `external`,
+    /// an asset's.
     #[getter]
     fn generation(&self) -> &'static str {
-        "procedural"
+        match self.asset {
+            Some(_) => "external",
+            None => "procedural",
+        }
+    }
+
+    /// The ID of the asset the mesh is the model of, or `None` for a generated one.
+    #[getter]
+    fn asset(&self) -> Option<&str> {
+        self.asset.as_ref().map(|(id, _)| id.as_str())
     }
 
     #[getter]
@@ -93,9 +114,20 @@ impl PyMesh {
 
     /// The materials the mesh has a slot for, in the order of its slots.
     #[getter]
-    fn materials(&self) -> Vec<&'static str> {
-        let slots = &self.inner.mesh.materials;
-        slots.iter().map(|&index| MATERIALS[index].name).collect()
+    fn materials(&self) -> Vec<&str> {
+        self.looks().map(|look| look.name).collect()
+    }
+
+    /// What each of `materials` looks like: `(red, green, blue, roughness)`, the
+    /// colour linear and from 0 to 1. A picture on an asset is in its file.
+    #[getter]
+    fn material_colors(&self) -> Vec<(f64, f64, f64, f64)> {
+        self.looks()
+            .map(|look| {
+                let [r, g, b] = look.color;
+                (r, g, b, look.roughness)
+            })
+            .collect()
     }
 
     /// Which of `materials` each triangle takes.
@@ -161,6 +193,41 @@ impl PyMesh {
 }
 
 impl PyMesh {
+    pub(crate) fn of_asset(entry: SceneAsset) -> PyMesh {
+        PyMesh {
+            inner: SceneMesh {
+                mesh: entry.mesh,
+                class: entry.asset.class,
+            },
+            asset: Some((entry.asset.id.to_string(), entry.model)),
+        }
+    }
+
+    fn looks(&self) -> impl Iterator<Item = Look<'_>> {
+        self.inner
+            .mesh
+            .materials
+            .iter()
+            .map(|&index| match &self.asset {
+                Some((_, model)) => {
+                    let material = &model.materials[index];
+                    Look {
+                        name: &material.name,
+                        color: material.color,
+                        roughness: material.roughness,
+                    }
+                }
+                None => {
+                    let material = &MATERIALS[index];
+                    Look {
+                        name: material.name,
+                        color: material.color,
+                        roughness: material.roughness,
+                    }
+                }
+            })
+    }
+
     fn owners(&self) -> impl Iterator<Item = i32> + '_ {
         let owners = self.inner.mesh.owners.iter();
         owners.map(|owner| owner.map_or(-1, |index| index as i32))
@@ -193,7 +260,8 @@ impl PyMap {
     /// their paint, pavements, kerbs and gutters, the land, water, bridges, tunnels
     /// and barriers, the town, and the lights and signs where they stand. `name`,
     /// `buildings` and `furniture` mean what they mean to `export_carla`; the
-    /// surface's own settings are `set_surface`'s.
+    /// surface's own settings are `set_surface`'s. An element an asset replaces is
+    /// not here: `asset_meshes` has what is drawn instead.
     #[pyo3(signature = (name = None, buildings = None, furniture = None))]
     fn meshes(
         &mut self,
@@ -205,7 +273,10 @@ impl PyMap {
         let config = self.carla_config(name, None, buildings, None, None, None, None, furniture)?;
         let map = self.built.as_ref().expect("just built");
         let meshes = py.detach(|| roadgen_carla::scene(map, &config));
-        Ok(meshes.into_iter().map(|inner| PyMesh { inner }).collect())
+        Ok(meshes
+            .into_iter()
+            .map(|inner| PyMesh { inner, asset: None })
+            .collect())
     }
 
     /// Sets how the roads' surface is built, in metres, for every export that builds

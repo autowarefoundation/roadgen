@@ -99,6 +99,13 @@ serde_norway = "0.9"
 # without complaint, so the digest is what lets a reader refuse it instead.
 sha2 = "0.10"
 
+# gltf reads the 3D models put on a map, glTF being what modelling tools and the
+# programs that drive them agree on. Without its `import` feature, which would bring
+# image decoders: the pictures are only ever copied. base64 is for the buffers a
+# `.gltf` carries inside itself.
+gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
+base64 = "0.22"
+
 # symbios-shape: a derivation engine for CGA shape grammars, the CityEngine
 # formalism. MIT, which an Apache-2.0 project may redistribute. Used so that the
 # architecture in `roadgen-buildings` is a grammar a caller can edit rather than a

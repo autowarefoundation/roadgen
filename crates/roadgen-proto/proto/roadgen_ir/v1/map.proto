@@ -38,6 +38,7 @@ syntax = "proto3";
 
 package roadgen_ir.v1;
 
+import "roadgen_ir/v1/asset.proto";
 import "roadgen_ir/v1/environment.proto";
 import "roadgen_ir/v1/geometry.proto";
 import "roadgen_ir/v1/semantics.proto";
@@ -198,4 +199,10 @@ message Map {
   // Where a road's surface departs from its design: ruts, potholes, puddles,
   // humps and roughness.
   repeated SurfaceFeature surface_features = 18;
+  // The 3D models from outside put on the map.
+  repeated Asset assets = 19;
+  // How elements and assets came to be known.
+  repeated Evidence evidence = 20;
+  // How particular lane boundaries are painted.
+  repeated MarkingStyle marking_styles = 21;
 }
