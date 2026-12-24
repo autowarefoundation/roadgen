@@ -106,6 +106,13 @@ pub struct Places {
     /// Heights the land meets where they are known: the ground a crossroad was
     /// drawn on, before it was lifted.
     pub anchors: Vec<roadgen_core::geometry::Point3>,
+    /// The ground as it was measured: points the land goes through where no road or
+    /// part shapes it, and lines it breaks along.
+    pub measured: Vec<roadgen_core::geometry::Point3>,
+    pub breaklines: Vec<Vec<roadgen_core::geometry::Point3>>,
+    /// Whether the land's points stay where they are when the map grows
+    /// ([`GroundSpec::fixed`]), whatever `ground` says.
+    pub fixed_ground: bool,
 }
 
 /// What [`generate`] came to.
@@ -308,7 +315,8 @@ fn corridor_junctions(map: &roadgen_core::map::Map, places: &Places) -> Vec<(Str
 /// 6. one land round all of it;
 /// 7. what each part's land is, and the sites.
 pub fn generate(map: &mut UnvalidatedMap, places: &Places) -> Result<Report, Error> {
-    let ground = places.ground.clone().unwrap_or_default();
+    let mut ground = places.ground.clone().unwrap_or_default();
+    ground.fixed |= places.fixed_ground;
     ground.check().map_err(Error::Spec)?;
     let parts = places.parts(ground.spacing)?;
     let mut report = Report::default();
@@ -368,6 +376,15 @@ pub fn generate(map: &mut UnvalidatedMap, places: &Places) -> Result<Report, Err
         .collect();
     forms.floating.extend(through);
     forms.anchors.extend(places.anchors.iter().copied());
+    forms.measured.extend(places.measured.iter().copied());
+    for (index, line) in places.breaklines.iter().enumerate() {
+        forms.lines.push(land::Line {
+            key: format!("measured/{index}"),
+            kind: "measured",
+            points: line.clone(),
+            closed: false,
+        });
+    }
 
     // The structures and the separations: what the corridors ask for, and what any
     // road crossing another does. A map with none of either — no corridor, no
@@ -533,6 +550,8 @@ pub fn generate(map: &mut UnvalidatedMap, places: &Places) -> Result<Report, Err
     // was asked for.
     let shaped = !parts.is_empty()
         || !places.hills.is_empty()
+        || !places.measured.is_empty()
+        || !places.breaklines.is_empty()
         || !places.corridors.is_empty()
         || !places.structured_roads.is_empty()
         || !map.as_map().structures.is_empty();

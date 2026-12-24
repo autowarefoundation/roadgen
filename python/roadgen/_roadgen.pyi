@@ -395,9 +395,68 @@ class Map:
         name: Optional[str] = None,
         buildings: Optional[str] = None,
         furniture: Optional[bool] = None,
+        elements: Optional[Sequence[str]] = None,
+        classes: Optional[Sequence[str]] = None,
+        region: Optional[tuple[float, float, float, float]] = None,
+        tile_size: Optional[float] = None,
+        assets: bool = False,
     ) -> list[Mesh]:
-        """Every mesh of the map's 3D scene: the triangles `export_carla` writes, each
-        with what it is and which IR elements it draws."""
+        """The meshes of the map's 3D scene: the triangles `export_carla` writes, each
+        with what it is and which IR elements it draws. All, or those of `elements`, of
+        `classes` and touching `region`, `(west, south, east, north)`; cut into tiles;
+        with the assets' own. Kept until the map is edited."""
+    surface_revision: int
+    editable: bool
+    def update_road(
+        self,
+        road: Road | str,
+        lanes: Optional[Sequence[Lane]] = None,
+        start: Optional[Point] = None,
+        end: Optional[Point] = None,
+        points: Optional[Sequence[Point]] = None,
+        alignment: Optional[Alignment] = None,
+        elevation: Optional[Sequence[tuple[float, float]]] = None,
+        elevation_radius: float = 0.0,
+        speed_limit_kph: Optional[float] = None,
+        superelevation: Optional[Sequence[tuple[float, float]]] = None,
+        cross_sections: Optional[Sequence[tuple[float, Sequence[Lane]]]] = None,
+        pavement: Optional[Sequence[tuple[float, str]]] = None,
+    ) -> None:
+        """Changes a road where it is; what is not given stays, and so do the IDs."""
+    def update_lane(
+        self,
+        lane: str,
+        width: float | Sequence[tuple[float, float]] | None = None,
+        height: Optional[tuple[float, float]] = None,
+    ) -> None:
+        """Changes one lane's width, one or `(station, metres)` pairs, or its height."""
+    def remove_road(self, road: Road | str) -> list[str]:
+        """Takes a road off the map with what is nothing without it; returns the IDs of
+        the objects that went."""
+    def disconnect(self, a: Road | str, b: Road | str) -> int:
+        """Takes what joins two roads away; returns how many movements there were."""
+    def update_object(
+        self,
+        object_id: str,
+        height: Optional[float] = None,
+        setback: Optional[float] = None,
+        station: Optional[float] = None,
+        width: Optional[float] = None,
+    ) -> None:
+        """Changes a stop line, light, sign, crossing or barrier where it is."""
+    def remove_object(self, object_id: str) -> None: ...
+    def remove_building(self, building: str) -> None: ...
+    def remove_surface_feature(self, feature: str) -> None: ...
+    def set_ground_points(
+        self,
+        points: Sequence[Point],
+        breaklines: Optional[Sequence[Sequence[Point]]] = None,
+    ) -> None:
+        """States the ground as it was measured: the land goes through these."""
+    def fix_ground(self, fixed: bool = True) -> None:
+        """Keeps the land's points where they are when the map grows or shrinks."""
+    def element_digests(self) -> dict[str, str]:
+        """A digest of every element by its ID, to compare two states of a map by."""
     def set_surface(self, **settings: float) -> None:
         """Sets how the roads' surface is built, in metres, for every export that builds
         one: `kerb_height`, `gutter_width`, `marking_width`, `marking_rise`, `dash_on`,
@@ -504,6 +563,17 @@ class Map:
     ) -> str:
         """Puts a levelled yard on the map, with `buildings` (a preset or a grammar)
         on lots along the roads beside it; returns its land cover's id."""
+    @property
+    def name(self) -> Optional[str]: ...
+    @property
+    def origin(self) -> tuple[float, float, float]: ...
+    @property
+    def projection(self) -> str: ...
+    def to_wgs84(self, points: Sequence[Point]) -> list[Point]: ...
+    def from_wgs84(self, points: Sequence[Point]) -> list[Point]: ...
+    def to_autoware(self, points: Sequence[Point]) -> list[Point]:
+        """Into the frame of the Lanelet2 nodes' `local_x`, `local_y`, `ele`."""
+    def from_autoware(self, points: Sequence[Point]) -> list[Point]: ...
     asset_root: str
     def add_asset(
         self,
@@ -516,11 +586,16 @@ class Map:
         scale: float | tuple[float, float, float] | None = None,
         semantic_class: Optional[str] = None,
         mode: Optional[str] = None,
+        component: Optional[str] = None,
+        collision: Optional[str] = None,
+        attachment: Optional[Attachment] = None,
     ) -> str:
         """Puts a 3D model on the map: a .glb, .gltf or .obj in metres, its foot at
         the origin, z up, +x the way it faces. `mode` is `replace` — nothing is
         generated for `elements` — or `add`. The pose of the model of one element
-        is `brief`'s where it is left out."""
+        is `brief`'s where it is left out. `component` is the part of it the model is
+        of: `pole`, `arm`, `head` or `lamps` of a light, `pole` or `plate` of a sign.
+        `attachment` is how it meets the ground."""
     def update_asset(
         self,
         asset_id: str,
@@ -532,15 +607,27 @@ class Map:
         scale: float | tuple[float, float, float] | None = None,
         semantic_class: Optional[str] = None,
         mode: Optional[str] = None,
+        component: Optional[str] = None,
+        collision: Optional[str] = None,
+        attachment: Optional[Attachment] = None,
     ) -> None: ...
     def remove_asset(self, asset_id: str) -> None: ...
     def assets(self) -> list[dict[str, Any]]: ...
     def asset(self, asset_id: str) -> dict[str, Any]: ...
-    def asset_meshes(self) -> list[Mesh]:
-        """The assets' meshes, where they stand: what completes `meshes`."""
+    def asset_meshes(self, assets: Optional[Sequence[str]] = None) -> list[Mesh]:
+        """The assets' meshes, where they stand, each followed by the one that joins
+        it to the ground if one does: what completes `meshes`."""
+    def asset_states(self) -> list[dict[str, Any]]:
+        """`assets`' values once joined to the ground, with `file`, `bounds`, `grounds`
+        and the digests `join` and `draped`: what tells whether one has changed."""
+    def contacts(self) -> dict[str, dict[str, Any]]:
+        """How each asset meets the ground: `gap`, `position`, `grounds`, `joined`,
+        `mode`."""
     def generation(self, element: str) -> str:
         """`procedural`, `explicit` or `hybrid`."""
-    def brief(self, element: str) -> Optional[dict[str, Any]]:
+    def brief(
+        self, element: str, component: Optional[str] = None
+    ) -> Optional[dict[str, Any]]:
         """What modelling `element` takes: `kind`, `semantic_class`, `position`,
         `heading`, `low`, `high`, `outline`."""
     def set_evidence(
@@ -559,6 +646,7 @@ class Map:
         width: Optional[float] = None,
         dash: Optional[tuple[float, float]] = None,
         offset: float = 0.0,
+        phase: Optional[float] = None,
     ) -> None:
         """How one boundary's line is painted; the boundary itself stays."""
     def add_building(
@@ -712,11 +800,38 @@ class Map:
     def connections(self) -> list[tuple[str, str]]: ...
     def successors(self, lane: str) -> list[str]: ...
     def lane_centerline(self, lane: str) -> list[Point]: ...
+    def lane_boundaries(self, lane: str) -> tuple[list[Point], list[Point]]:
+        """A lane's two edges, `(left, right)`, in travel order."""
+    def reference_line(self, road: str) -> list[tuple[float, Point]]:
+        """A road's reference line, as `(station, point)`."""
+
+class Attachment:
+    """How an asset is joined to the ground: `snap_to_surface`, `extend_to_surface`,
+    `foundation`, `blend_surface` or `project_to_surface`."""
+
+    def __init__(
+        self,
+        mode: str,
+        target: str = "ground",
+        anchor: Optional[Point] = None,
+        outline: Optional[Sequence[tuple[float, float]]] = None,
+        width: Optional[float] = None,
+        depth: Optional[float] = None,
+        tolerance: float = 0.0,
+        cut: Optional[bool] = None,
+        color: Optional[tuple[float, float, float]] = None,
+    ) -> None: ...
+    def to_dict(self) -> dict[str, Any]: ...
 
 class Mesh:
     """One mesh of the map's scene, in the map's frame: metres, right-handed, x east,
     y north, z up."""
 
+    id: str
+    digest: str
+    bounds: tuple[Point, Point]
+    tile: Optional[tuple[int, int]]
+    grounds: list[str]
     name: str
     semantic_class: str
     semantic_id: int
@@ -732,6 +847,11 @@ class Mesh:
     material_colors: list[tuple[float, float, float, float]]
     material_indices: list[int]
     element_indices: list[int]
+    def material_images(self) -> list[Optional[bytes]]:
+        """The picture of each of `materials` that an asset brings."""
+    def arrays(self) -> dict[str, Any]:
+        """The mesh as numpy arrays: `vertices`, `normals`, `uvs`, `triangles`,
+        `materials`, `elements`."""
     def vertex_bytes(self) -> bytes:
         """`vertices` as little-endian float64."""
     def normal_bytes(self) -> bytes:
@@ -768,6 +888,12 @@ class Trace:
     ) -> list[dict[str, Any]]:
         """`{"ref", "ir", "rel", "role", "via"}` for each element of `to`."""
     def neighbours(self, ir: str) -> list[str]: ...
+
+def measure(
+    vertices: bytes, triangles: bytes, points: bytes
+) -> tuple[bytes, bytes, bytes, bytes]:
+    """How far points are from a surface, `(distances, triangles, heights, under)`:
+    what `roadgen.evaluate.Surface` is made with."""
 
 def building_presets() -> list[str]:
     """The names of the built-in building rule sets."""

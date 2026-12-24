@@ -133,9 +133,7 @@ impl UnvalidatedMap {
         check_land_covers(&self.0, &mut issues);
         check_surface_features(&self.0, &mut issues);
         check_sites(&self.0, &mut issues);
-        for (feature, detail) in crate::asset::problems(&self.0) {
-            issues.push(ValidationIssue::ImplausibleFeature { feature, detail });
-        }
+        issues.extend(asset_issues(&self.0));
         crate::structure::check(
             &self.0,
             config.position_tolerance.max(1e-2),
@@ -177,6 +175,22 @@ impl ValidatedMap {
     pub fn into_map(self) -> Map {
         self.0
     }
+
+    /// Puts `assets` on the map in place of those it has, checking them and nothing
+    /// else: no asset has a say in whether the rest of a map holds together. The map
+    /// is as it was when they are refused.
+    pub fn set_assets(
+        &mut self,
+        assets: crate::arena::Arena<crate::id::AssetId, crate::asset::Asset>,
+    ) -> Result<(), ValidationError> {
+        let before = std::mem::replace(&mut self.0.assets, assets);
+        let issues = asset_issues(&self.0);
+        if issues.is_empty() {
+            return Ok(());
+        }
+        self.0.assets = before;
+        Err(ValidationError { issues })
+    }
 }
 
 impl Deref for ValidatedMap {
@@ -184,6 +198,13 @@ impl Deref for ValidatedMap {
     fn deref(&self) -> &Map {
         &self.0
     }
+}
+
+fn asset_issues(map: &Map) -> Vec<ValidationIssue> {
+    crate::asset::problems(map)
+        .into_iter()
+        .map(|(feature, detail)| ValidationIssue::ImplausibleFeature { feature, detail })
+        .collect()
 }
 
 /// Buildings are checked for what only becomes wrong once the pieces are put

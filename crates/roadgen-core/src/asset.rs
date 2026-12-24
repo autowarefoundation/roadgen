@@ -236,6 +236,185 @@ pub struct Asset {
     pub placement: Placement,
     pub class: SemanticClass,
     pub mode: AssetMode,
+    /// Which part of its elements it is, when it is not the whole of them: the
+    /// `pole` of a light whose arm and heads stay generated. One of
+    /// [`components_of`] its elements' kind.
+    pub component: Option<String>,
+    /// A plainer model of the same thing to collide with, named as `uri` is. The
+    /// asset's own is what is collided with when there is none.
+    pub collision: Option<String>,
+    /// How it meets the ground. An asset with none stands where its placement says,
+    /// whatever is or is not under it.
+    pub attachment: Option<Attachment>,
+}
+
+/// What is done where an asset meets the ground.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JoinMode {
+    /// The asset is moved up or down until its anchor is on the ground: a tree.
+    Snap,
+    /// The asset stays and its foot is carried on down to the ground: a sign whose
+    /// plate was seen where it is and whose post was not seen to the end.
+    Extend,
+    /// The asset stays and stands on a block that reaches the ground: a building, a
+    /// pier.
+    Foundation,
+    /// The asset stays and the ground is brought to it by an apron round its foot.
+    Blend,
+    /// The asset is bent to the ground, every vertex by as much as the ground under
+    /// it is above or below the ground at the anchor: something painted, a mat.
+    Drape,
+}
+
+impl JoinMode {
+    pub const ALL: [JoinMode; 5] = [
+        JoinMode::Snap,
+        JoinMode::Extend,
+        JoinMode::Foundation,
+        JoinMode::Blend,
+        JoinMode::Drape,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JoinMode::Snap => "snap_to_surface",
+            JoinMode::Extend => "extend_to_surface",
+            JoinMode::Foundation => "foundation",
+            JoinMode::Blend => "blend_surface",
+            JoinMode::Drape => "project_to_surface",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<JoinMode> {
+        JoinMode::ALL
+            .into_iter()
+            .find(|mode| mode.as_str() == value)
+    }
+}
+
+/// Which of the generated surfaces an asset is joined to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JoinTarget {
+    /// Whichever is there: the land, a pavement, a carriageway.
+    Ground,
+    /// The land alone.
+    Terrain,
+    /// Carriageways, pavements, kerbs and gutters.
+    Road,
+}
+
+impl JoinTarget {
+    pub const ALL: [JoinTarget; 3] = [JoinTarget::Ground, JoinTarget::Terrain, JoinTarget::Road];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JoinTarget::Ground => "ground",
+            JoinTarget::Terrain => "terrain",
+            JoinTarget::Road => "road",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<JoinTarget> {
+        JoinTarget::ALL
+            .into_iter()
+            .find(|target| target.as_str() == value)
+    }
+
+    /// Whether a surface of `class` is one of these.
+    pub fn takes(self, class: SemanticClass) -> bool {
+        let road = matches!(
+            class,
+            SemanticClass::Road
+                | SemanticClass::Sidewalk
+                | SemanticClass::Curb
+                | SemanticClass::Gutter
+        );
+        match self {
+            JoinTarget::Ground => road || class == SemanticClass::Terrain,
+            JoinTarget::Terrain => class == SemanticClass::Terrain,
+            JoinTarget::Road => road,
+        }
+    }
+}
+
+/// How an asset is joined to the ground: what `roadgen-carla`'s `integration` does.
+///
+/// None of it moves a road or the land, or anything else the IR states. What is made
+/// is a mesh of the join's own, and with `cut` a hole in the drawn ground under it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attachment {
+    pub mode: JoinMode,
+    pub target: JoinTarget,
+    /// The point of the asset, in its own frame, that belongs on the ground. `None`
+    /// is the middle of its foot.
+    pub anchor: Option<Point3>,
+    /// The outline of what touches the ground, in the asset's own plan. Empty is the
+    /// hull of the asset's lowest part.
+    pub outline: Vec<[f64; 2]>,
+    /// How far past the outline a foundation reaches, or an apron runs, metres.
+    pub width: f64,
+    /// How far into the ground an extended foot or a foundation goes, metres.
+    pub depth: f64,
+    /// A gap no larger than this is left as it is, metres.
+    pub tolerance: f64,
+    /// Takes the ground away where the join covers it, so that the two are not both
+    /// drawn. An apron always does.
+    pub cut: bool,
+    /// What the join is made of, linear RGB. `None` is the asset's own colour at its
+    /// foot for an extended one, concrete for a foundation, the ground's for an apron.
+    pub color: Option<[f64; 3]>,
+}
+
+impl Attachment {
+    pub fn new(mode: JoinMode) -> Attachment {
+        Attachment {
+            mode,
+            target: JoinTarget::Ground,
+            anchor: None,
+            outline: Vec::new(),
+            width: match mode {
+                JoinMode::Blend => 1.0,
+                JoinMode::Foundation => 0.1,
+                _ => 0.0,
+            },
+            depth: match mode {
+                JoinMode::Extend | JoinMode::Foundation => 0.3,
+                _ => 0.0,
+            },
+            tolerance: 0.0,
+            cut: mode == JoinMode::Blend,
+            color: None,
+        }
+    }
+
+    fn problem(&self) -> Option<String> {
+        let lengths = [self.width, self.depth, self.tolerance];
+        if lengths.iter().any(|m| !(m.is_finite() && *m >= 0.0)) {
+            return Some("its attachment has a length that is not one".into());
+        }
+        if self.anchor.is_some_and(|at| !at.is_finite())
+            || self.outline.iter().flatten().any(|m| !m.is_finite())
+        {
+            return Some("its attachment has a point that is nowhere".into());
+        }
+        if matches!(self.outline.len(), 1 | 2) {
+            return Some("its attachment's outline has fewer than three corners".into());
+        }
+        if self.mode == JoinMode::Blend && self.width <= 0.0 {
+            return Some("it is blended into the ground over no width".into());
+        }
+        None
+    }
+}
+
+/// The parts of an element that may be replaced one at a time, by the names the
+/// generator gives them. Empty for one that is replaced whole or not at all.
+pub fn components_of(kind: &MapObjectKind) -> &'static [&'static str] {
+    match kind {
+        MapObjectKind::TrafficLight { .. } => &["pole", "arm", "head", "lamps"],
+        MapObjectKind::TrafficSign { .. } => &["pole", "plate"],
+        _ => &[],
+    }
 }
 
 /// How one boundary of one lane is painted, where that is not how the map's other
@@ -256,6 +435,9 @@ pub struct MarkingStyle {
     pub dash: Option<(f64, f64)>,
     /// How far the line is from the boundary, metres to the left.
     pub offset: f64,
+    /// Where along the line a dash begins, metres from its start; `None` for dashes
+    /// centred on the line.
+    pub phase: Option<f64>,
 }
 
 impl Map {
@@ -294,20 +476,35 @@ impl Map {
         let mut generation = Generation::Procedural;
         for asset in self.assets_of(element) {
             match asset.mode {
-                AssetMode::Replace => return Generation::Explicit,
-                AssetMode::Add => generation = Generation::Hybrid,
+                AssetMode::Replace if asset.component.is_none() => return Generation::Explicit,
+                AssetMode::Replace | AssetMode::Add => generation = Generation::Hybrid,
             }
         }
         generation
     }
 
-    /// Every element an asset is drawn in place of, by its printed identifier.
+    /// Every element an asset is drawn in place of the whole of, by its printed
+    /// identifier.
     pub fn replaced(&self) -> HashSet<&str> {
         self.assets
             .iter()
-            .filter(|asset| asset.mode == AssetMode::Replace)
+            .filter(|asset| asset.mode == AssetMode::Replace && asset.component.is_none())
             .flat_map(|asset| &asset.elements)
             .filter_map(IrRef::as_str)
+            .collect()
+    }
+
+    /// Every part of an element an asset is drawn in place of: the element's printed
+    /// identifier, and the part.
+    pub fn replaced_parts(&self) -> HashSet<(&str, &str)> {
+        self.assets
+            .iter()
+            .filter(|asset| asset.mode == AssetMode::Replace)
+            .filter_map(|asset| Some((asset, asset.component.as_deref()?)))
+            .flat_map(|(asset, part)| {
+                let elements = asset.elements.iter().filter_map(IrRef::as_str);
+                elements.map(move |element| (element, part))
+            })
             .collect()
     }
 
@@ -364,6 +561,24 @@ pub(crate) fn problems(map: &Map) -> Vec<(String, String)> {
                 wrong(id.clone(), format!("{digest:?} is not a SHA-256 in hex"));
             }
         }
+        if let Some(problem) = asset.attachment.as_ref().and_then(Attachment::problem) {
+            wrong(id.clone(), problem);
+        }
+        if let Some(part) = &asset.component {
+            for element in &asset.elements {
+                let object = match element {
+                    IrRef::Object(id) => map.objects.get(id),
+                    _ => None,
+                };
+                let parts = object.map_or(&[][..], |object| components_of(&object.kind));
+                if !parts.contains(&part.as_str()) {
+                    wrong(
+                        id.clone(),
+                        format!("it is the {part} of {element}, whose parts are {parts:?}"),
+                    );
+                }
+            }
+        }
         for element in &asset.elements {
             if !map.holds(element) {
                 wrong(
@@ -414,6 +629,7 @@ pub(crate) fn problems(map: &Map) -> Vec<(String, String)> {
                 .dash
                 .is_some_and(|(_, gap)| !(gap.is_finite() && gap >= 0.0))
             || !style.offset.is_finite()
+            || style.phase.is_some_and(|phase| !phase.is_finite())
         {
             wrong(of, format!("a line of it cannot be painted {style:?}"));
         }
@@ -445,6 +661,9 @@ mod tests {
             placement: Placement::upright(Point3::new(50.0, -3.0, 0.0), 0.0),
             class: SemanticClass::TrafficSign,
             mode,
+            component: None,
+            collision: None,
+            attachment: None,
         }
     }
 

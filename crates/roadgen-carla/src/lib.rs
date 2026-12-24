@@ -83,7 +83,9 @@ pub mod facades;
 pub mod fbx;
 pub mod furniture;
 pub mod ground;
+pub mod integration;
 pub mod materials;
+pub mod measure;
 pub mod mesh;
 pub mod obj;
 pub mod package;
@@ -113,7 +115,7 @@ pub use materials::Material;
 pub use mesh::Mesh;
 pub use package::{Descriptor, MapEntry, PropEntry, TextureManifest, WaterMaterials};
 pub use pointcloud::{PointCloudConfig, PointCloudMap};
-pub use scene::{models, scene, SceneAsset, SceneMesh};
+pub use scene::{models, scene, SceneAsset, SceneMesh, Shelf, Surface};
 pub use surfaces::SurfaceConfig;
 pub use tags::{Folder, Label, Role};
 
@@ -330,12 +332,14 @@ pub fn write_pointcloud_map<E: std::fmt::Display>(
         let mut ordinals = surfaces::Ordinals::default();
         meshes.extend(surfaces::buildings(map, &config.map, &mut ordinals));
     }
-    // And whatever somebody modelled, which a LiDAR sees as well as anything.
-    meshes.extend(
-        scene::models(map, config)?
-            .into_iter()
-            .map(|entry| entry.mesh),
-    );
+    // And whatever somebody modelled, which a LiDAR sees as well as anything, with
+    // what it stands on and without the ground under that.
+    let models = scene::models(map, config)?;
+    scene::cut_all(map, &mut meshes, &models);
+    for entry in &models {
+        meshes.push(entry.mesh());
+        meshes.extend(entry.join.iter().map(|join| join.mesh.clone()));
+    }
     let points = pointcloud::sample(&meshes, pointcloud.spacing)
         .into_iter()
         .map(|point| locate(point).map_err(|error| ExportError::Projection(error.to_string())))
@@ -379,7 +383,8 @@ pub fn write_traced(
     let textures = folder.join(materials::TEXTURE_DIRECTORY);
     fs::create_dir_all(&textures).map_err(|error| ExportError::Io(error.to_string()))?;
 
-    let meshes = to_meshes(map, config);
+    let mut meshes = to_meshes(map, config);
+    scene::cut_all(map, &mut meshes, &models);
     let fbx_path = folder.join(format!("{}.fbx", config.map));
     write_text(&fbx_path, &fbx::document(&meshes, creator()))?;
 
@@ -447,12 +452,15 @@ pub fn write_traced(
     // any other furniture to stand.
     let lit = !structures::tunnel_lamps(map).is_empty();
     let mut assets_fbx = Vec::new();
-    let placing = !furniture.is_empty() || !town.is_empty() || lit || !standing.is_empty();
+    let joined = models.iter().any(|entry| entry.join.is_some());
+    let placing =
+        !furniture.is_empty() || !town.is_empty() || lit || !standing.is_empty() || joined;
     if placing {
         let (paths, stood) = write_assets(
             &folder,
             config,
             &standing,
+            &models,
             &mut palette,
             &mut props,
             &mut trace,
@@ -474,8 +482,13 @@ pub fn write_traced(
     let walkable: Vec<Mesh> = meshes
         .iter()
         .chain(town.iter())
-        .chain(models.iter().map(|entry| &entry.mesh))
         .cloned()
+        .chain(models.iter().map(SceneAsset::mesh))
+        .chain(
+            models
+                .iter()
+                .filter_map(|entry| Some(entry.join.as_ref()?.mesh.clone())),
+        )
         .collect();
     write_text(&obj_path, &obj::document(&walkable, map))?;
 
@@ -594,26 +607,46 @@ fn write_assets(
     folder: &Path,
     config: &PackageConfig,
     standing: &[&SceneAsset],
+    models: &[SceneAsset],
     palette: &mut assets::Palette,
     props: &mut Vec<PropEntry>,
     trace: &mut Trace,
 ) -> Result<(Vec<PathBuf>, Vec<package::StoodAsset>), ExportError> {
     let mut files: BTreeMap<&str, Vec<Mesh>> = BTreeMap::new();
     let mut stood = Vec::new();
+    let name_of = |entry: &SceneAsset| {
+        let id = tags::sanitize(entry.asset.id.as_str());
+        format!("{}_{id}", config.map)
+    };
+    // What a model stands on is placed whether the model is, or a light wears it.
+    for entry in models {
+        let name = format!("{}_Join", name_of(entry));
+        let Some(mesh) = assets::local_join(entry, name.clone(), palette) else {
+            continue;
+        };
+        let tag = assets::folder_of(entry.asset.class);
+        let prop = format!("{}_Assets_{tag}", config.map);
+        files.entry(tag).or_default().push(mesh);
+        let position = entry.asset.placement.position;
+        stood.push(package::StoodAsset {
+            asset: package::prop_asset_path(&config.package, tag, &prop, &name),
+            name,
+            id: format!("join/{}", entry.asset.id),
+            position: [position.x, position.y, position.z],
+        });
+    }
     for entry in standing {
         let tag = assets::folder_of(entry.asset.class);
-        let name = format!("{}_{}", config.map, tags::sanitize(entry.asset.id.as_str()));
+        let name = name_of(entry);
         let prop = format!("{}_Assets_{tag}", config.map);
-        files
-            .entry(tag)
-            .or_default()
-            .push(assets::local_mesh(entry, 0.0, name.clone(), palette));
+        let position = entry.asset.placement.position;
+        let mesh = assets::local_mesh(entry, position, 0.0, name.clone(), palette);
+        files.entry(tag).or_default().push(mesh);
         trace.link(
             entry.asset.id.clone(),
             format!("actor:{name}"),
             Relation::Exact,
         );
-        let position = entry.asset.placement.position;
         stood.push(package::StoodAsset {
             asset: package::prop_asset_path(&config.package, tag, &prop, &name),
             name,
@@ -1134,6 +1167,21 @@ pub fn check(map: &ValidatedMap, config: &PackageConfig) -> Vec<String> {
                  CARLA's importer, like the lights and signs",
                 models.len()
             ));
+            for entry in &models {
+                if entry.asset.collision.is_some() {
+                    warnings.push(format!(
+                        "{} has a model to collide with, which the package does not carry: \
+                         CARLA collides with the one that is drawn",
+                        entry.asset.id
+                    ));
+                }
+                if entry.asset.attachment.is_some() && entry.contact.gap.is_none() {
+                    warnings.push(format!(
+                        "{} is to be joined to the ground and there is none under it",
+                        entry.asset.id
+                    ));
+                }
+            }
             let mut furniture = config
                 .furniture
                 .as_ref()

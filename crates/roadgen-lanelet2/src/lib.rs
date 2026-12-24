@@ -44,7 +44,8 @@ use ll2_core::map::{LaneletMap, Primitive};
 use ll2_core::point::Point;
 use ll2_core::regelem::{roles, RegElemKind, RegulatoryElement, RuleParameter, RuleParameterMap};
 use ll2_io::osm::WriteParams;
-use ll2_projection::{GpsPoint, LocalCartesian, Origin, ProjectionError, Projector, Utm};
+pub use ll2_projection::{GpsPoint, Projector};
+use ll2_projection::{LocalCartesian, Origin, ProjectionError, Utm};
 
 use roadgen_core::geometry::{Curve3, Point3, SamplingConfig};
 use roadgen_core::id::{LaneId, ObjectId, RoadId};

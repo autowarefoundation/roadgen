@@ -3,7 +3,9 @@
 //! A table, field for field: nothing is derived here except a curve's `samples`,
 //! which the schema marks as informative and the reader ignores.
 
-use roadgen_core::asset::{Asset, AssetMode, Evidence, EvidenceKind, MarkingStyle};
+use roadgen_core::asset::{
+    Asset, AssetMode, Attachment, Evidence, EvidenceKind, JoinMode, JoinTarget, MarkingStyle,
+};
 use roadgen_core::buildings::{Building, BuildingPart, Footprint, Frontage, Roof, RoofShape};
 use roadgen_core::geometry::{
     Curve3, LaneHeight, Point3, Poly3Profile, SamplingConfig, Taper, Vector3, WidthProfile,
@@ -370,6 +372,39 @@ fn asset(asset: &Asset) -> v1::Asset {
             AssetMode::Replace => v1::AssetMode::Replace,
             AssetMode::Add => v1::AssetMode::Add,
         } as i32,
+        component: asset.component.clone(),
+        collision: asset.collision.clone(),
+        attachment: asset.attachment.as_ref().map(attachment),
+    }
+}
+
+fn attachment(attachment: &Attachment) -> v1::Attachment {
+    v1::Attachment {
+        mode: match attachment.mode {
+            JoinMode::Snap => v1::JoinMode::Snap,
+            JoinMode::Extend => v1::JoinMode::Extend,
+            JoinMode::Foundation => v1::JoinMode::Foundation,
+            JoinMode::Blend => v1::JoinMode::Blend,
+            JoinMode::Drape => v1::JoinMode::Drape,
+        } as i32,
+        target: match attachment.target {
+            JoinTarget::Ground => v1::JoinTarget::Ground,
+            JoinTarget::Terrain => v1::JoinTarget::Terrain,
+            JoinTarget::Road => v1::JoinTarget::Road,
+        } as i32,
+        anchor: attachment.anchor.map(point),
+        outline: attachment
+            .outline
+            .iter()
+            .map(|&[x, y]| v1::attachment::Corner { x, y })
+            .collect(),
+        width: attachment.width,
+        depth: attachment.depth,
+        tolerance: attachment.tolerance,
+        cut: attachment.cut,
+        color: attachment
+            .color
+            .map(|[red, green, blue]| v1::attachment::Color { red, green, blue }),
     }
 }
 
@@ -416,6 +451,7 @@ fn marking_style(style: &MarkingStyle) -> v1::MarkingStyle {
         dash_length: style.dash.map(|dash| dash.0),
         dash_gap: style.dash.map(|dash| dash.1),
         offset: style.offset,
+        phase: style.phase,
     }
 }
 

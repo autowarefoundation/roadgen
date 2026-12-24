@@ -658,6 +658,8 @@ fn light(
         lamps.slot_for(material);
     }
     let top = arm_height + config.pole_radius * 3.0;
+    mesh.part("pole");
+    lamps.part("lamps");
     cylinder(
         &mut mesh,
         [0.0, 0.0, 0.0],
@@ -668,6 +670,7 @@ fn light(
     );
     // A pole that stood back first reaches along the road to abeam of the
     // heads; from there the arm runs straight across, over every one of them.
+    mesh.part("arm");
     if along.abs() > 1e-3 {
         cylinder(
             &mut mesh,
@@ -686,6 +689,7 @@ fn light(
         8,
         steel,
     );
+    mesh.part("head");
     for &y in &heads {
         // The bracket the head hangs by.
         cylinder(
@@ -780,6 +784,7 @@ fn sign(
     });
     let centre_z = (site.height - stand.rise).max(config.plate_size);
     let top = centre_z + config.plate_size / 2.0;
+    mesh.part("pole");
     cylinder(
         &mut mesh,
         [0.0, 0.0, 0.0],
@@ -788,6 +793,7 @@ fn sign(
         8,
         steel,
     );
+    mesh.part("plate");
     let outline = plate_outline(kind, config.plate_size);
     let front = config.sign_post_radius + 0.03;
     plate(

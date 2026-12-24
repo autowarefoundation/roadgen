@@ -32,7 +32,7 @@ use crate::fbx::{self, Paint};
 use crate::furniture::{Furniture, Placed};
 use crate::materials::{self, TEXTURE_DIRECTORY};
 use crate::mesh::Mesh;
-use crate::scene::SceneAsset;
+use crate::scene::{bounds_of, SceneAsset};
 use crate::tags::{self, Role};
 
 /// A material of a model, as its file says it.
@@ -62,6 +62,10 @@ pub struct Model {
     pub mesh: Mesh,
     pub materials: Vec<ModelMaterial>,
     pub images: Vec<Image>,
+    /// The file's digest, as [`Asset::sha256`] holds it.
+    pub sha256: String,
+    /// The corners of the box round it.
+    pub bounds: [[f64; 3]; 2],
 }
 
 fn wrong(path: &Path, detail: impl std::fmt::Display) -> ExportError {
@@ -107,41 +111,45 @@ pub fn path_of(asset: &Asset, root: &Path) -> PathBuf {
     root.join(&asset.uri)
 }
 
-/// Reads an asset's model, and checks it is still the file that was put on the map.
-pub fn load(asset: &Asset, root: &Path) -> Result<Model, ExportError> {
-    let path = path_of(asset, root);
-    let bytes = fs::read(&path).map_err(|error| {
-        wrong(
-            &path,
-            format!("the model of {} could not be read: {error}", asset.id),
-        )
-    })?;
-    if let Some(stated) = &asset.sha256 {
-        let actual = digest(&bytes);
-        if *stated != actual {
-            return Err(wrong(
-                &path,
-                format!(
-                    "it is not the file {} was put on the map with: its SHA-256 is \
-                     {actual}, and {stated} was stated. Put the asset on the map again \
-                     to take the file as it is now",
-                    asset.id
-                ),
-            ));
-        }
+/// Reads the file a model is in.
+pub fn load(path: &Path) -> Result<Model, ExportError> {
+    let bytes = fs::read(path)
+        .map_err(|error| wrong(path, format!("the model could not be read: {error}")))?;
+    let mut model = read(path, &bytes)?;
+    model.sha256 = digest(&bytes);
+    model.bounds = bounds_of(&model.mesh.positions);
+    Ok(model)
+}
+
+/// Whether the file is the one the asset was put on the map with, if it says which.
+pub(crate) fn check(asset: &Asset, model: &Model, path: &Path) -> Result<(), ExportError> {
+    match &asset.sha256 {
+        Some(stated) if *stated != model.sha256 => Err(wrong(
+            path,
+            format!(
+                "it is not the file {} was put on the map with: its SHA-256 is {}, and \
+                 {stated} was stated. Put the asset on the map again to take the file as \
+                 it is now",
+                asset.id, model.sha256
+            ),
+        )),
+        _ => Ok(()),
     }
-    let mut model = read(&path, &bytes)?;
-    model.mesh.role = role_of(asset.class);
-    model.mesh.name = asset.id.to_string();
+}
+
+/// Says of a model's mesh that it is the asset's: its name, its role and whose its
+/// triangles are.
+pub(crate) fn claim(mesh: &mut Mesh, asset: &Asset) {
+    mesh.role = role_of(asset.class);
+    mesh.name = asset.id.to_string();
     for element in &asset.elements {
-        model.mesh.also(element);
+        mesh.also(element);
     }
     // One element is what the whole model is of; of several, no triangle says whose
     // it is.
     if let [element] = &asset.elements[..] {
-        model.mesh.belongs_to(element);
+        mesh.belongs_to(element);
     }
-    Ok(model)
 }
 
 /// The SHA-256 of a file's bytes in lower-case hex, as [`Asset::sha256`] holds it.
@@ -184,6 +192,8 @@ fn empty() -> Model {
         mesh: Mesh::new("", Role::Structure, 0),
         materials: Vec::new(),
         images: Vec::new(),
+        sha256: String::new(),
+        bounds: [[0.0; 3]; 2],
     }
 }
 
@@ -603,15 +613,19 @@ impl Palette {
     }
 }
 
-/// An asset's mesh scaled and turned as it stands, about its own origin, seen from a
-/// frame turned `heading`: what is left for whoever places it is that heading and the
-/// asset's position. Its materials are `palette`'s.
-pub fn local_mesh(entry: &SceneAsset, heading: f64, name: String, palette: &mut Palette) -> Mesh {
+/// An asset's mesh as it stands, seen from `origin` in a frame turned `heading`: what
+/// is left for whoever places it is that frame. Its materials are `palette`'s.
+pub fn local_mesh(
+    entry: &SceneAsset,
+    origin: Point3,
+    heading: f64,
+    name: String,
+    palette: &mut Palette,
+) -> Mesh {
     let begin = palette.begin(entry);
-    let position = entry.asset.placement.position;
-    let mut mesh = entry.mesh.clone();
+    let mut mesh = entry.mesh();
     for point in &mut mesh.positions {
-        *point = Point3::ORIGIN + (*point - position);
+        *point = Point3::ORIGIN + (*point - origin);
     }
     let mut mesh = mesh.placed(Point3::ORIGIN, -heading);
     mesh.name = name;
@@ -619,6 +633,29 @@ pub fn local_mesh(entry: &SceneAsset, heading: f64, name: String, palette: &mut 
         *material += begin;
     }
     mesh
+}
+
+/// The mesh made where an asset meets the ground, about the asset's own position, if
+/// one was.
+pub fn local_join(entry: &SceneAsset, name: String, palette: &mut Palette) -> Option<Mesh> {
+    let join = entry.join.as_ref()?;
+    let mut mesh = join.mesh.clone();
+    for point in &mut mesh.positions {
+        *point = Point3::ORIGIN + (*point - entry.asset.placement.position);
+    }
+    mesh.name = name;
+    mesh.materials = vec![palette.paints.len()];
+    palette.paints.push(Paint {
+        name: format!(
+            "M_{}_{}",
+            tags::sanitize(entry.asset.id.as_str()),
+            join.paint.name
+        ),
+        color: join.paint.color,
+        roughness: join.paint.roughness,
+        pictures: Vec::new(),
+    });
+    Some(mesh)
 }
 
 /// Which of a light's lamps a material is, going by its name.
@@ -662,26 +699,47 @@ pub fn dress<'a>(
         };
         let all = furniture.lights.iter_mut().chain(&mut furniture.signs);
         for placed in all.filter(|placed| replaces(placed)) {
-            let heading = entry.asset.placement.heading();
-            placed.position = entry.asset.placement.position;
-            placed.heading = heading;
-            placed.signal.position = placed.position;
-            placed.signal.heading = Some(heading);
-            let name = placed.mesh.name.clone();
-            let lamps_name = placed.lamps.as_ref().map(|lamps| lamps.name.clone());
-            placed.mesh = Mesh::new(name.clone(), placed.role, materials::STEEL);
-            placed.lamps = None;
-            placed.arm_length = 0.0;
+            let whole = entry.asset.component.is_none();
+            if whole {
+                let heading = entry.asset.placement.heading();
+                placed.position = entry.asset.placement.position;
+                placed.heading = heading;
+                placed.signal.position = placed.position;
+                placed.signal.heading = Some(heading);
+                let name = placed.mesh.name.clone();
+                placed.mesh = Mesh::new(name, placed.role, materials::STEEL);
+                placed.arm_length = 0.0;
+            }
+            let lamps = placed.lamps.take();
+            let lamps_name = lamps.as_ref().map(|lamps| lamps.name.clone());
+            if let Some(part) = entry.asset.component.as_deref() {
+                placed.mesh.retain(|mesh, index| mesh.parts[index] != part);
+                placed.lamps = lamps.filter(|_| part != "lamps");
+            }
             if worn {
                 continue;
             }
             worn = true;
-            let mesh = local_mesh(entry, heading, name, palette);
-            match lamps_name {
-                Some(lamps_name) => {
-                    (placed.mesh, placed.lamps) = split_lamps(mesh, lamps_name, palette);
+            let mesh = local_mesh(
+                entry,
+                placed.position,
+                placed.heading,
+                placed.mesh.name.clone(),
+                palette,
+            );
+            let (post, lamps) = match lamps_name {
+                Some(name) => split_lamps(mesh, name, palette),
+                None => (mesh, None),
+            };
+            match whole {
+                true => placed.mesh = post,
+                false => placed.mesh.absorb(&post),
+            }
+            if let Some(lamps) = lamps {
+                match &mut placed.lamps {
+                    Some(held) => held.absorb(&lamps),
+                    None => placed.lamps = Some(lamps),
                 }
-                None => placed.mesh = mesh,
             }
         }
         if !worn {

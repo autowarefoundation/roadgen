@@ -126,6 +126,11 @@ pub enum BuildError {
     /// A surface feature cannot be placed as asked: a rut's path leaves its lane,
     /// say.
     SurfaceFeature(String),
+    /// An object cannot be changed as asked.
+    Object {
+        id: ObjectId,
+        detail: String,
+    },
 }
 
 impl From<GeometryError> for BuildError {
@@ -193,6 +198,7 @@ impl fmt::Display for BuildError {
             ),
             BuildError::Structure(detail) => f.write_str(detail),
             BuildError::SurfaceFeature(detail) => f.write_str(detail),
+            BuildError::Object { id, detail } => write!(f, "{id} {detail}"),
         }
     }
 }

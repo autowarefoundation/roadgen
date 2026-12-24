@@ -9,7 +9,10 @@ use std::fmt::Display;
 use std::hash::Hash;
 
 use roadgen_core::arena::{Arena, DuplicateId};
-use roadgen_core::asset::{Asset, AssetMode, Evidence, EvidenceKind, MarkingStyle, Placement};
+use roadgen_core::asset::{
+    Asset, AssetMode, Attachment, Evidence, EvidenceKind, JoinMode, JoinTarget, MarkingStyle,
+    Placement,
+};
 use roadgen_core::buildings::{
     Building, BuildingPart, Footprint, Frontage, Roof, RoofShape, Solid,
 };
@@ -511,6 +514,41 @@ fn asset(message: &v1::Asset) -> Result<Asset> {
             v1::AssetMode::Add => AssetMode::Add,
             v1::AssetMode::Unspecified => return unspecified("mode"),
         },
+        component: message.component.clone(),
+        collision: message.collision.clone(),
+        attachment: match &message.attachment {
+            Some(held) => Some(attachment(held).within("attachment")?),
+            None => None,
+        },
+    })
+}
+
+fn attachment(message: &v1::Attachment) -> Result<Attachment> {
+    Ok(Attachment {
+        mode: match enumerated(message.mode, "mode")? {
+            v1::JoinMode::Snap => JoinMode::Snap,
+            v1::JoinMode::Extend => JoinMode::Extend,
+            v1::JoinMode::Foundation => JoinMode::Foundation,
+            v1::JoinMode::Blend => JoinMode::Blend,
+            v1::JoinMode::Drape => JoinMode::Drape,
+            v1::JoinMode::Unspecified => return unspecified("mode"),
+        },
+        target: match enumerated(message.target, "target")? {
+            v1::JoinTarget::Ground => JoinTarget::Ground,
+            v1::JoinTarget::Terrain => JoinTarget::Terrain,
+            v1::JoinTarget::Road => JoinTarget::Road,
+            v1::JoinTarget::Unspecified => return unspecified("target"),
+        },
+        anchor: match message.anchor {
+            Some(_) => Some(point_at(&message.anchor, "anchor")?),
+            None => None,
+        },
+        outline: message.outline.iter().map(|at| [at.x, at.y]).collect(),
+        width: message.width,
+        depth: message.depth,
+        tolerance: message.tolerance,
+        cut: message.cut,
+        color: message.color.map(|c| [c.red, c.green, c.blue]),
     })
 }
 
@@ -572,6 +610,7 @@ fn marking_style(message: &v1::MarkingStyle) -> Result<MarkingStyle> {
             _ => return Err(invalid("a dash has a length and a gap, or neither")),
         },
         offset: message.offset,
+        phase: message.phase,
     })
 }
 

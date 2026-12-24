@@ -10,15 +10,30 @@
 //! Nothing here generates geometry. A road drawn a second time for a renderer would be
 //! a second opinion about where the road is.
 
-use std::sync::Arc;
+//!
+//! # The scene in two steps
+//!
+//! What the map generates depends on the map, and what is made of the assets on the
+//! assets and on the ground they stand on. An asset is moved a hundred times while it
+//! is being fitted and the roads not once, so the two are apart: a [`Surface`] is
+//! generated once and kept, and [`Surface::stand`] and [`Surface::drawn`] put whatever
+//! assets there are now on it.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
+
+use sha2::{Digest, Sha256};
 
 use roadgen_core::asset::Asset;
+use roadgen_core::geometry::Point3;
 use roadgen_core::semantics::{MapObjectKind, SemanticClass};
-use roadgen_core::ValidatedMap;
+use roadgen_core::{Map, ValidatedMap};
 
 use crate::assets::{self, Model};
 use crate::error::ExportError;
-
+use crate::integration::{self, Contact, Ground, Join};
 use crate::mesh::Mesh;
 use crate::tags::Role;
 use crate::{furniture, surfaces, PackageConfig};
@@ -26,77 +41,462 @@ use crate::{furniture, surfaces, PackageConfig};
 /// One mesh of the scene, in the IR's frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneMesh {
+    /// What the mesh is called from one state of the map to the next: made of what it
+    /// is and which element it draws, not of its place in a list, so that a road added
+    /// somewhere else renames nothing.
+    pub id: String,
     pub mesh: Mesh,
     pub class: SemanticClass,
+    /// The square of the plan it is the part of, when the scene was cut into them.
+    pub tile: Option<[i32; 2]>,
+    /// SHA-256 of everything a renderer draws of it.
+    pub digest: [u8; 32],
+    /// The corners of the box round it.
+    pub bounds: [[f64; 3]; 2],
+}
+
+impl SceneMesh {
+    pub fn new(mesh: Mesh, class: SemanticClass, id: String) -> SceneMesh {
+        SceneMesh {
+            id,
+            class,
+            tile: None,
+            digest: digest_of(&mesh),
+            bounds: bounds_of(&mesh.positions),
+            mesh,
+        }
+    }
+}
+
+fn digest_of(mesh: &Mesh) -> [u8; 32] {
+    let mut data = Vec::with_capacity(mesh.positions.len() * 40 + mesh.triangles.len() * 20);
+    for number in [
+        mesh.positions.len(),
+        mesh.triangles.len(),
+        mesh.materials.len(),
+        mesh.elements.len(),
+    ] {
+        data.extend((number as u64).to_le_bytes());
+    }
+    for (point, uv) in mesh.positions.iter().zip(&mesh.uvs) {
+        for value in point.as_array().iter().chain(uv) {
+            data.extend(value.to_le_bytes());
+        }
+    }
+    for (index, triangle) in mesh.triangles.iter().enumerate() {
+        for corner in triangle {
+            data.extend(corner.to_le_bytes());
+        }
+        data.extend((mesh.slots[index] as u32).to_le_bytes());
+        data.extend(
+            mesh.owners[index]
+                .map_or(u32::MAX, |at| at as u32)
+                .to_le_bytes(),
+        );
+    }
+    for material in &mesh.materials {
+        data.extend((*material as u32).to_le_bytes());
+    }
+    for element in &mesh.elements {
+        data.extend(element.as_bytes());
+        data.push(0);
+    }
+    Sha256::digest(&data).into()
+}
+
+pub(crate) fn bounds_of(points: &[Point3]) -> [[f64; 3]; 2] {
+    let mut out = [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]];
+    for point in points {
+        for (axis, value) in point.as_array().into_iter().enumerate() {
+            out[0][axis] = out[0][axis].min(value);
+            out[1][axis] = out[1][axis].max(value);
+        }
+    }
+    out
 }
 
 /// One asset of the scene: the model somebody put on the map, standing where it was
-/// put.
+/// put, or where its attachment moved it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneAsset {
+    /// The asset, its placement the one it stands at once joined to the ground.
     pub asset: Asset,
-    /// The model's triangles in the IR's frame, its materials indices into
-    /// `model.materials`.
-    pub mesh: Mesh,
     /// The model as its file has it.
     pub model: Arc<Model>,
+    /// The model bent to the ground, in the IR's frame, when it was.
+    pub draped: Option<Mesh>,
+    pub join: Option<Join>,
+    pub contact: Contact,
 }
 
-/// Every asset on the map, read and stood where it is placed. An asset whose file
-/// cannot be read is an error and not a gap: it may be all that draws its elements.
-pub fn models(map: &ValidatedMap, config: &PackageConfig) -> Result<Vec<SceneAsset>, ExportError> {
-    let mut out: Vec<SceneAsset> = Vec::new();
-    for asset in map.assets.iter() {
-        let model = Arc::new(assets::load(asset, &config.assets)?);
-        let mut mesh = model.mesh.clone();
-        for point in &mut mesh.positions {
-            *point = asset.placement.apply(*point);
+impl SceneAsset {
+    /// The model's triangles in the IR's frame, their materials indices into
+    /// `model.materials`.
+    pub fn mesh(&self) -> Mesh {
+        let mut mesh = match &self.draped {
+            Some(draped) => draped.clone(),
+            None => {
+                let mut mesh = self.model.mesh.clone();
+                for point in &mut mesh.positions {
+                    *point = self.asset.placement.apply(*point);
+                }
+                mesh
+            }
+        };
+        assets::claim(&mut mesh, &self.asset);
+        mesh
+    }
+
+    /// The corners of a box round the model where it stands: of the box round it turned
+    /// with it, which holds it and may be larger than need be.
+    pub fn bounds(&self) -> [[f64; 3]; 2] {
+        if let Some(draped) = &self.draped {
+            return bounds_of(&draped.positions);
         }
-        out.push(SceneAsset {
-            asset: asset.clone(),
-            mesh,
-            model,
-        });
+        let [low, high] = self.model.bounds;
+        let corners: Vec<Point3> = (0..8)
+            .map(|corner| {
+                let at = |axis: usize| [low, high][corner >> axis & 1][axis];
+                self.asset.placement.apply(Point3::new(at(0), at(1), at(2)))
+            })
+            .collect();
+        bounds_of(&corners)
     }
-    Ok(out)
 }
 
-/// Every mesh of the map's scene: the roads and the land first, then the town, then
-/// the lights and signs where they stand, each in the order the package has them.
-///
-/// The town is here wherever `config` would have the package put it, unless it is
-/// omitted, and the furniture unless there is none. What an asset replaces is not
-/// here: [`models`] has what is drawn instead.
-pub fn scene(map: &ValidatedMap, config: &PackageConfig) -> Vec<SceneMesh> {
-    let mut meshes = surfaces::build(map, &config.map, &config.surfaces);
-    if config.buildings != crate::BuildingPlacement::Omitted {
-        let mut ordinals = surfaces::Ordinals::default();
-        meshes.extend(surfaces::buildings(map, &config.map, &mut ordinals));
+/// Models already read, by the file and what it was the last time it was looked at.
+/// However many assets are of one file, it is read and held once.
+#[derive(Debug, Default)]
+pub struct Shelf {
+    held: HashMap<PathBuf, (SystemTime, u64, Arc<Model>)>,
+}
+
+impl Shelf {
+    /// The asset's model: read again only when the file has been written since.
+    fn load(&mut self, asset: &Asset, config: &PackageConfig) -> Result<Arc<Model>, ExportError> {
+        let path = assets::path_of(asset, &config.assets);
+        let state = std::fs::metadata(&path)
+            .ok()
+            .and_then(|data| Some((data.modified().ok()?, data.len())));
+        let held = self.held.get(&path);
+        let held = held.filter(|held| Some((held.0, held.1)) == state);
+        let model = match held {
+            Some((_, _, model)) => model.clone(),
+            None => {
+                let model = Arc::new(assets::load(&path)?);
+                if let Some((when, long)) = state {
+                    self.held.insert(path.clone(), (when, long, model.clone()));
+                }
+                model
+            }
+        };
+        assets::check(asset, &model, &path)?;
+        Ok(model)
     }
-    if let Some(settings) = &config.furniture {
-        let furniture = furniture::build(map, &config.map, &config.surfaces, settings);
+}
+
+/// What the map generates, before any asset takes the place of any of it.
+#[derive(Debug, Default)]
+pub struct Surface {
+    pub meshes: Vec<Arc<SceneMesh>>,
+    ground: OnceLock<Ground>,
+}
+
+impl Surface {
+    /// Generates it: the roads and the land first, then the town, then the lights and
+    /// signs where they stand, each in the order the package has them. With `tile`,
+    /// cut into squares of the plan that many metres across: a triangle goes, whole,
+    /// to the square its middle is in, so nothing is drawn twice, no edge is added and
+    /// a line's dashes and a road's texture run on from one square into the next.
+    pub fn build(map: &ValidatedMap, config: &PackageConfig, tile: Option<f64>) -> Surface {
+        let mut bare = map.as_map().clone();
+        bare.assets.clear();
+        let map = &bare;
+        let mut meshes = surfaces::build(map, &config.map, &config.surfaces);
+        if config.buildings != crate::BuildingPlacement::Omitted {
+            let mut ordinals = surfaces::Ordinals::default();
+            meshes.extend(surfaces::buildings(map, &config.map, &mut ordinals));
+        }
+        if let Some(settings) = &config.furniture {
+            let furniture = furniture::build(map, &config.map, &config.surfaces, settings);
+            for placed in furniture.iter() {
+                for mesh in std::iter::once(&placed.mesh).chain(placed.lamps.as_ref()) {
+                    meshes.push(mesh.placed(placed.position, placed.heading));
+                }
+            }
+        }
+        let mut taken: HashMap<String, usize> = HashMap::new();
+        let mut out = Vec::new();
+        for mesh in meshes {
+            let class = class_of(map, &mesh);
+            let base = match mesh.elements.first() {
+                Some(element) => format!("{}/{element}", class.as_str()),
+                None => class.as_str().to_owned(),
+            };
+            let count = taken.entry(base.clone()).or_default();
+            *count += 1;
+            let id = match count {
+                1 => base,
+                _ => format!("{base}#{count}"),
+            };
+            match tile {
+                Some(size) => {
+                    for (at, part) in tiles(&mesh, size, class == SemanticClass::Terrain) {
+                        let id = format!("{id}@{}_{}", at[0], at[1]);
+                        let mut entry = SceneMesh::new(part, class, id);
+                        entry.tile = Some(at);
+                        out.push(Arc::new(entry));
+                    }
+                }
+                None => out.push(Arc::new(SceneMesh::new(mesh, class, id))),
+            }
+        }
+        Surface {
+            meshes: out,
+            ground: OnceLock::new(),
+        }
+    }
+
+    pub fn ground(&self) -> &Ground {
+        self.ground.get_or_init(|| Ground::new(&self.meshes))
+    }
+
+    /// Reads every asset on the map and joins it to the ground. An asset whose file
+    /// cannot be read is an error and not a gap: it may be all that draws its
+    /// elements. `measure` finds how far the ones with no attachment are from the
+    /// ground too, which needs it to be looked up.
+    pub fn stand(
+        &self,
+        map: &ValidatedMap,
+        config: &PackageConfig,
+        shelf: &mut Shelf,
+        measure: bool,
+    ) -> Result<Vec<SceneAsset>, ExportError> {
+        let mut out = Vec::with_capacity(map.assets.len());
+        for asset in map.assets.iter() {
+            let model = shelf.load(asset, config)?;
+            let mut asset = asset.clone();
+            let mut entry = SceneAsset {
+                asset: asset.clone(),
+                model: model.clone(),
+                draped: None,
+                join: None,
+                contact: Contact::default(),
+            };
+            if asset.attachment.is_some() || measure {
+                let joined =
+                    integration::join(&asset, &model.mesh, &model.materials, self.ground());
+                asset.placement = joined.placement;
+                entry = SceneAsset {
+                    asset,
+                    model,
+                    draped: joined.draped,
+                    join: joined.join,
+                    contact: joined.contact,
+                };
+            }
+            out.push(entry);
+        }
+        Ok(out)
+    }
+
+    /// The generated meshes that are drawn with those assets standing: without the
+    /// elements and the parts they replace, and with the ground cut away where a join
+    /// covers it. A mesh nothing was taken from is the very one that was generated.
+    pub fn drawn(&self, map: &ValidatedMap, standing: &[SceneAsset]) -> Vec<Arc<SceneMesh>> {
         let replaced = map.replaced();
-        for placed in furniture.iter() {
-            if replaced.contains(placed.object.as_str()) {
-                continue;
-            }
-            for mesh in std::iter::once(&placed.mesh).chain(placed.lamps.as_ref()) {
-                meshes.push(mesh.placed(placed.position, placed.heading));
-            }
+        let parts = map.replaced_parts();
+        let holes = holes(standing);
+        if replaced.is_empty() && parts.is_empty() && holes.is_empty() {
+            return self.meshes.clone();
         }
+        self.meshes
+            .iter()
+            .filter_map(|entry| {
+                let touched = |id: &String| {
+                    replaced.contains(id.as_str()) || parts.iter().any(|(of, _)| of == id)
+                };
+                let named = entry.mesh.elements.iter().any(touched);
+                let under: Vec<&Hole> = holes.iter().filter(|hole| hole.over(entry)).collect();
+                if !named && under.is_empty() {
+                    return Some(entry.clone());
+                }
+                let mut mesh = entry.mesh.clone();
+                if named {
+                    without(&mut mesh, &replaced, &parts);
+                }
+                for hole in under {
+                    integration::cut(&mut mesh, hole.outline, hole.near);
+                }
+                if mesh.is_empty() {
+                    return None;
+                }
+                if mesh.triangles.len() == entry.mesh.triangles.len() && mesh == entry.mesh {
+                    return Some(entry.clone());
+                }
+                let mut cut = SceneMesh::new(mesh, entry.class, entry.id.clone());
+                cut.tile = entry.tile;
+                Some(Arc::new(cut))
+            })
+            .collect()
     }
-    meshes
-        .into_iter()
-        .map(|mesh| SceneMesh {
-            class: class_of(map, &mesh),
-            mesh,
+}
+
+/// Takes the replaced elements' triangles out of a mesh: those that say they are
+/// theirs, or all of them when the element is what the whole mesh is of — a building,
+/// whose triangles say which part of it they are.
+fn without(mesh: &mut Mesh, replaced: &HashSet<&str>, parts: &HashSet<(&str, &str)>) {
+    let gone: Vec<bool> = mesh
+        .elements
+        .iter()
+        .map(|element| replaced.contains(element.as_str()))
+        .collect();
+    if gone.first() == Some(&true) {
+        *mesh = mesh.of_triangles(&[]);
+        return;
+    }
+    mesh.retain(|mesh, index| {
+        mesh.owners[index].is_none_or(|owner| {
+            !gone[owner] && !parts.contains(&(mesh.elements[owner].as_str(), mesh.parts[index]))
+        })
+    });
+}
+
+/// A place the ground is not drawn, because a join is.
+struct Hole<'a> {
+    outline: &'a [[f64; 2]],
+    target: roadgen_core::asset::JoinTarget,
+    /// The height it is at, and how far from it something is another level.
+    near: (f64, f64),
+    low: [f64; 2],
+    high: [f64; 2],
+}
+
+impl Hole<'_> {
+    fn over(&self, entry: &SceneMesh) -> bool {
+        integration::cuts(self.target, entry.class)
+            && (0..2).all(|axis| {
+                self.low[axis] < entry.bounds[1][axis] && self.high[axis] > entry.bounds[0][axis]
+            })
+    }
+}
+
+fn holes(standing: &[SceneAsset]) -> Vec<Hole<'_>> {
+    standing
+        .iter()
+        .filter_map(|entry| {
+            let join = entry.join.as_ref()?;
+            let attachment = entry.asset.attachment.as_ref()?;
+            if join.hole.is_empty() {
+                return None;
+            }
+            let [low, high] = join.hole.iter().fold(
+                [[f64::INFINITY; 2], [f64::NEG_INFINITY; 2]],
+                |[low, high], at| {
+                    [
+                        [low[0].min(at[0]), low[1].min(at[1])],
+                        [high[0].max(at[0]), high[1].max(at[1])],
+                    ]
+                },
+            );
+            let [from, to] = bounds_of(&join.mesh.positions);
+            Some(Hole {
+                outline: &join.hole,
+                target: attachment.target,
+                near: ((from[2] + to[2]) / 2.0, (to[2] - from[2]) / 2.0 + 3.0),
+                low,
+                high,
+            })
         })
         .collect()
 }
 
+/// Cuts the holes the assets' joins ask for in meshes that are not the scene's own:
+/// the ones a package is about to be written of.
+pub(crate) fn cut_all(map: &ValidatedMap, meshes: &mut [Mesh], standing: &[SceneAsset]) {
+    let holes = holes(standing);
+    for mesh in meshes {
+        let class = class_of(map, mesh);
+        for hole in &holes {
+            if integration::cuts(hole.target, class) {
+                integration::cut(mesh, hole.outline, hole.near);
+            }
+        }
+    }
+}
+
+/// Every asset on the map, read, stood where it is placed and joined to the ground.
+pub fn models(map: &ValidatedMap, config: &PackageConfig) -> Result<Vec<SceneAsset>, ExportError> {
+    let joined = map.assets.iter().any(|asset| asset.attachment.is_some());
+    let surface = match joined {
+        true => Surface::build(map, config, None),
+        false => Surface::default(),
+    };
+    surface.stand(map, config, &mut Shelf::default(), false)
+}
+
+/// The parts of a mesh in each square of the plan, by the square.
+///
+/// The land is one triangulation of the whole map, and whatever changes anywhere
+/// numbers its triangles afresh, so its parts (`settle`) are put in an order of their
+/// own: a square whose triangles are the same is then the same mesh.
+fn tiles(mesh: &Mesh, size: f64, settle: bool) -> Vec<([i32; 2], Mesh)> {
+    let mut squares: BTreeMap<[i32; 2], Vec<usize>> = BTreeMap::new();
+    for (index, triangle) in mesh.triangles.iter().enumerate() {
+        let corners = triangle.map(|corner| mesh.positions[corner as usize]);
+        let middle = |of: fn(&Point3) -> f64| corners.iter().map(of).sum::<f64>() / 3.0;
+        let square = |value: f64| (value / size).floor() as i32;
+        let at = [square(middle(|p| p.x)), square(middle(|p| p.y))];
+        squares.entry(at).or_default().push(index);
+    }
+    if squares.len() == 1 && !settle {
+        let (at, _) = squares.into_iter().next().expect("one");
+        return vec![(at, mesh.clone())];
+    }
+    squares
+        .into_iter()
+        .map(|(at, mut triangles)| {
+            if !settle {
+                return (at, mesh.of_triangles(&triangles));
+            }
+            let key = |index: usize| {
+                let corners = mesh.triangles[index]
+                    .map(|corner| mesh.positions[corner as usize].as_array().map(f64::to_bits));
+                let first = (0..3).min_by_key(|&k| corners[k]).unwrap_or(0);
+                ([0, 1, 2].map(|k| corners[(first + k) % 3]), first)
+            };
+            triangles.sort_by_cached_key(|&index| key(index).0);
+            let mut turned = mesh.of_triangles(&[]);
+            turned.positions = mesh.positions.clone();
+            turned.uvs = mesh.uvs.clone();
+            for index in triangles {
+                let first = key(index).1;
+                let corners = mesh.triangles[index];
+                turned
+                    .triangles
+                    .push([0, 1, 2].map(|k| corners[(first + k) % 3]));
+                turned.slots.push(mesh.slots[index]);
+                turned.owners.push(mesh.owners[index]);
+                turned.parts.push(mesh.parts[index]);
+            }
+            let all: Vec<usize> = (0..turned.triangles.len()).collect();
+            (at, turned.of_triangles(&all))
+        })
+        .collect()
+}
+
+/// Every generated mesh of the map's scene as it is drawn: without what an asset
+/// replaces, which [`models`] has instead.
+///
+/// The town is here wherever `config` would have the package put it, unless it is
+/// omitted, and the furniture unless there is none.
+pub fn scene(map: &ValidatedMap, config: &PackageConfig) -> Vec<Arc<SceneMesh>> {
+    Surface::build(map, config, None).drawn(map, &[])
+}
+
 /// What a mesh is. Its role, but for a wall or a rail, which CARLA has no role for
 /// and the IR names.
-fn class_of(map: &ValidatedMap, mesh: &Mesh) -> SemanticClass {
+fn class_of(map: &Map, mesh: &Mesh) -> SemanticClass {
     match mesh.role {
         Role::Road => SemanticClass::Road,
         Role::Marking => SemanticClass::RoadMarking,

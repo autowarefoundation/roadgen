@@ -117,6 +117,7 @@ own elements. Loaded together they follow one element across formats:
 
 from ._roadgen import (
     Alignment,
+    Attachment,
     Corridor,
     CorridorPlan,
     Junction,
@@ -153,6 +154,7 @@ from .water import CarlaWaterError, carla_water
 
 __all__ = [
     "Alignment",
+    "Attachment",
     "Corridor",
     "CorridorPlan",
     "Junction",

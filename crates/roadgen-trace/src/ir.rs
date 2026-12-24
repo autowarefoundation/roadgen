@@ -662,20 +662,59 @@ impl IrCatalog {
     }
 }
 
+/// Hashes what is formatted into it, rather than collecting it first: a road's
+/// rendering runs to every vertex of its curves.
+struct Hasher(Sha256);
+impl fmt::Write for Hasher {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0.update(text.as_bytes());
+        Ok(())
+    }
+}
+
+/// A digest of each element of `map` by its identifier, in the map's own order: for
+/// whoever has two states of a map and asks which elements are not the same in both.
+/// A rule has no name and is called by its place; the map's own settings are `map`.
+pub fn element_digests(map: &Map) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut feed = |id: String, x: &dyn fmt::Debug| {
+        let mut digest = Hasher(Sha256::new());
+        write!(digest, "{x:?}").expect("hashing does not fail");
+        out.push((id, sha256_tag(&digest.0.finalize())));
+    };
+    feed("map".into(), &map.metadata);
+    macro_rules! each {
+        ($($arena:ident),*) => {
+            $(map.$arena.iter().for_each(|x| feed(x.id.to_string(), x));)*
+        };
+    }
+    each!(roads, lanes, junctions, connections, objects);
+    for (index, rule) in map.rules.iter().enumerate() {
+        feed(roadgen_core::IrRef::Rule(index).to_string(), rule);
+    }
+    each!(
+        buildings,
+        building_parts,
+        sites,
+        tin_surfaces,
+        tin_breaklines,
+        land_covers
+    );
+    each!(
+        structures,
+        grade_separations,
+        interchanges,
+        surface_features,
+        assets
+    );
+    out
+}
+
 /// A digest of every element of `map`, field by field.
 ///
 /// Element by element rather than of the `Map` as a whole, because an arena's lookup
 /// table is a hash map, whose `Debug` order is not the same from one run to the next.
 fn geometry_digest(map: &Map) -> String {
-    /// Hashes what is formatted into it, rather than collecting it first: a road's
-    /// rendering runs to every vertex of its curves.
-    struct Hasher(Sha256);
-    impl fmt::Write for Hasher {
-        fn write_str(&mut self, text: &str) -> fmt::Result {
-            self.0.update(text.as_bytes());
-            Ok(())
-        }
-    }
     let mut digest = Hasher(Sha256::new());
     let mut feed = |x: &dyn fmt::Debug| {
         writeln!(digest, "{x:?}").expect("hashing does not fail");

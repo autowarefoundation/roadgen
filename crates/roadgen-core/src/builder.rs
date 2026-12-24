@@ -37,6 +37,9 @@ use crate::trace::IrRef;
 use crate::units::{PositiveWidth, SpeedLimit};
 use crate::validation::UnvalidatedMap;
 
+mod edit;
+pub use edit::ObjectEdit;
+
 /// How far a crossing reaches onto the pavement each side of the carriageway, so
 /// that it meets the walkways rather than stopping short of them.
 pub const CROSSWALK_OVERLAP: f64 = 0.3;

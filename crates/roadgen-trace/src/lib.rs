@@ -34,7 +34,7 @@ pub use file::{
     TraceFile,
 };
 pub use index::{Link, SumoNetReport, TraceIndex, Translation};
-pub use ir::{IrCatalog, IrDocument};
+pub use ir::{element_digests, IrCatalog, IrDocument};
 
 #[cfg(test)]
 mod tests {

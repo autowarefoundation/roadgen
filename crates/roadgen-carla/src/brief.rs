@@ -39,15 +39,21 @@ pub struct Brief {
 }
 
 /// The brief for `element`, or `None` for one that is not a thing to model: a road,
-/// the land, something the generator cannot place.
-pub fn brief(map: &Map, element: &IrRef, config: &PackageConfig) -> Option<Brief> {
+/// the land, something the generator cannot place. With `component`, for that part of it
+/// alone, in the frame of the whole.
+pub fn brief(
+    map: &Map,
+    element: &IrRef,
+    component: Option<&str>,
+    config: &PackageConfig,
+) -> Option<Brief> {
     // As generated, whatever stands there already.
     let mut map = map.clone();
     map.assets.clear();
     let map = &map;
     let mut ordinals = surfaces::Ordinals::default();
     let id = element.as_str()?;
-    let (class, kind, position, heading, meshes) = match element {
+    let (class, kind, position, heading, mut meshes) = match element {
         IrRef::Object(object) => {
             let entry = map.objects.get(object)?;
             match &entry.kind {
@@ -109,6 +115,12 @@ pub fn brief(map: &Map, element: &IrRef, config: &PackageConfig) -> Option<Brief
         }
         _ => return None,
     };
+    if let Some(part) = component {
+        for mesh in &mut meshes {
+            mesh.retain(|mesh, index| mesh.parts[index] == part);
+        }
+        meshes.retain(|mesh| !mesh.is_empty());
+    }
     let local = |point: Point3| {
         let away = point - position;
         let turned = Placement::upright(Point3::ORIGIN, -heading).apply(Point3::ORIGIN + away);

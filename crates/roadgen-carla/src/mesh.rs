@@ -72,8 +72,14 @@ pub struct Mesh {
     /// Which of `elements` each triangle belongs to, parallel to `triangles`:
     /// the lines painted on a road are one mesh, and each is some lane's boundary.
     pub owners: Vec<Option<usize>>,
+    /// Which part of its element each triangle is — a light's `pole`, its `arm` —
+    /// by the names [`roadgen_core::asset::components_of`] has, and `""` for one
+    /// that is no part in particular. Parallel to `triangles`.
+    pub parts: Vec<&'static str>,
     /// The element the next triangles pushed belong to.
     owner: Option<usize>,
+    /// And the part of it.
+    part: &'static str,
 }
 
 impl Mesh {
@@ -88,7 +94,9 @@ impl Mesh {
             slots: Vec::new(),
             elements: Vec::new(),
             owners: Vec::new(),
+            parts: Vec::new(),
             owner: None,
+            part: "",
         }
     }
 
@@ -103,6 +111,79 @@ impl Mesh {
             }
         };
         self.owner = Some(index);
+    }
+
+    /// From here on, every triangle added is this part of its element.
+    pub fn part(&mut self, part: &'static str) {
+        self.part = part;
+    }
+
+    /// Keeps the triangles `keep` says to, by their place, and the vertices they use.
+    pub fn retain(&mut self, keep: impl Fn(&Mesh, usize) -> bool) {
+        let kept: Vec<usize> = (0..self.triangles.len())
+            .filter(|&index| keep(self, index))
+            .collect();
+        if kept.len() < self.triangles.len() {
+            *self = self.of_triangles(&kept);
+        }
+    }
+
+    /// The mesh of some of this one's triangles, in the order given, its vertices in
+    /// the order they are come across.
+    pub fn of_triangles(&self, triangles: &[usize]) -> Mesh {
+        let mut mesh = Mesh {
+            name: self.name.clone(),
+            role: self.role,
+            positions: Vec::new(),
+            uvs: Vec::new(),
+            triangles: Vec::with_capacity(triangles.len()),
+            materials: self.materials.clone(),
+            slots: Vec::with_capacity(triangles.len()),
+            elements: self.elements.clone(),
+            owners: Vec::with_capacity(triangles.len()),
+            parts: Vec::with_capacity(triangles.len()),
+            owner: self.owner,
+            part: self.part,
+        };
+        let mut moved = std::collections::HashMap::with_capacity(triangles.len());
+        for &index in triangles {
+            mesh.triangles.push(self.triangles[index].map(|corner| {
+                *moved.entry(corner).or_insert_with(|| {
+                    mesh.positions.push(self.positions[corner as usize]);
+                    mesh.uvs.push(self.uvs[corner as usize]);
+                    mesh.positions.len() as u32 - 1
+                })
+            }));
+            mesh.slots.push(self.slots[index]);
+            mesh.owners.push(self.owners[index]);
+            mesh.parts.push(self.parts[index]);
+        }
+        mesh
+    }
+
+    /// Adds all of another mesh to this one: its triangles, with their materials,
+    /// elements and parts.
+    pub fn absorb(&mut self, other: &Mesh) {
+        let slots: Vec<usize> = other
+            .materials
+            .iter()
+            .map(|&material| self.slot_for(material))
+            .collect();
+        for element in &other.elements {
+            self.also(element);
+        }
+        let place = |element: &String| self.elements.iter().position(|held| held == element);
+        let owners: Vec<Option<usize>> = other.elements.iter().map(place).collect();
+        let base = self.positions.len() as u32;
+        self.positions.extend_from_slice(&other.positions);
+        self.uvs.extend_from_slice(&other.uvs);
+        for (index, triangle) in other.triangles.iter().enumerate() {
+            self.triangles.push(triangle.map(|corner| base + corner));
+            self.slots.push(slots[other.slots[index]]);
+            self.owners
+                .push(other.owners[index].and_then(|at| owners[at]));
+            self.parts.push(other.parts[index]);
+        }
     }
 
     /// Names another element the mesh is made for, which owns none of its
@@ -349,6 +430,7 @@ impl Mesh {
         self.triangles.push(triangle);
         self.slots.push(slot);
         self.owners.push(self.owner);
+        self.parts.push(self.part);
     }
 
     /// Whether every triangle uses the same slot, which is what lets the FBX say so

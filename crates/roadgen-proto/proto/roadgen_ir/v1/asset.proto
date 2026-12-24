@@ -79,6 +79,71 @@ message Asset {
   Placement placement = 5;
   SemanticClass semantic_class = 6;
   AssetMode mode = 7;
+  // The part of its elements it is, when not the whole of them: `pole`, `arm`, `head`
+  // or `lamps` of a traffic light, `pole` or `plate` of a sign.
+  optional string component = 8;
+  // A plainer model of the same thing to collide with, named as `uri` is.
+  optional string collision = 9;
+  // How it meets the ground; without one it stands where `placement` says.
+  optional Attachment attachment = 10;
+}
+
+// What is done where an asset meets the ground.
+enum JoinMode {
+  JOIN_MODE_UNSPECIFIED = 0;
+  // The asset is moved up or down until its anchor is on the ground.
+  JOIN_MODE_SNAP = 1;
+  // The asset stays and its foot is carried on down to the ground.
+  JOIN_MODE_EXTEND = 2;
+  // The asset stays and stands on a block that reaches the ground.
+  JOIN_MODE_FOUNDATION = 3;
+  // The asset stays and the ground is brought to it by an apron round its foot.
+  JOIN_MODE_BLEND = 4;
+  // The asset is bent to the ground under it.
+  JOIN_MODE_DRAPE = 5;
+}
+
+// Which of the generated surfaces an asset is joined to.
+enum JoinTarget {
+  JOIN_TARGET_UNSPECIFIED = 0;
+  // Whichever is there.
+  JOIN_TARGET_GROUND = 1;
+  JOIN_TARGET_TERRAIN = 2;
+  // Carriageways, pavements, kerbs and gutters.
+  JOIN_TARGET_ROAD = 3;
+}
+
+// How an asset is joined to the ground. It moves nothing the IR states.
+message Attachment {
+  // A corner of an outline in the asset's own plan, metres.
+  message Corner {
+    double x = 1;
+    double y = 2;
+  }
+  // Linear RGB, 0 to 1.
+  message Color {
+    double red = 1;
+    double green = 2;
+    double blue = 3;
+  }
+  JoinMode mode = 1;
+  JoinTarget target = 2;
+  // The point of the asset, in its own frame, that belongs on the ground; the middle
+  // of its foot when left out.
+  optional Point3 anchor = 3;
+  // The outline of what touches the ground; the hull of the asset's lowest part when
+  // empty.
+  repeated Corner outline = 4;
+  // How far past the outline a foundation reaches or an apron runs, metres.
+  double width = 5;
+  // How far into the ground an extended foot or a foundation goes, metres.
+  double depth = 6;
+  // A gap no larger than this is left, metres.
+  double tolerance = 7;
+  // Whether the drawn ground is taken away where the join covers it.
+  bool cut = 8;
+  // What the join is made of; as the asset or the ground is when left out.
+  optional Color color = 9;
 }
 
 enum EvidenceKind {
@@ -115,4 +180,7 @@ message MarkingStyle {
   optional double dash_gap = 5;
   // How far the line is from the boundary, metres to the left.
   double offset = 6;
+  // Where along the line a dash begins, metres from its start. Unset for dashes
+  // centred on the line.
+  optional double phase = 7;
 }

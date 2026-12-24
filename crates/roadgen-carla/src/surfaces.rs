@@ -102,6 +102,10 @@ pub struct SurfaceConfig {
     pub ground_extent: f64,
     /// How far apart the land's vertices are past the verges.
     pub ground_cell: f64,
+    /// Whether the ground's grid is at whole cells from the origin, rather than from the
+    /// corner of whatever is on the map: an edit that widens the map then moves none of
+    /// the ground that was there.
+    pub ground_fixed: bool,
     /// How far apart the road surface's vertices are where a surface feature
     /// displaces it, along the road and across it, at most: a feature finer than
     /// this is sampled at its own resolution instead.
@@ -129,6 +133,7 @@ impl Default for SurfaceConfig {
             // past the last road keeps every return it makes on something.
             ground_extent: 150.0,
             ground_cell: 10.0,
+            ground_fixed: false,
             relief_cell: 0.1,
             crosswalk_bar: crate::crosswalks::BAR,
             crosswalk_gap: crate::crosswalks::GAP,
@@ -1144,11 +1149,13 @@ impl<'a> Layout<'a> {
                 });
             let mut config = *config;
             let mut aside = 0.0;
+            let mut phase = None;
             if let Some(style) = style {
                 config.marking_width = style.width.unwrap_or(config.marking_width);
                 (config.dash_on, config.dash_off) =
                     style.dash.unwrap_or((config.dash_on, config.dash_off));
                 aside = style.offset;
+                phase = style.phase;
             }
             let lines: &[f64] = match boundary.marking {
                 RoadMarking::None | RoadMarking::Curbstone => continue,
@@ -1182,7 +1189,7 @@ impl<'a> Layout<'a> {
                     RoadMarking::SolidBroken => index == 1,
                     _ => false,
                 };
-                paint(&mut mesh, &rail, &config, broken, slot);
+                paint(&mut mesh, &rail, &config, broken, phase, slot);
             }
         }
         out.push(mesh);
@@ -1444,6 +1451,7 @@ fn paint(
     rail: &[(Point3, Vector3)],
     config: &SurfaceConfig,
     broken: bool,
+    phase: Option<f64>,
     slot: usize,
 ) {
     let half = config.marking_width / 2.0;
@@ -1464,7 +1472,7 @@ fn paint(
         mesh.strip(&left, &right, slot);
         return;
     }
-    for span in dashes(rail, config.dash_on, config.dash_off) {
+    for span in dashes(rail, config.dash_on, config.dash_off, phase) {
         let (left, right) = widen(&span);
         mesh.strip(&left, &right, slot);
     }
@@ -1476,8 +1484,14 @@ fn paint(
 /// wherever the curve sampler put them and a dash that started at one would be a dash
 /// whose length depended on the road's curvature. Both the position and the lateral
 /// direction are interpolated at a cut, so a dash ending mid-curve still has a width
-/// perpendicular to the line it is part of.
-fn dashes(rail: &[(Point3, Vector3)], on: f64, off: f64) -> Vec<Vec<(Point3, Vector3)>> {
+/// perpendicular to the line it is part of. `phase` is where a dash begins, metres
+/// along the line.
+fn dashes(
+    rail: &[(Point3, Vector3)],
+    on: f64,
+    off: f64,
+    phase: Option<f64>,
+) -> Vec<Vec<(Point3, Vector3)>> {
     let pitch = on + off;
     if rail.len() < 2 || on <= 0.0 || pitch <= 0.0 {
         return Vec::new();
@@ -1522,12 +1536,18 @@ fn dashes(rail: &[(Point3, Vector3)], on: f64, off: f64) -> Vec<Vec<(Point3, Vec
     // end begins with a stub of paint.
     let count = (total / pitch).floor().max(1.0);
     let start = (total - (count * pitch - off)).max(0.0) / 2.0;
-    let mut from = start;
+    // From a stated phase, the dash the line begins in or before.
+    let mut from = phase.map_or(start, |phase| phase.rem_euclid(pitch) - pitch);
     while from < total - 1e-9 {
         let to = (from + on).min(total);
-        let mut span = vec![at(from)];
+        if to <= 1e-9 {
+            from += pitch;
+            continue;
+        }
+        let begin = from.max(0.0);
+        let mut span = vec![at(begin)];
         for (index, &length) in lengths.iter().enumerate() {
-            if length > from + 1e-9 && length < to - 1e-9 {
+            if length > begin + 1e-9 && length < to - 1e-9 {
                 span.push(rail[index]);
             }
         }
@@ -2038,7 +2058,7 @@ mod tests {
     fn a_dash_is_as_long_as_it_was_asked_to_be() {
         // Cut by arc length, not by vertex: a three-metre dash is three metres
         // however far apart the curve sampler put its vertices.
-        let spans = dashes(&rail(101, 1.0), 3.0, 6.0);
+        let spans = dashes(&rail(101, 1.0), 3.0, 6.0, None);
         assert!(!spans.is_empty());
         for span in &spans {
             let length: f64 = span
@@ -2055,17 +2075,31 @@ mod tests {
     #[test]
     fn dashes_are_centred_so_a_line_reads_the_same_from_either_end() {
         let total = 100.0;
-        let spans = dashes(&rail(101, 1.0), 3.0, 6.0);
+        let spans = dashes(&rail(101, 1.0), 3.0, 6.0, None);
         let first = spans.first().unwrap().first().unwrap().0.x;
         let last = total - spans.last().unwrap().last().unwrap().0.x;
         assert!((first - last).abs() < 1e-6, "{first} in, {last} out");
     }
 
     #[test]
+    fn a_dash_begins_where_the_phase_says_and_the_line_may_begin_in_one() {
+        let begins = |phase| -> Vec<f64> {
+            dashes(&rail(101, 1.0), 3.0, 6.0, Some(phase))
+                .iter()
+                .map(|span| span[0].0.x)
+                .collect()
+        };
+        assert_eq!(begins(4.0)[..2], [4.0, 13.0]);
+        // The dash before this one is still going at the start of the line.
+        assert_eq!(begins(7.0)[..3], [0.0, 7.0, 16.0]);
+        assert_eq!(begins(13.0), begins(4.0));
+    }
+
+    #[test]
     fn a_line_shorter_than_one_dash_still_gets_paint() {
         // A connector through a junction can be two metres long. Emitting nothing
         // there leaves a gap in a line that runs through the junction.
-        let spans = dashes(&rail(3, 1.0), 3.0, 6.0);
+        let spans = dashes(&rail(3, 1.0), 3.0, 6.0, None);
         assert_eq!(spans.len(), 1);
     }
 
@@ -2075,7 +2109,7 @@ mod tests {
             (Point3::ORIGIN, Vector3::new(0.0, 1.0, 0.0)),
             (Point3::ORIGIN, Vector3::new(0.0, 1.0, 0.0)),
         ];
-        assert!(dashes(&flat, 3.0, 6.0).is_empty());
+        assert!(dashes(&flat, 3.0, 6.0, None).is_empty());
     }
 
     #[test]
