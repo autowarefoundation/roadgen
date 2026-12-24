@@ -256,10 +256,13 @@ def test_a_lines_style_moves_the_paint_and_not_the_boundary(town, tmp_path):
     before = paint()
     for side in ("left", "right"):
         m.set_marking_style(lane, side, width=0.4)
-    assert paint() > 1.5 * before
+    wide = paint()
+    assert wide > 1.5 * before
     for side in ("left", "right"):
         m.set_marking_style(lane, side, width=0.4, dash=(2.0, 6.0))
-    assert paint() < before
+    # A quarter of the line is painted, whatever share the map's own dash was.
+    assert paint() == pytest.approx(0.4 * 80.0 * 2.0 / 8.0, rel=0.05)
+    assert paint() < wide
     m.export_lanelet2(str(tmp_path / "after.osm"))
     assert (tmp_path / "before.osm").read_bytes() == (tmp_path / "after.osm").read_bytes()
 
