@@ -269,3 +269,17 @@ def test_only_the_cameras_that_could_see_it(town, manager):
     # Without what was there before, any of them may have seen it.
     assert manager.affected_cameras(patch, cameras) == cameras
     assert manager.affected_cameras(manager.update(), cameras, before) == []
+
+
+def test_another_picture_of_the_sky_is_another_sky(manager, tmp_path):
+    from roadgen.environment import Environment
+
+    manager.update()
+    for name in "ab":
+        (tmp_path / (name + ".hdr")).write_bytes(name.encode())
+    a, b = (
+        manager.state.with_environment(Environment(skybox=str(tmp_path / (name + ".hdr"))))
+        for name in "ab"
+    )
+    assert a.revision != b.revision
+    assert ScenePatch.between(a, b).counts() == {"UPDATE_ENVIRONMENT": 1}

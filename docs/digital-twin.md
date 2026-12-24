@@ -155,17 +155,17 @@ tiles of 100 m; each edit is timed from the call to Blender having it:
 
 | | 2.5 km of road, 1000 assets, 1776 objects | 17.6 km, 1000 assets, 5018 objects |
 | --- | --- | --- |
-| built: meshes, then the scene | 0.04 s + 1.6 s | 0.33 s + 7.6 s |
-| nothing changed | 21 ms | 36 ms |
-| one asset moved | 23 ms | 48 ms |
-| one asset swapped | 60 ms | 174 ms |
-| the sky | 39 ms | 83 ms |
-| one look | 31 ms | 80 ms |
-| one lane wider | 189 ms | 916 ms |
-| one road higher | 388 ms | 941 ms |
-| a hill | 205 ms | 1016 ms |
-| rendered, 640 × 400: colours; masks | 2.4 s; 0.6 s | 3.6 s; 1.7 s |
-| most memory | 365 MB | 881 MB |
+| built: meshes, then the scene | 0.03 s + 1.7 s | 0.24 s + 7.7 s |
+| nothing changed | 18 ms | 35 ms |
+| one asset moved | 20 ms | 45 ms |
+| one asset swapped | 56 ms | 148 ms |
+| the sky | 35 ms | 74 ms |
+| one look | 28 ms | 72 ms |
+| one lane wider | 217 ms | 823 ms |
+| one road higher | 374 ms | 794 ms |
+| a hill | 199 ms | 820 ms |
+| rendered, 640 × 400: colours; masks | 2.9 s; 0.7 s | 3.0 s; 1.5 s |
+| most memory | 364 MB | 880 MB |
 
 `python examples/benchmark_scene.py --blocks 2 4 8 --assets 200 1000 --render` measures it.
 

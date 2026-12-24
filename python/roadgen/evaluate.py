@@ -135,10 +135,12 @@ def cloud(of, points, farthest=None, worst=10):
     distance, triangle = found["distance"][kept], found["triangle"][kept]
     classes = surface.classes[surface.mesh[triangle]] if len(triangle) else triangle
     by_element = {}
-    for name in numpy.unique(triangle):
+    order = numpy.argsort(triangle, kind="stable")
+    names, starts = numpy.unique(triangle[order], return_index=True)
+    for name, held in zip(names, numpy.split(distance[order], starts[1:])):
         element = surface.element_of(name)
         if element is not None:
-            by_element.setdefault(element, []).append(distance[triangle == name])
+            by_element.setdefault(element, []).append(held)
     elements = [(name, numpy.concatenate(held)) for name, held in by_element.items()]
     elements.sort(key=lambda held: (-float((held[1] ** 2).sum()), held[0]))
     return {
@@ -187,22 +189,36 @@ def _along(line, points):
     return off, station
 
 
-def boundaries(road_map, observed):
-    """How far observed lines are from the lane boundaries they are of. `observed` is
-    `{lane: {"left": points, "right": points}}`, either side, left and right as one drives.
-    Positive is to the left of the map's."""
+def _chain(line):
+    """How far along a polyline each of its points is, in plan."""
+    numpy = _numpy()
+    return numpy.concatenate([[0.0], numpy.cumsum(numpy.hypot(*numpy.diff(line[:, :2], axis=0).T))])
+
+
+def _beside(road_map, observed, off, **within):
+    """What `off` makes of each lane's edge and what was seen of it, or `None`, as
+    statistics: of all, and of each lane's sides."""
     numpy = _numpy()
     everything, lanes = [], {}
     for lane, sides in observed.items():
         edges = dict(zip(("left", "right"), road_map.lane_boundaries(lane)))
-        for side, points in sides.items():
+        for side, seen in sides.items():
             if side not in edges:
                 raise ValueError("a lane has a left and a right side, not %r" % side)
-            off, _ = _along(edges[side], points)
-            everything.append(off)
-            lanes.setdefault(lane, {})[side] = statistics(off)
+            error = off(edges[side], seen)
+            if error is not None:
+                everything.append(error)
+                error = statistics(error, **within)
+            lanes.setdefault(lane, {})[side] = error
     whole = numpy.concatenate(everything) if everything else []
-    return {**statistics(whole), "lanes": lanes}
+    return {**statistics(whole, **within), "lanes": lanes}
+
+
+def boundaries(road_map, observed):
+    """How far observed lines are from the lane boundaries they are of. `observed` is
+    `{lane: {"left": points, "right": points}}`, either side, left and right as one drives.
+    Positive is to the left of the map's."""
+    return _beside(road_map, observed, lambda edge, points: _along(edge, points)[0])
 
 
 def poses(road_map, truth):
@@ -316,7 +332,7 @@ def _seams(surface, gap, closed):
     fine = size > 1e-9
     middle, out, first = middle[fine], out[fine] / size[fine, None], first[fine]
     vertices = surface.vertices.astype("<f8").tobytes()
-    data = triangles.astype("<u4").tobytes()
+    data = triangles.tobytes()
 
     def far(step):
         points = numpy.ascontiguousarray(middle + out * step).astype("<f8")
@@ -327,8 +343,9 @@ def _seams(surface, gap, closed):
     open_ = far(2 * closed) > 1.5 * closed
     width = numpy.full(len(middle), numpy.inf)
     for step in (gap / 32, gap / 16, gap / 8, gap / 4, gap / 2, gap):
-        reached = far(step) < 0.75 * step
-        width = numpy.where(reached & ~numpy.isfinite(width), step + far(step), width)
+        off = far(step)
+        reached = off < 0.75 * step
+        width = numpy.where(reached & ~numpy.isfinite(width), step + off, width)
     crack = open_ & numpy.isfinite(width)
     # That is within twice of how wide it is. The widest are measured.
     exact = width[crack]
@@ -338,8 +355,12 @@ def _seams(surface, gap, closed):
         point = middle[crack][k]
         near = ((low <= point + gap) & (high >= point - gap)).all(axis=1)
         near[owners[first[crack][k]]] = False
-        data = triangles[near].astype("<u4").tobytes()
-        found = _roadgen.measure(vertices, data, point.astype("<f8").tobytes())[0]
+        # Those few triangles, each with corners of its own.
+        some = corners[near].reshape(-1, 3)
+        data = numpy.arange(len(some), dtype="<u4").tobytes()
+        found = _roadgen.measure(some.astype("<f8").tobytes(), data, point.astype("<f8").tobytes())[
+            0
+        ]
         exact[k] = min(exact[k], numpy.frombuffer(found, "<f8")[0])
     width[crack] = exact
     order = numpy.argsort(-exact)[:10]
@@ -477,20 +498,12 @@ def markings(road_map, camera, observed, spacing=0.25):
     """How many pixels the lines seen in a picture are from where the map's are. `camera`
     is the `Camera` it was taken with; `observed` is `{lane: {"left": pixels, "right":
     pixels}}`, `(u, v)` along the line. `None` for a line the camera cannot see."""
-    numpy = _numpy()
-    everything, lanes = [], {}
-    for lane, sides in observed.items():
-        edges = dict(zip(("left", "right"), road_map.lane_boundaries(lane)))
-        for side, pixels in sides.items():
-            line = project_line(camera, edges[side], spacing)
-            if len(line) < 2:
-                lanes.setdefault(lane, {})[side] = None
-                continue
-            off, _ = _along(line, numpy.asarray(pixels, dtype=float))
-            everything.append(off)
-            lanes.setdefault(lane, {})[side] = statistics(off, within=(1, 2, 5, 10))
-    whole = numpy.concatenate(everything) if everything else []
-    return {**statistics(whole, within=(1, 2, 5, 10)), "lanes": lanes}
+
+    def off(edge, pixels):
+        line = project_line(camera, edge, spacing)
+        return _along(line, pixels)[0] if len(line) > 1 else None
+
+    return _beside(road_map, observed, off, within=(1, 2, 5, 10))
 
 
 def project_line(camera, points, spacing=0.25):
@@ -623,25 +636,22 @@ def _connectivity(road_map, trace, osm, read, read_trace, problems):
     found = {
         (a, b) for at, before in ends.items() for a in before for b in starts.get(at, ()) if a != b
     }
-    both = {pair for pair in wanted if pair[0] in lanelets and pair[1] in lanelets}
-    lost, made = sorted(both - found), sorted(found - wanted)
-    for a, b in lost:
-        problems.append("Lanelet2: %s does not lead to %s" % (a, b))
-    for a, b in made:
-        problems.append("Lanelet2: %s leads to %s, which the map does not have" % (a, b))
     names = _read_names(read, read_trace, trace)
     links = {(names[a], names[b]) for a, b in read.connections() if a in names and b in names}
-    known = set(names.values())
-    both_ = {pair for pair in wanted if pair[0] in known and pair[1] in known}
-    lost_, made_ = sorted(both_ - links), sorted(links - wanted)
-    for a, b in lost_:
-        problems.append("OpenDRIVE: %s does not lead to %s" % (a, b))
-    for a, b in made_:
-        problems.append("OpenDRIVE: %s leads to %s, which the map does not have" % (a, b))
+
+    def compared(kind, lanes, found):
+        both = {pair for pair in wanted if pair[0] in lanes and pair[1] in lanes}
+        lost, made = sorted(both - found), sorted(found - wanted)
+        for a, b in lost:
+            problems.append("%s: %s does not lead to %s" % (kind, a, b))
+        for a, b in made:
+            problems.append("%s: %s leads to %s, which the map does not have" % (kind, a, b))
+        return {"compared": len(both), "lost": lost, "made": made}
+
     return {
         "movements": len(wanted),
-        "lanelet2": {"compared": len(both), "lost": lost, "made": made},
-        "opendrive": {"compared": len(both_), "lost": lost_, "made": made_},
+        "lanelet2": compared("Lanelet2", lanelets, found),
+        "opendrive": compared("OpenDRIVE", set(names.values()), links),
     }
 
 
@@ -705,8 +715,7 @@ def _centrelines(road_map, trace, read, read_trace, tolerance, problems):
         points = numpy.asarray(read.lane_centerline(lane))
         line = numpy.asarray(road_map.lane_centerline(source))
         plan, station = _along(line, points)
-        steps = numpy.hypot(*numpy.diff(line[:, :2], axis=0).T)
-        heights = numpy.interp(station, numpy.concatenate([[0], numpy.cumsum(steps)]), line[:, 2])
+        heights = numpy.interp(station, _chain(line), line[:, 2])
         error = numpy.hypot(plan, points[:, 2] - heights)
         off.append(error)
         if error.max() > tolerance:
@@ -725,15 +734,18 @@ def _drawn(road_map, tolerance, problems):
     numpy = _numpy()
     surface = Surface(road_map.meshes(classes=GROUND))
     off, raised, bare = [], [], []
-    for lane in road_map.lane_ids():
-        line = numpy.asarray(road_map.lane_centerline(lane))
-        found = surface.measure(line)
-        error = found["height"] - line[:, 2]
+    names = road_map.lane_ids()
+    lines = [numpy.asarray(road_map.lane_centerline(lane)) for lane in names]
+    points = numpy.concatenate(lines) if lines else numpy.zeros((0, 3))
+    found = surface.measure(points)
+    ends = numpy.cumsum([len(line) for line in lines])[:-1]
+    errors = numpy.split(found["height"] - points[:, 2], ends)
+    for lane, error, under in zip(names, errors, numpy.split(found["under"], ends)):
         inside = numpy.isfinite(error)
         if inside.mean() < 0.5:
             bare.append(lane)
             continue
-        under = surface.classes[surface.mesh[found["under"][inside]]]
+        under = surface.classes[surface.mesh[under[inside]]]
         pavement = numpy.isin(under, ("sidewalk", "curb"))
         off.append(error[inside][~pavement])
         raised.append(error[inside][pavement])

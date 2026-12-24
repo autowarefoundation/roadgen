@@ -161,6 +161,14 @@ impl LaneId {
     pub fn of_road(road: &RoadId, index: usize) -> Self {
         LaneId::new(format!("{}/{}", road.local_name(), index))
     }
+
+    /// Whether [`LaneId::of_road`] made it of `road`.
+    pub fn is_of(&self, road: &RoadId) -> bool {
+        self.as_str()
+            .strip_prefix("lane/")
+            .and_then(|name| name.rsplit_once('/'))
+            .is_some_and(|(of, _)| of == road.local_name())
+    }
 }
 
 impl RoadId {

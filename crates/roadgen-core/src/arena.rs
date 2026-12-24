@@ -50,6 +50,16 @@ impl<K: Eq + Hash + Clone, V> Arena<K, V> {
         Ok(())
     }
 
+    /// Puts a value where the one of the same key was, or at the end.
+    pub fn set(&mut self, key: K, value: V) {
+        match self.get_mut(&key) {
+            Some(held) => *held = value,
+            None => {
+                let _ = self.insert(key, value);
+            }
+        }
+    }
+
     pub fn get(&self, key: &K) -> Option<&V> {
         self.index.get(key).map(|&i| &self.items[i])
     }

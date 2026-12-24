@@ -618,41 +618,35 @@ fn write_assets(
         let id = tags::sanitize(entry.asset.id.as_str());
         format!("{}_{id}", config.map)
     };
-    // What a model stands on is placed whether the model is, or a light wears it.
-    for entry in models {
-        let name = format!("{}_Join", name_of(entry));
-        let Some(mesh) = assets::local_join(entry, name.clone(), palette) else {
-            continue;
-        };
+    let mut stand = |entry: &SceneAsset, name: String, id: String, mesh: Mesh| {
         let tag = assets::folder_of(entry.asset.class);
         let prop = format!("{}_Assets_{tag}", config.map);
-        files.entry(tag).or_default().push(mesh);
         let position = entry.asset.placement.position;
+        files.entry(tag).or_default().push(mesh);
         stood.push(package::StoodAsset {
             asset: package::prop_asset_path(&config.package, tag, &prop, &name),
             name,
-            id: format!("join/{}", entry.asset.id),
+            id,
             position: [position.x, position.y, position.z],
         });
+    };
+    // What a model stands on is placed whether the model is, or a light wears it.
+    for entry in models {
+        let name = format!("{}_Join", name_of(entry));
+        if let Some(mesh) = assets::local_join(entry, name.clone(), palette) {
+            stand(entry, name, format!("join/{}", entry.asset.id), mesh);
+        }
     }
     for entry in standing {
-        let tag = assets::folder_of(entry.asset.class);
         let name = name_of(entry);
-        let prop = format!("{}_Assets_{tag}", config.map);
         let position = entry.asset.placement.position;
         let mesh = assets::local_mesh(entry, position, 0.0, name.clone(), palette);
-        files.entry(tag).or_default().push(mesh);
         trace.link(
             entry.asset.id.clone(),
             format!("actor:{name}"),
             Relation::Exact,
         );
-        stood.push(package::StoodAsset {
-            asset: package::prop_asset_path(&config.package, tag, &prop, &name),
-            name,
-            id: entry.asset.id.to_string(),
-            position: [position.x, position.y, position.z],
-        });
+        stand(entry, name, entry.asset.id.to_string(), mesh);
     }
     for (path, bytes) in palette.pictures() {
         let path = folder.join(path);

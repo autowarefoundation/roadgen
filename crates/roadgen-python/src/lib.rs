@@ -3210,6 +3210,15 @@ impl PyMap {
             .collect())
     }
 
+    /// The ID of the road a lane is of.
+    fn lane_road(&mut self, lane: &str) -> PyResult<String> {
+        self.ensure_built()?;
+        let map = self.built.as_ref().expect("just built");
+        map.lane(&LaneId::parse_printed(lane))
+            .map(|held| held.road.to_string())
+            .ok_or_else(|| PyValueError::new_err(format!("no such lane: {lane}")))
+    }
+
     /// The vertices of a lane's two edges, `(left, right)`, in travel order.
     #[allow(clippy::type_complexity)]
     fn lane_boundaries(
@@ -3232,13 +3241,12 @@ impl PyMap {
 
     /// A road's reference line, as `(station, point)` pairs: what `elevation` and the
     /// stations of a width are measured along.
+    #[allow(clippy::type_complexity)]
     fn reference_line(&mut self, road: String) -> PyResult<Vec<(f64, (f64, f64, f64))>> {
         self.ensure_built()?;
         let map = self.built.as_ref().expect("just built");
         let road = map
-            .roads
-            .iter()
-            .find(|held| held.id.as_str() == road)
+            .road(&RoadId::parse_printed(&road))
             .ok_or_else(|| PyValueError::new_err(format!("no such road: {road}")))?;
         let samples = road
             .reference_line

@@ -69,8 +69,7 @@ impl PyMesh {
     /// one shape.
     #[getter]
     fn digest(&self) -> String {
-        let digest = self.inner.digest.iter();
-        digest.map(|byte| format!("{byte:02x}")).collect()
+        roadgen_carla::assets::hex(&self.inner.digest)
     }
 
     /// The low and the high corner of the box round it.
@@ -366,6 +365,8 @@ impl PyMap {
 
 /// Every setting of a surface, by the name Python gives it.
 type Setting = (&'static str, fn(&mut SurfaceConfig) -> &mut f64);
+/// The one that is yes or no: what `fix_ground` sets.
+const FIXED: &str = "ground_fixed";
 const SETTINGS: [Setting; 13] = [
     ("kerb_height", |c| &mut c.kerb_height),
     ("gutter_width", |c| &mut c.gutter_width),
@@ -440,10 +441,11 @@ impl PyMap {
         self.ensure_surface(py, &config, tile_size);
         let map = self.built.as_ref().expect("just built");
         let surface = &self.scene.as_ref().expect("just generated").surface;
-        // Nothing of a model shows in what is generated but where it meets the ground,
-        // so a map with none that does is drawn without reading any.
-        let joined = map.assets.iter().any(|asset| asset.attachment.is_some());
-        let standing = match assets || joined {
+        // Nothing of a model shows in what is generated but where the ground is cut for
+        // it, so a map with none that has it cut is drawn without reading any.
+        let cut =
+            |asset: &roadgen_core::Asset| asset.attachment.as_ref().is_some_and(|held| held.cut);
+        let standing = match assets || map.assets.iter().any(cut) {
             true => surface
                 .stand(map, &config, &mut self.shelf, false)
                 .map_err(value_error)?,
@@ -486,12 +488,16 @@ impl PyMap {
     /// and `dash_off`, a broken line's paint and the gap after it; `crosswalk_bar`
     /// and `crosswalk_gap`; `stop_line_depth`; `verge_width`, `ground_extent` and
     /// `ground_cell`, the land round the roads; `relief_cell`, how fine a surface
-    /// feature is drawn. A name that is none of these is refused.
+    /// feature is drawn; and `ground_fixed`, which is `fix_ground`'s. A name that is none of these is refused.
     #[pyo3(signature = (**settings))]
     fn set_surface(&mut self, settings: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
         let mut config = self.surface;
         for (key, value) in settings.into_iter().flatten() {
             let key: String = key.extract()?;
+            if key == FIXED {
+                config.ground_fixed = value.extract()?;
+                continue;
+            }
             let value: f64 = value.extract()?;
             let Some((_, field)) = SETTINGS.iter().find(|(name, _)| *name == key) else {
                 let known: Vec<&str> = SETTINGS.iter().map(|(name, _)| *name).collect();
@@ -509,9 +515,15 @@ impl PyMap {
             }
             *field(&mut config) = value;
         }
+        // The land is the map's own, and the rest only how it is drawn.
+        let moved = config.ground_fixed != self.surface.ground_fixed;
         self.surface = config;
-        self.revision += 1;
-        self.scene = None;
+        if moved {
+            self.invalidate();
+        } else {
+            self.revision += 1;
+            self.scene = None;
+        }
         Ok(())
     }
 
@@ -522,6 +534,7 @@ impl PyMap {
         for (name, field) in &SETTINGS {
             out.set_item(name, *field(&mut config))?;
         }
+        out.set_item(FIXED, config.ground_fixed)?;
         Ok(out)
     }
 }

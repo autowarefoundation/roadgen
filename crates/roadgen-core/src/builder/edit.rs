@@ -81,15 +81,7 @@ impl MapBuilder {
     /// Every lane a movement, an object or a rule names; not those of a crossing, which
     /// is over whatever lanes its road has.
     fn lanes_named(&self) -> impl Iterator<Item = &LaneRef> {
-        let joined = self
-            .operations
-            .iter()
-            .flat_map(|operation| match operation {
-                ConnectOp::Direct { from, to } | ConnectOp::ViaJunction { from, to, .. } => {
-                    [from, to]
-                }
-                ConnectOp::Walkway { from, to, .. } => [&from.0, &to.0],
-            });
+        let joined = self.operations.iter().flat_map(ConnectOp::ends);
         let objects = self.objects.iter().flat_map(|(_, object)| match object {
             ObjectSpec::AcrossLane { lane, lanes, .. } => {
                 std::iter::once(lane).chain(lanes).collect::<Vec<_>>()
@@ -97,16 +89,7 @@ impl MapBuilder {
             ObjectSpec::AlongLane { lane, .. } => vec![lane],
             ObjectSpec::AcrossRoad { .. } => Vec::new(),
         });
-        let rules = self.rules.iter().flat_map(|rule| match rule {
-            RuleSpec::TrafficLight { lanes, .. } | RuleSpec::SpeedLimit { lanes, .. } => {
-                lanes.iter().collect::<Vec<_>>()
-            }
-            RuleSpec::RightOfWay {
-                right_of_way,
-                yielding,
-                ..
-            } => right_of_way.iter().chain(yielding).collect(),
-        });
+        let rules = self.rules.iter().flat_map(RuleSpec::lanes).flatten();
         joined.chain(objects).chain(rules)
     }
 
@@ -123,12 +106,8 @@ impl MapBuilder {
         self.road_index = (self.roads.iter().enumerate())
             .map(|(index, draft)| (draft.id.clone(), index))
             .collect();
-        self.operations.retain(|operation| match operation {
-            ConnectOp::Direct { from, to } | ConnectOp::ViaJunction { from, to, .. } => {
-                from.road != *road && to.road != *road
-            }
-            ConnectOp::Walkway { from, to, .. } => from.0.road != *road && to.0.road != *road,
-        });
+        self.operations
+            .retain(|operation| operation.ends().iter().all(|lane| lane.road != *road));
         for draft in &mut self.roads {
             for link in [&mut draft.link.predecessor, &mut draft.link.successor] {
                 if matches!(link, Some(RoadLinkTarget::Road(other)) if other.road == *road) {
@@ -158,23 +137,17 @@ impl MapBuilder {
                 lanes.retain(|lane| lane.road != *road);
             }
         }
-        for rule in &mut self.rules {
-            match rule {
-                RuleSpec::TrafficLight { lanes, .. } | RuleSpec::SpeedLimit { lanes, .. } => {
-                    lanes.retain(|lane| lane.road != *road);
-                }
-                RuleSpec::RightOfWay {
-                    right_of_way,
-                    yielding,
-                    ..
-                } => {
-                    right_of_way.retain(|lane| lane.road != *road);
-                    yielding.retain(|lane| lane.road != *road);
-                }
-            }
+        for lanes in self.rules.iter_mut().flat_map(RuleSpec::lanes_mut) {
+            lanes.retain(|lane| lane.road != *road);
         }
         self.drop_empty_rules();
-        self.surface_features.retain(|held| held.road != *road);
+        let features: Vec<SurfaceFeatureId> = (self.surface_features.iter())
+            .filter(|held| held.road == *road)
+            .map(|held| held.id.clone())
+            .collect();
+        for id in &features {
+            self.remove_surface_feature(id);
+        }
         for (spans, _) in &mut self.structures {
             spans.retain(|span| span.road != *road);
         }
@@ -182,9 +155,12 @@ impl MapBuilder {
         for interchange in &mut self.interchanges {
             interchange.roads.retain(|held| held != road);
         }
-        let ours = format!("{}/", road.local_name());
-        self.marking_styles
-            .retain(|style| !style.lane.local_name().starts_with(&ours));
+        self.marking_styles.retain(|style| !style.lane.is_of(road));
+        self.forget(|element| match element {
+            IrRef::Road(id) => id == road,
+            IrRef::Lane(id) => id.is_of(road),
+            _ => false,
+        });
         Ok(gone)
     }
 
@@ -197,11 +173,9 @@ impl MapBuilder {
             (from.road == *a && to.road == *b) || (from.road == *b && to.road == *a)
         };
         let before = self.operations.len();
-        self.operations.retain(|operation| match operation {
-            ConnectOp::Direct { from, to } | ConnectOp::ViaJunction { from, to, .. } => {
-                !between(from, to)
-            }
-            ConnectOp::Walkway { from, to, .. } => !between(&from.0, &to.0),
+        self.operations.retain(|operation| {
+            let [from, to] = operation.ends();
+            !between(from, to)
         });
         for (road, other) in [(a, b), (b, a)] {
             let link = &mut self.draft_mut(road)?.link;
@@ -242,20 +216,19 @@ impl MapBuilder {
             }
         }
         self.drop_empty_rules();
-        self.evidence
-            .retain(|held| held.element != IrRef::Object(id.clone()));
+        self.forget(|element| *element == IrRef::Object(id.clone()));
         true
     }
 
+    /// Drops the evidence for what has gone.
+    fn forget(&mut self, gone: impl Fn(&IrRef) -> bool) {
+        self.evidence.retain(|held| !gone(&held.element));
+    }
+
     fn drop_empty_rules(&mut self) {
-        self.rules.retain(|rule| match rule {
-            RuleSpec::TrafficLight { lights, lanes, .. } => !lights.is_empty() && !lanes.is_empty(),
-            RuleSpec::RightOfWay {
-                right_of_way,
-                yielding,
-                ..
-            } => !right_of_way.is_empty() && !yielding.is_empty(),
-            RuleSpec::SpeedLimit { lanes, .. } => !lanes.is_empty(),
+        self.rules.retain(|rule| {
+            let unlit = matches!(rule, RuleSpec::TrafficLight { lights, .. } if lights.is_empty());
+            !unlit && rule.lanes().iter().all(|lanes| !lanes.is_empty())
         });
     }
 
@@ -320,6 +293,7 @@ impl MapBuilder {
     pub fn remove_building(&mut self, id: &BuildingId) -> bool {
         let before = self.buildings.len();
         self.buildings.retain(|(held, _)| held.id != *id);
+        self.forget(|element| *element == IrRef::Building(id.clone()));
         self.buildings.len() < before
     }
 
@@ -327,6 +301,7 @@ impl MapBuilder {
     pub fn remove_surface_feature(&mut self, id: &SurfaceFeatureId) -> bool {
         let before = self.surface_features.len();
         self.surface_features.retain(|held| held.id != *id);
+        self.forget(|element| *element == IrRef::SurfaceFeature(id.clone()));
         self.surface_features.len() < before
     }
 }

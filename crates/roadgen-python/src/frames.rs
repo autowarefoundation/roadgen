@@ -11,6 +11,8 @@ use crate::{point, value_error, PyMap};
 type Row = (f64, f64, f64);
 
 #[pymethods]
+// Which way they go, and not what they do to the map they are of.
+#[allow(clippy::wrong_self_convention)]
 impl PyMap {
     /// The map's name, or `None`.
     #[getter]

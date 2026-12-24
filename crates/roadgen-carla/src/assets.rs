@@ -117,7 +117,7 @@ pub fn load(path: &Path) -> Result<Model, ExportError> {
         .map_err(|error| wrong(path, format!("the model could not be read: {error}")))?;
     let mut model = read(path, &bytes)?;
     model.sha256 = digest(&bytes);
-    model.bounds = bounds_of(&model.mesh.positions);
+    model.bounds = bounds_of(model.mesh.positions.iter().copied());
     Ok(model)
 }
 
@@ -154,10 +154,12 @@ pub(crate) fn claim(mesh: &mut Mesh, asset: &Asset) {
 
 /// The SHA-256 of a file's bytes in lower-case hex, as [`Asset::sha256`] holds it.
 pub fn digest(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex(&Sha256::digest(bytes))
+}
+
+/// Bytes in lower-case hex.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Reads a model from a file's bytes, in the format its name says it is.
@@ -720,6 +722,8 @@ pub fn dress<'a>(
                 continue;
             }
             worn = true;
+            let begin = palette.begin(entry);
+            let lamp = |material: usize| lamp_of(&entry.model.materials[material - begin].name);
             let mesh = local_mesh(
                 entry,
                 placed.position,
@@ -728,7 +732,7 @@ pub fn dress<'a>(
                 palette,
             );
             let (post, lamps) = match lamps_name {
-                Some(name) => split_lamps(mesh, name, palette),
+                Some(name) => split_lamps(mesh, name, lamp),
                 None => (mesh, None),
             };
             match whole {
@@ -751,12 +755,12 @@ pub fn dress<'a>(
 
 /// A light's model as its post and its lamps, which CARLA wants as two meshes with
 /// the lamps in the crate's own three materials; no lamps when no material is one.
-fn split_lamps(mesh: Mesh, name: String, palette: &Palette) -> (Mesh, Option<Mesh>) {
-    let lamp_of_slot: Vec<Option<usize>> = mesh
-        .materials
-        .iter()
-        .map(|&material| lamp_of(&palette.paints[material].name))
-        .collect();
+fn split_lamps(
+    mesh: Mesh,
+    name: String,
+    lamp_of: impl Fn(usize) -> Option<usize>,
+) -> (Mesh, Option<Mesh>) {
+    let lamp_of_slot: Vec<Option<usize>> = mesh.materials.iter().map(|&m| lamp_of(m)).collect();
     if !mesh.slots.iter().any(|&slot| lamp_of_slot[slot].is_some()) {
         return (mesh, None);
     }

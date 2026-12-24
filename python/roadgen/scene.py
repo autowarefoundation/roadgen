@@ -80,6 +80,19 @@ def _digest(value):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _file_digest(file):
+    with open(file, "rb") as source:
+        return hashlib.sha256(source.read()).hexdigest()
+
+
+def _under_sky(environment, digest):
+    """What a scene's document has of an `Environment`: its settings, and the digest of
+    each picture of the sky, since where that is does not say what it is."""
+    files = environment.skybox
+    files = [files] if isinstance(files, str) else files or []
+    return {"environment": environment.to_dict(), "sky": [digest(file) for file in files]}
+
+
 def _contents(value):
     """`value` with no file named that is known by what is in it: the same scene in
     another folder is the same scene."""
@@ -119,6 +132,11 @@ class SceneState:
     @property
     def environment(self):
         return self.document["environment"]
+
+    def with_environment(self, environment):
+        """This state under another `Environment`."""
+        document = {**self.document, **_under_sky(environment, _file_digest)}
+        return SceneState(document, self._meshes, self)
 
     @property
     def around(self):
@@ -250,14 +268,14 @@ def _relative(path, directory):
 
 def _with_files(value, change, key=None):
     """`value` with every path of a file in it changed: whatever is called `file`, a
-    look's pictures, and the sky's or its six."""
+    look's pictures, the sky's or its six, and the folder of `textures`."""
     if isinstance(value, dict):
         return {name: _with_files(held, change, name) for name, held in value.items()}
     if key == "skybox" and isinstance(value, list):
         return [change(file) for file in value]
     if isinstance(value, list):
         return [_with_files(held, change) for held in value]
-    if (key in ("file", "skybox") or key in _PICTURES) and value is not None:
+    if (key in ("file", "skybox", "textures") or key in _PICTURES) and value is not None:
         return change(value)
     return value
 
@@ -708,8 +726,7 @@ class SceneManager:
             "classes": {**classes, SKY_CLASS[0]: SKY_CLASS[1]},
             "objects": objects,
             "materials": materials,
-            "environment": self.environment.to_dict(),
-            "sky": self._sky(),
+            **_under_sky(self.environment, self._hash),
         }
         if self.state is not None:
             # An asset that is as it was is the entry it had, whose digest is known.
@@ -770,20 +787,13 @@ class SceneManager:
     def _picture(self, file):
         return {"file": file, "sha256": self._hash(file)}
 
-    def _sky(self):
-        """The digest of each picture of the sky."""
-        files = self.environment.skybox
-        files = [files] if isinstance(files, str) else files or []
-        return [self._hash(file) for file in files]
-
     def _hash(self, file):
         """The file's digest: read again only when it was written since."""
         state = os.stat(file)
         stamp = (state.st_mtime_ns, state.st_size)
         held = self._files.get(file)
         if held is None or held[0] != stamp:
-            with open(file, "rb") as source:
-                held = (stamp, hashlib.sha256(source.read()).hexdigest())
+            held = (stamp, _file_digest(file))
             self._files[file] = held
         return held[1]
 

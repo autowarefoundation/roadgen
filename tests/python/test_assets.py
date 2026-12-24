@@ -293,3 +293,11 @@ def test_a_model_is_closed_and_the_same_bytes_every_time():
         volume += (a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)) / 6
     # Every face outwards, whichever way the outline was given.
     assert volume == pytest.approx(12.0)
+
+
+def test_a_lamp_is_one_by_its_material_and_not_by_the_asset_s_name(town, tmp_path):
+    m, _, _, light, _ = town
+    attach(m, "lamp_red_post", block(), elements=[light])
+    report = m.export_carla(str(tmp_path / "Import"), name="T")
+    manifest = json.loads(pathlib.Path(report["furniture"]).read_text())
+    assert not manifest["lights"][0].get("lamps_asset")

@@ -210,43 +210,31 @@ class Environment:
 
     def save(self, path):
         """Writes `environment.json`; the pictures' paths in it are from its folder."""
+        from .scene import _relative, _with_files
+
         path = os.path.abspath(os.fspath(path))
         data = self.to_dict()
-        data["skybox"] = _each(data["skybox"], lambda file: _relative(file, path))
+        data = _with_files(data, lambda file: _relative(file, os.path.dirname(path)))
         with open(path, "w", encoding="utf-8") as file:
             json.dump(data, file, indent=1)
             file.write("\n")
 
     @classmethod
     def load(cls, path):
+        from .scene import _with_files
+
         folder = os.path.dirname(os.path.abspath(os.fspath(path)))
         with open(path, encoding="utf-8") as file:
             data = json.load(file)
-        data["skybox"] = _each(
-            data["skybox"], lambda file: os.path.normpath(os.path.join(folder, file))
+        return cls.from_dict(
+            _with_files(data, lambda file: os.path.normpath(os.path.join(folder, file)))
         )
-        return cls.from_dict(data)
 
 
 def _one_sun(settings):
     if settings.get("skybox") is not None and "sun" not in settings:
         return {**settings, "sun": any(name.startswith("sun_") for name in settings)}
     return settings
-
-
-def _each(value, change):
-    if value is None:
-        return None
-    if isinstance(value, (list, tuple)):
-        return [change(item) for item in value]
-    return change(value)
-
-
-def _relative(file, path):
-    try:
-        return os.path.relpath(file, os.path.dirname(path)).replace(os.sep, "/")
-    except ValueError:  # another drive
-        return file
 
 
 def _skybox(value):

@@ -17,7 +17,7 @@ Observations are in the map's frame, metres: `Map.from_autoware`, `Map.from_wgs8
 
 import math
 
-from .evaluate import _along, _numpy, _points
+from .evaluate import _along, _chain, _numpy, _points
 
 
 class FitError(ValueError):
@@ -40,6 +40,20 @@ def _knots(length, spacing):
     return _numpy().linspace(0.0, length, max(1, round(length / spacing)) + 1)
 
 
+def _reference(road_map, road):
+    """A road's reference line: its stations, and its points."""
+    numpy = _numpy()
+    line = road_map.reference_line(road)
+    return numpy.array([held[0] for held in line]), numpy.array([held[1] for held in line])
+
+
+def _on_road(stations, track, points):
+    """How far each point is from the reference line, and at which station of it. They are
+    the line's own: a sampled arc is a little shorter than the arc."""
+    off, along = _along(track, points)
+    return off, _numpy().interp(along, _chain(track), stations)
+
+
 def road_heights(road_map, road, points, spacing=10.0, reach=3.0, stiffness=1.0, limit=0.1):
     """A road's `elevation` and `superelevation` from a scan of it, for `update_road`: at
     a knot about every `spacing` metres, `(station, height)` and `(station, bank)`, the bank
@@ -51,18 +65,13 @@ def road_heights(road_map, road, points, spacing=10.0, reach=3.0, stiffness=1.0,
     pull no harder for being farther. The two ends are fitted as the rest is, and what they
     are joined to has to be moved to match: `m.issues()` says so if it was not."""
     numpy = _numpy()
-    line = road_map.reference_line(road)
-    station = numpy.array([held[0] for held in line])
-    track = numpy.array([held[1] for held in line])
+    station, track = _reference(road_map, road)
     points = _points(points)
     low, high = track.min(axis=0) - reach, track.max(axis=0) + reach
     points = points[(points[:, :2] >= low[:2]).all(1) & (points[:, :2] <= high[:2]).all(1)]
     if len(points) < 3:
         raise FitError("there is no scan of %s" % road)
-    off, along = _along(track, points)
-    # The line's own stations: a sampled arc is a little shorter than the arc.
-    steps = numpy.hypot(*numpy.diff(track[:, :2], axis=0).T)
-    along = numpy.interp(along, numpy.concatenate([[0.0], numpy.cumsum(steps)]), station)
+    off, along = _on_road(station, track, points)
     now = numpy.interp(along, station, track[:, 2])
     ends = (along > 0.0) & (along < station[-1])
     kept = ends & (numpy.abs(off) <= reach) & (numpy.abs(points[:, 2] - now) <= 1.0)
@@ -109,21 +118,16 @@ def lane_width(road_map, lane, left, right, spacing=10.0, tolerance=0.1, least=0
     line or those lanes are to be put right first. So are lines that cross, or that leave a
     lane narrower than `least`. A station neither line was seen at takes the nearest's."""
     numpy = _numpy()
-    road = _road_of(road_map, lane)
-    held = road_map.reference_line(road)
-    track = numpy.array([point for _, point in held])
-    stations = numpy.array([station for station, _ in held])
-    steps = numpy.hypot(*numpy.diff(track[:, :2], axis=0).T)
-    chain = numpy.concatenate([[0.0], numpy.cumsum(steps)])
+    stations, track = _reference(road_map, road_map.lane_road(lane))
 
     def seen(points):
         """Offsets from the reference line, by station."""
         points = numpy.asarray(points, dtype=float)
         if points.ndim != 2 or len(points) < 2:
             raise FitError("an edge of %s is a line of two points or more" % lane)
-        off, along = _along(track, points)
+        off, along = _on_road(stations, track, points)
         order = numpy.argsort(along)
-        return numpy.interp(along[order], chain, stations), off[order]
+        return along[order], off[order]
 
     knots = _knots(stations[-1], spacing)
     now = [seen(edge) for edge in road_map.lane_boundaries(lane)]
@@ -152,37 +156,24 @@ def lane_width(road_map, lane, left, right, spacing=10.0, tolerance=0.1, least=0
     return [(float(s), float(w)) for s, w in zip(knots, numpy.interp(knots, looked, width))]
 
 
-def _road_of(road_map, lane):
-    # `lane/<road>/<n>`: the longest road's name it begins with.
-    name = lane.partition("/")[2]
-    fitting = [
-        road for road in road_map.road_ids() if name.startswith(road.partition("/")[2] + "/")
-    ]
-    if lane not in road_map.lane_ids() or not fitting:
-        raise ValueError("no such lane: %s" % lane)
-    return max(fitting, key=len)
-
-
 def reference_points(road_map, road, observed, spacing=10.0):
     """A road's `points` from its reference line as it was seen, for `update_road`: along
     the observed line, at the heights the road has now. The two ends stay where they are,
     since that is where other roads meet it."""
     numpy = _numpy()
-    held = road_map.reference_line(road)
-    track = numpy.array([point for _, point in held])
+    stations, track = _reference(road_map, road)
     observed = numpy.asarray(observed, dtype=float)
-    _, along = _along(track, observed)
-    length = held[-1][0]
+    _, along = _on_road(stations, track, observed)
     order = numpy.argsort(along)
     along, observed = along[order], observed[order]
-    knots = _knots(length, spacing)[1:-1]
+    knots = _knots(stations[-1], spacing)[1:-1]
     inside = (knots >= along[0]) & (knots <= along[-1])
     if not inside.any():
         raise FitError("%s was not seen anywhere between its ends" % road)
     rows = [
         numpy.interp(knots[inside], along, observed[:, 0]),
         numpy.interp(knots[inside], along, observed[:, 1]),
-        numpy.interp(knots[inside], [station for station, _ in held], track[:, 2]),
+        numpy.interp(knots[inside], stations, track[:, 2]),
     ]
     middle = [tuple(map(float, row)) for row in zip(*rows)]
     return [tuple(map(float, track[0])), *middle, tuple(map(float, track[-1]))]

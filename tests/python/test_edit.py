@@ -140,3 +140,37 @@ def test_a_map_from_a_file_says_that_it_is_one(town, tmp_path):
     with pytest.raises(ValueError):
         read.update_lane("lane/a/0", width=3.0)
     assert read.element_digests() == town.element_digests()
+
+
+def test_what_was_said_of_a_road_goes_with_it(town):
+    m, a = town, "road/a"
+    m.set_evidence(a, "observed")
+    m.set_evidence("lane/a/0", "observed")
+    m.set_marking_style("lane/a/0", "left", width=0.2)
+    m.set_marking_style("lane/b/0", "left", width=0.3)
+    m.remove_road(a)
+    assert m.issues() == []
+    assert m.evidence() == {}
+
+
+def test_a_ground_held_still_is_one_of_the_surface_settings(town):
+    m = town
+    m.fix_ground(False)
+    assert m.surface()["ground_fixed"] is False
+    m.fix_ground()
+    held = m.surface()
+    assert held["ground_fixed"] is True
+    m.fix_ground(False)
+    m.set_surface(**held)
+    assert m.surface() == held
+
+
+def test_paint_and_evidence_leave_the_roads_as_they_were(town):
+    m, a = town, "road/a"
+    revision = m.surface_revision
+    m.set_evidence(a, "observed")
+    assert m.surface_revision == revision and a in m.evidence()
+    before = {mesh.id: mesh.digest for mesh in m.meshes(classes=["road_marking"])}
+    m.set_marking_style("lane/a/0", "left", width=0.4)
+    assert before != {mesh.id: mesh.digest for mesh in m.meshes(classes=["road_marking"])}
+    assert m.lane_road("lane/a/0") == a

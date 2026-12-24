@@ -89,8 +89,6 @@ class Project:
         settings = manager.settings()
         del settings["environment"]
         kept = _with_files(settings, lambda file: _relative(file, self.directory))
-        if kept["textures"] is not None:
-            kept["textures"] = _relative(kept["textures"], self.directory)
         self.map.export_proto(self.path(MAP))
         _json(
             self.path(SETTINGS),
@@ -140,8 +138,6 @@ class Project:
         road_map.set_surface(**held["surface"])
         absolute = lambda file: os.path.normpath(at(file))  # noqa: E731
         settings = _with_files(held["scene"], absolute)
-        if settings["textures"] is not None:
-            settings["textures"] = absolute(settings["textures"])
         environment = _with_files(_read(at("environment.json")), absolute)
         manager = SceneManager.from_settings(road_map, {**settings, "environment": environment})
         manager.cache = os.path.join(directory, "cache")

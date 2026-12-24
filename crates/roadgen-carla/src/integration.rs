@@ -14,11 +14,12 @@
 //! The road and the land already meet, vertex to vertex: the land is triangulated
 //! round the roads' edges. This is about what the generator knows nothing of.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
+use roadgen_buildings::plane::convex_hull;
 use roadgen_core::asset::{Asset, Attachment, JoinMode, JoinTarget, Placement};
-use roadgen_core::geometry::Point3;
+use roadgen_core::geometry::plan::bounds;
+use roadgen_core::geometry::{Grid, Point3};
 use roadgen_core::semantics::SemanticClass;
 
 use crate::assets::ModelMaterial;
@@ -30,11 +31,17 @@ use crate::tags::Role;
 const CELL: f64 = 8.0;
 
 /// The surfaces a model can stand on, to be asked how high they are.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Ground {
     meshes: Vec<Arc<SceneMesh>>,
     /// `(mesh, triangle)` by the squares their boxes touch.
-    cells: HashMap<(i64, i64), Vec<(u32, u32)>>,
+    cells: Grid<(u32, u32)>,
+}
+
+impl Default for Ground {
+    fn default() -> Ground {
+        Ground::new(&[])
+    }
 }
 
 /// The ground at a place.
@@ -51,7 +58,7 @@ impl Ground {
             .filter(|entry| JoinTarget::Ground.takes(entry.class))
             .cloned()
             .collect();
-        let mut cells: HashMap<(i64, i64), Vec<(u32, u32)>> = HashMap::new();
+        let mut cells = Grid::new(CELL);
         for (index, entry) in meshes.iter().enumerate() {
             for (number, triangle) in entry.mesh.triangles.iter().enumerate() {
                 let corners = triangle.map(|corner| entry.mesh.positions[corner as usize]);
@@ -59,13 +66,8 @@ impl Ground {
                 if area(corners.map(plan)).abs() < 1e-12 {
                     continue;
                 }
-                let (low, high) = bounds(corners.map(plan));
-                for x in cell(low[0])..=cell(high[0]) {
-                    for y in cell(low[1])..=cell(high[1]) {
-                        let held = cells.entry((x, y)).or_default();
-                        held.push((index as u32, number as u32));
-                    }
-                }
+                let [west, south, east, north] = bounds(&corners.map(plan));
+                cells.insert([west, south], [east, north], (index as u32, number as u32));
             }
         }
         Ground { meshes, cells }
@@ -75,8 +77,7 @@ impl Ground {
     /// height, which is what tells a bridge's deck from the road under it.
     pub fn at(&self, at: [f64; 2], near: f64, target: JoinTarget) -> Option<Footing<'_>> {
         let mut best: Option<Footing> = None;
-        let held = self.cells.get(&(cell(at[0]), cell(at[1])))?;
-        for &(index, number) in held {
+        for &(index, number) in self.cells.at(at[0], at[1]) {
             let entry = &self.meshes[index as usize];
             if !target.takes(entry.class) {
                 continue;
@@ -114,48 +115,9 @@ fn plan(point: Point3) -> [f64; 2] {
     [point.x, point.y]
 }
 
-fn cell(value: f64) -> i64 {
-    (value / CELL).floor() as i64
-}
-
 /// Twice the area of a triangle in plan, more than nothing when it goes anticlockwise.
 fn area([a, b, c]: [[f64; 2]; 3]) -> f64 {
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-}
-
-fn bounds<const N: usize>(points: [[f64; 2]; N]) -> ([f64; 2], [f64; 2]) {
-    let mut out = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-    for point in points {
-        for (axis, at) in point.into_iter().enumerate() {
-            out.0[axis] = out.0[axis].min(at);
-            out.1[axis] = out.1[axis].max(at);
-        }
-    }
-    out
-}
-
-/// The convex hull of points in plan, anticlockwise.
-pub fn hull(points: impl IntoIterator<Item = [f64; 2]>) -> Vec<[f64; 2]> {
-    let mut points: Vec<[f64; 2]> = points.into_iter().collect();
-    points.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
-    points.dedup();
-    if points.len() < 3 {
-        return points;
-    }
-    let half = |points: &mut dyn Iterator<Item = &[f64; 2]>| {
-        let mut out: Vec<[f64; 2]> = Vec::new();
-        for &point in points {
-            while out.len() >= 2 && area([out[out.len() - 2], out[out.len() - 1], point]) <= 1e-12 {
-                out.pop();
-            }
-            out.push(point);
-        }
-        out.pop();
-        out
-    };
-    let mut out = half(&mut points.iter());
-    out.extend(half(&mut points.iter().rev()));
-    out
 }
 
 /// An outline moved `width` metres outwards, corner by corner: each corner to where
@@ -256,6 +218,18 @@ pub struct Joined {
     pub contact: Contact,
 }
 
+impl Joined {
+    /// An asset left as it was placed.
+    pub(crate) fn untouched(placement: Placement) -> Joined {
+        Joined {
+            placement,
+            draped: None,
+            join: None,
+            contact: Contact::default(),
+        }
+    }
+}
+
 /// The lowest part of a model: every vertex within a twentieth of its height, and no
 /// more than ten centimetres, of the lowest.
 fn foot(model: &Mesh) -> (f64, Vec<[f64; 2]>) {
@@ -264,7 +238,8 @@ fn foot(model: &Mesh) -> (f64, Vec<[f64; 2]>) {
     let high = heights().fold(f64::NEG_INFINITY, f64::max);
     let up_to = low + ((high - low) * 0.05).min(0.1);
     let points = model.positions.iter().filter(|point| point.z <= up_to);
-    (low, hull(points.map(|&point| plan(point))))
+    let points: Vec<[f64; 2]> = points.map(|&point| plan(point)).collect();
+    (low, convex_hull(&points))
 }
 
 fn middle(outline: &[[f64; 2]]) -> [f64; 2] {
@@ -277,12 +252,7 @@ fn middle(outline: &[[f64; 2]]) -> [f64; 2] {
 /// ground under it, stays as it was placed.
 pub fn join(asset: &Asset, model: &Mesh, paints: &[ModelMaterial], ground: &Ground) -> Joined {
     let placement = asset.placement;
-    let mut out = Joined {
-        placement,
-        draped: None,
-        join: None,
-        contact: Contact::default(),
-    };
+    let mut out = Joined::untouched(placement);
     let plain = Attachment::new(JoinMode::Snap);
     let attachment = asset.attachment.as_ref().unwrap_or(&plain);
     let (low, under) = foot(model);
@@ -505,33 +475,29 @@ impl Ground {
     /// Where the edges of the ground's triangles cross a line in plan, as parts of the
     /// way along it, in order.
     fn crossings(&self, from: [f64; 2], to: [f64; 2], target: JoinTarget) -> Vec<f64> {
-        let (low, high) = bounds([from, to]);
+        let [west, south, east, north] = bounds(&[from, to]);
         let mut out: Vec<f64> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for x in cell(low[0])..=cell(high[0]) {
-            for y in cell(low[1])..=cell(high[1]) {
-                for &(index, number) in self.cells.get(&(x, y)).into_iter().flatten() {
-                    let entry = &self.meshes[index as usize];
-                    if !target.takes(entry.class) || !seen.insert((index, number)) {
-                        continue;
-                    }
-                    let corners = entry.mesh.triangles[number as usize]
-                        .map(|corner| plan(entry.mesh.positions[corner as usize]));
-                    for side in 0..3 {
-                        let (c, d) = (corners[side], corners[(side + 1) % 3]);
-                        let (p, q) = (area([from, to, c]), area([from, to, d]));
-                        if (p > 0.0) == (q > 0.0) {
-                            continue;
-                        }
-                        let (r, s) = (area([c, d, from]), area([c, d, to]));
-                        if (r - s).abs() < 1e-15 {
-                            continue;
-                        }
-                        let t = r / (r - s);
-                        if t > 1e-9 && t < 1.0 - 1e-9 {
-                            out.push(t);
-                        }
-                    }
+        for &(index, number) in self.cells.covering([west, south], [east, north]) {
+            let entry = &self.meshes[index as usize];
+            if !target.takes(entry.class) || !seen.insert((index, number)) {
+                continue;
+            }
+            let corners = entry.mesh.triangles[number as usize]
+                .map(|corner| plan(entry.mesh.positions[corner as usize]));
+            for side in 0..3 {
+                let (c, d) = (corners[side], corners[(side + 1) % 3]);
+                let (p, q) = (area([from, to, c]), area([from, to, d]));
+                if (p > 0.0) == (q > 0.0) {
+                    continue;
+                }
+                let (r, s) = (area([c, d, from]), area([c, d, to]));
+                if (r - s).abs() < 1e-15 {
+                    continue;
+                }
+                let t = r / (r - s);
+                if t > 1e-9 && t < 1.0 - 1e-9 {
+                    out.push(t);
                 }
             }
         }
@@ -556,10 +522,7 @@ pub fn cut(mesh: &mut Mesh, outline: &[[f64; 2]], near: (f64, f64)) -> bool {
         .map(|corners| corners.map(|index| outline[index]))
         .filter(|&piece| area(piece) > 1e-12)
         .collect();
-    let (mut low, mut high) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-    for &point in outline {
-        (low, high) = bounds([low, high, point]);
-    }
+    let [west, south, east, north] = bounds(outline);
     let mut changed = false;
     let mut whole = Vec::new();
     // Each piece: its corners with their texture coordinates, and the triangle it is
@@ -569,8 +532,8 @@ pub fn cut(mesh: &mut Mesh, outline: &[[f64; 2]], near: (f64, f64)) -> bool {
     for (index, triangle) in mesh.triangles.iter().enumerate() {
         let corners: [Corner; 3] =
             triangle.map(|at| (mesh.positions[at as usize], mesh.uvs[at as usize]));
-        let (from, to) = bounds(corners.map(|corner| plan(corner.0)));
-        let apart = (0..2).any(|axis| to[axis] <= low[axis] || from[axis] >= high[axis])
+        let [x0, y0, x1, y1] = bounds(&corners.map(|corner| plan(corner.0)));
+        let apart = (x1 <= west || y1 <= south || x0 >= east || y0 >= north)
             || corners.iter().all(|c| (c.0.z - near.0).abs() > near.1);
         if apart {
             whole.push(index);

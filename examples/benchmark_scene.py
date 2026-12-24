@@ -24,7 +24,7 @@ import roadgen
 from roadgen import blender
 from roadgen.environment import Environment
 from roadgen.frames import Camera, Transform
-from roadgen.modeling import Model, attach
+from roadgen.modeling import Model
 
 BLOCK = 250.0
 KINDS = 5

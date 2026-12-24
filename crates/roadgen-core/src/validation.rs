@@ -176,19 +176,22 @@ impl ValidatedMap {
         self.0
     }
 
-    /// Puts `assets` on the map in place of those it has, checking them and nothing
-    /// else: no asset has a say in whether the rest of a map holds together. The map
-    /// is as it was when they are refused.
-    pub fn set_assets(
-        &mut self,
-        assets: crate::arena::Arena<crate::id::AssetId, crate::asset::Asset>,
-    ) -> Result<(), ValidationError> {
-        let before = std::mem::replace(&mut self.0.assets, assets);
-        let issues = asset_issues(&self.0);
+    /// Takes a note of an asset, of evidence or of a line's paint, checking those and
+    /// nothing else: none has a say in whether the rest of a map holds together. The map
+    /// is as it was when it is refused.
+    pub fn note(&mut self, note: crate::asset::Note) -> Result<(), ValidationError> {
+        let map = &mut self.0;
+        let before = (
+            map.assets.clone(),
+            map.evidence.clone(),
+            map.marking_styles.clone(),
+        );
+        map.note(note);
+        let issues = asset_issues(map);
         if issues.is_empty() {
             return Ok(());
         }
-        self.0.assets = before;
+        (map.assets, map.evidence, map.marking_styles) = before;
         Err(ValidationError { issues })
     }
 }

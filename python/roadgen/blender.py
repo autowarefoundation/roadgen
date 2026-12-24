@@ -369,8 +369,7 @@ class Scene:
     def resync(self):
         """Makes every object of the scene anew, whatever became of it in Blender."""
         state = self.state
-        for name in list(self._registry):
-            self._delete(name)
+        self._delete(*self._registry)
         self._sweep(None)
         self.state = None
         return self.apply(_scene.ScenePatch.between(None, state))
@@ -857,8 +856,7 @@ class Scene:
         _bpy()
         if self.manager is not None:
             self.manager.environment = environment
-        document = {**self.state.document, "environment": environment.to_dict()}
-        state = _scene.SceneState(document, self.state._meshes)
+        state = self.state.with_environment(environment)
         patch = _scene.ScenePatch.between(self.state, state)
         if self.manager is not None:
             self.manager.state = state

@@ -678,6 +678,15 @@ pub enum SemanticClass {
 }
 
 impl SemanticClass {
+    /// What a [`MapObjectKind::Barrier`] of `kind` is, where it is not a bank of earth.
+    pub fn of_barrier(kind: &str) -> SemanticClass {
+        match kind {
+            "wall" | "jersey" | "concrete" => SemanticClass::Wall,
+            "fence" => SemanticClass::Fence,
+            _ => SemanticClass::GuardRail,
+        }
+    }
+
     pub const ALL: [SemanticClass; 18] = [
         SemanticClass::Road,
         SemanticClass::RoadMarking,

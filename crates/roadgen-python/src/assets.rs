@@ -8,8 +8,9 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use roadgen_carla::assets as models;
+use roadgen_core::arena::Arena;
 use roadgen_core::asset::{
-    Asset, AssetMode, Attachment, Evidence, EvidenceKind, JoinMode, JoinTarget, MarkingStyle,
+    Asset, AssetMode, Attachment, Evidence, EvidenceKind, JoinMode, JoinTarget, MarkingStyle, Note,
     Placement,
 };
 use roadgen_core::buildings::{Footprint, Frontage, Roof, RoofShape, Solid};
@@ -174,61 +175,39 @@ fn asset_id(id: &str) -> PyResult<AssetId> {
 
 impl PyMap {
     /// The assets, wherever the map keeps them.
-    pub(crate) fn assets_held(&self) -> Vec<Asset> {
+    pub(crate) fn assets_held(&self) -> &Arena<AssetId, Asset> {
         match &self.source {
-            Source::Built(builder) => builder.assets().to_vec(),
-            Source::Read { map, .. } => map.as_map().assets.iter().cloned().collect(),
+            Source::Built(builder) => builder.assets(),
+            Source::Read { map, .. } => &map.as_map().assets,
         }
     }
 
     fn asset_held(&self, id: &str) -> PyResult<Asset> {
         let id = asset_id(id)?;
         self.assets_held()
-            .into_iter()
-            .find(|asset| asset.id == id)
+            .get(&id)
+            .cloned()
             .ok_or_else(|| PyValueError::new_err(format!("no such asset: {id}")))
     }
 
-    /// Puts the asset on the map, and on the map as it was built if it was: assets have
-    /// no say in what is built, and one being fitted is moved many times.
-    fn put_asset(&mut self, asset: Asset) {
+    /// Takes a note of an asset, of evidence or of a line's paint, and on the map as it
+    /// was built if it was: they have no say in what is built, and an asset being fitted
+    /// is moved many times.
+    pub(crate) fn note(&mut self, note: Note) {
         self.fingerprint = None;
+        if matches!(note, Note::MarkingStyle(_)) {
+            self.scene = None;
+            self.revision += 1;
+        }
         if let Some(built) = &mut self.built {
-            let mut assets = built.assets.clone();
-            match assets.get_mut(&asset.id) {
-                Some(held) => *held = asset.clone(),
-                None => {
-                    let _ = assets.insert(asset.id.clone(), asset.clone());
-                }
-            }
-            if built.set_assets(assets).is_err() {
+            if built.note(note.clone()).is_err() {
                 // Refused when the map is next asked for, as anything else wrong is.
                 self.built = None;
             }
         }
         match &mut self.source {
-            Source::Built(builder) => builder.set_asset(asset),
-            Source::Read { map, .. } => {
-                let assets = &mut map.as_map_mut().assets;
-                match assets.get_mut(&asset.id) {
-                    Some(held) => *held = asset,
-                    None => {
-                        let _ = assets.insert(asset.id.clone(), asset);
-                    }
-                }
-            }
-        }
-    }
-
-    pub(crate) fn put_evidence(&mut self, evidence: Evidence) {
-        self.invalidate();
-        match &mut self.source {
-            Source::Built(builder) => builder.set_evidence(evidence),
-            Source::Read { map, .. } => {
-                let held = &mut map.as_map_mut().evidence;
-                held.retain(|other| other.element != evidence.element);
-                held.push(evidence);
-            }
+            Source::Built(builder) => builder.note(note),
+            Source::Read { map, .. } => map.as_map_mut().note(note),
         }
     }
 
@@ -485,7 +464,7 @@ impl PyMap {
                 attachment,
             },
         )?;
-        self.put_asset(asset);
+        self.note(Note::Asset(Box::new(asset)));
         Ok(id.to_string())
     }
 
@@ -538,32 +517,14 @@ impl PyMap {
                 attachment,
             },
         )?;
-        self.put_asset(asset);
+        self.note(Note::Asset(Box::new(asset)));
         Ok(())
     }
 
     /// Takes an asset off the map. What it replaced is generated again.
     fn remove_asset(&mut self, asset_id: &str) -> PyResult<()> {
         let id = self.asset_held(asset_id)?.id;
-        self.fingerprint = None;
-        if let Some(built) = &mut self.built {
-            let mut assets = built.assets.clone();
-            assets.retain(|asset| asset.id != id);
-            if built.set_assets(assets).is_err() {
-                self.built = None;
-            }
-        }
-        match &mut self.source {
-            Source::Built(builder) => {
-                builder.remove_asset(&id);
-            }
-            Source::Read { map, .. } => {
-                let map = map.as_map_mut();
-                map.assets.retain(|asset| asset.id != id);
-                map.evidence
-                    .retain(|held| held.element != IrRef::Asset(id.clone()));
-            }
-        }
+        self.note(Note::NoAsset(id));
         Ok(())
     }
 
@@ -606,10 +567,7 @@ impl PyMap {
         let standing = self.standing(py, false)?;
         let root = self.asset_root.clone();
         let hex = |mesh: &roadgen_carla::mesh::Mesh, color: [f64; 3]| {
-            let made =
-                roadgen_carla::SceneMesh::new(mesh.clone(), SemanticClass::Other, String::new());
-            let digest = made.digest.iter().map(|byte| format!("{byte:02x}"));
-            digest.collect::<String>() + &format!("{color:?}")
+            models::hex(&roadgen_carla::scene::digest_of(mesh)) + &format!("{color:?}")
         };
         standing
             .iter()
@@ -722,12 +680,12 @@ impl PyMap {
                 "something is `observed` or `inferred`, not {kind:?}"
             ))
         })?;
-        self.put_evidence(Evidence {
+        self.note(Note::Evidence(Evidence {
             element: self::element(element)?,
             kind,
             confidence,
             source,
-        });
+        }));
         Ok(())
     }
 
@@ -771,15 +729,7 @@ impl PyMap {
             offset,
             phase,
         };
-        self.invalidate();
-        match &mut self.source {
-            Source::Built(builder) => builder.set_marking_style(style),
-            Source::Read { map, .. } => {
-                let held = &mut map.as_map_mut().marking_styles;
-                held.retain(|other| (&other.lane, other.side) != (&style.lane, style.side));
-                held.push(style);
-            }
-        }
+        self.note(Note::MarkingStyle(style));
         Ok(())
     }
 

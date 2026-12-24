@@ -15,7 +15,7 @@ use roadgen_core::semantics::{MapObjectKind, SemanticClass};
 use roadgen_core::trace::IrRef;
 
 use crate::mesh::Mesh;
-use crate::{barriers, facades, furniture, structures, surfaces, PackageConfig};
+use crate::{barriers, facades, furniture, scene, structures, surfaces, PackageConfig};
 
 /// An element as a modelling job.
 #[derive(Debug, Clone, PartialEq)]
@@ -63,7 +63,8 @@ pub fn brief(
                         .filter(|mesh| mesh.elements.iter().any(|held| held == id))
                         .collect();
                     let foot = foot_of(&meshes)?;
-                    (SemanticClass::Wall, kind.clone(), foot, 0.0, meshes)
+                    let class = scene::class_of(map, meshes.first()?);
+                    (class, kind.clone(), foot, 0.0, meshes)
                 }
                 kind => {
                     let settings = config.furniture.unwrap_or_default();
@@ -123,16 +124,10 @@ pub fn brief(
     }
     let local = |point: Point3| {
         let away = point - position;
-        let turned = Placement::upright(Point3::ORIGIN, -heading).apply(Point3::ORIGIN + away);
-        [turned.x, turned.y, turned.z]
+        Placement::upright(Point3::ORIGIN, -heading).apply(Point3::ORIGIN + away)
     };
-    let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for point in meshes.iter().flat_map(|mesh| &mesh.positions) {
-        for (axis, value) in local(*point).into_iter().enumerate() {
-            low[axis] = low[axis].min(value);
-            high[axis] = high[axis].max(value);
-        }
-    }
+    let points = meshes.iter().flat_map(|mesh| &mesh.positions);
+    let [low, high] = scene::bounds_of(points.map(|&point| local(point)));
     if !low[0].is_finite() {
         return None;
     }
@@ -146,8 +141,8 @@ pub fn brief(
             .points()
             .iter()
             .map(|&point| {
-                let [x, y, _] = local(point);
-                [x, y]
+                let at = local(point);
+                [at.x, at.y]
             })
             .collect(),
         _ => Vec::new(),
@@ -166,13 +161,8 @@ pub fn brief(
 
 /// The middle of the box round `meshes`, at its lowest.
 fn foot_of(meshes: &[Mesh]) -> Option<Point3> {
-    let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for point in meshes.iter().flat_map(|mesh| &mesh.positions) {
-        for (axis, value) in point.as_array().into_iter().enumerate() {
-            low[axis] = low[axis].min(value);
-            high[axis] = high[axis].max(value);
-        }
-    }
+    let points = meshes.iter().flat_map(|mesh| &mesh.positions);
+    let [low, high] = scene::bounds_of(points.copied());
     let middle = |axis: usize| (low[axis] + high[axis]) / 2.0;
     low[0]
         .is_finite()

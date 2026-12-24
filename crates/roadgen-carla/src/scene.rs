@@ -20,20 +20,22 @@
 //! assets there are now on it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
 use roadgen_core::asset::Asset;
+use roadgen_core::geometry::plan::bounds;
 use roadgen_core::geometry::Point3;
+use roadgen_core::id::ObjectId;
 use roadgen_core::semantics::{MapObjectKind, SemanticClass};
 use roadgen_core::{Map, ValidatedMap};
 
 use crate::assets::{self, Model};
 use crate::error::ExportError;
-use crate::integration::{self, Contact, Ground, Join};
+use crate::integration::{self, Contact, Ground, Join, Joined};
 use crate::mesh::Mesh;
 use crate::tags::Role;
 use crate::{furniture, surfaces, PackageConfig};
@@ -62,13 +64,14 @@ impl SceneMesh {
             class,
             tile: None,
             digest: digest_of(&mesh),
-            bounds: bounds_of(&mesh.positions),
+            bounds: bounds_of(mesh.positions.iter().copied()),
             mesh,
         }
     }
 }
 
-fn digest_of(mesh: &Mesh) -> [u8; 32] {
+/// SHA-256 of all that is drawn of a mesh.
+pub fn digest_of(mesh: &Mesh) -> [u8; 32] {
     let mut data = Vec::with_capacity(mesh.positions.len() * 40 + mesh.triangles.len() * 20);
     for number in [
         mesh.positions.len(),
@@ -104,7 +107,7 @@ fn digest_of(mesh: &Mesh) -> [u8; 32] {
     Sha256::digest(&data).into()
 }
 
-pub(crate) fn bounds_of(points: &[Point3]) -> [[f64; 3]; 2] {
+pub(crate) fn bounds_of(points: impl IntoIterator<Item = Point3>) -> [[f64; 3]; 2] {
     let mut out = [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]];
     for point in points {
         for (axis, value) in point.as_array().into_iter().enumerate() {
@@ -151,7 +154,7 @@ impl SceneAsset {
     /// with it, which holds it and may be larger than need be.
     pub fn bounds(&self) -> [[f64; 3]; 2] {
         if let Some(draped) = &self.draped {
-            return bounds_of(&draped.positions);
+            return bounds_of(draped.positions.iter().copied());
         }
         let [low, high] = self.model.bounds;
         let corners: Vec<Point3> = (0..8)
@@ -160,7 +163,7 @@ impl SceneAsset {
                 self.asset.placement.apply(Point3::new(at(0), at(1), at(2)))
             })
             .collect();
-        bounds_of(&corners)
+        bounds_of(corners)
     }
 }
 
@@ -172,25 +175,24 @@ pub struct Shelf {
 }
 
 impl Shelf {
-    /// The asset's model: read again only when the file has been written since.
-    fn load(&mut self, asset: &Asset, config: &PackageConfig) -> Result<Arc<Model>, ExportError> {
-        let path = assets::path_of(asset, &config.assets);
-        let state = std::fs::metadata(&path)
+    /// The model in a file: read again only when that has been written since.
+    fn load(&mut self, path: &Path) -> Result<Arc<Model>, ExportError> {
+        let state = std::fs::metadata(path)
             .ok()
             .and_then(|data| Some((data.modified().ok()?, data.len())));
-        let held = self.held.get(&path);
+        let held = self.held.get(path);
         let held = held.filter(|held| Some((held.0, held.1)) == state);
         let model = match held {
             Some((_, _, model)) => model.clone(),
             None => {
-                let model = Arc::new(assets::load(&path)?);
+                let model = Arc::new(assets::load(path)?);
                 if let Some((when, long)) = state {
-                    self.held.insert(path.clone(), (when, long, model.clone()));
+                    self.held
+                        .insert(path.to_owned(), (when, long, model.clone()));
                 }
                 model
             }
         };
-        assets::check(asset, &model, &path)?;
         Ok(model)
     }
 }
@@ -273,29 +275,29 @@ impl Surface {
         measure: bool,
     ) -> Result<Vec<SceneAsset>, ExportError> {
         let mut out = Vec::with_capacity(map.assets.len());
+        // Once for each file, whatever number of assets are of it.
+        let mut looked: HashMap<PathBuf, Arc<Model>> = HashMap::new();
         for asset in map.assets.iter() {
-            let model = shelf.load(asset, config)?;
-            let mut asset = asset.clone();
-            let mut entry = SceneAsset {
-                asset: asset.clone(),
-                model: model.clone(),
-                draped: None,
-                join: None,
-                contact: Contact::default(),
+            let path = assets::path_of(asset, &config.assets);
+            let model = match looked.get(&path) {
+                Some(model) => model.clone(),
+                None => shelf.load(&path)?,
             };
-            if asset.attachment.is_some() || measure {
-                let joined =
-                    integration::join(&asset, &model.mesh, &model.materials, self.ground());
-                asset.placement = joined.placement;
-                entry = SceneAsset {
-                    asset,
-                    model,
-                    draped: joined.draped,
-                    join: joined.join,
-                    contact: joined.contact,
-                };
-            }
-            out.push(entry);
+            assets::check(asset, &model, &path)?;
+            looked.insert(path, model.clone());
+            let joined = match asset.attachment.is_some() || measure {
+                true => integration::join(asset, &model.mesh, &model.materials, self.ground()),
+                false => Joined::untouched(asset.placement),
+            };
+            let mut asset = asset.clone();
+            asset.placement = joined.placement;
+            out.push(SceneAsset {
+                asset,
+                model,
+                draped: joined.draped,
+                join: joined.join,
+                contact: joined.contact,
+            });
         }
         Ok(out)
     }
@@ -306,6 +308,7 @@ impl Surface {
     pub fn drawn(&self, map: &ValidatedMap, standing: &[SceneAsset]) -> Vec<Arc<SceneMesh>> {
         let replaced = map.replaced();
         let parts = map.replaced_parts();
+        let hybrid: HashSet<&str> = parts.iter().map(|&(of, _)| of).collect();
         let holes = holes(standing);
         if replaced.is_empty() && parts.is_empty() && holes.is_empty() {
             return self.meshes.clone();
@@ -313,9 +316,8 @@ impl Surface {
         self.meshes
             .iter()
             .filter_map(|entry| {
-                let touched = |id: &String| {
-                    replaced.contains(id.as_str()) || parts.iter().any(|(of, _)| of == id)
-                };
+                let touched =
+                    |id: &String| replaced.contains(id.as_str()) || hybrid.contains(id.as_str());
                 let named = entry.mesh.elements.iter().any(touched);
                 let under: Vec<&Hole> = holes.iter().filter(|hole| hole.over(entry)).collect();
                 if !named && under.is_empty() {
@@ -390,22 +392,14 @@ fn holes(standing: &[SceneAsset]) -> Vec<Hole<'_>> {
             if join.hole.is_empty() {
                 return None;
             }
-            let [low, high] = join.hole.iter().fold(
-                [[f64::INFINITY; 2], [f64::NEG_INFINITY; 2]],
-                |[low, high], at| {
-                    [
-                        [low[0].min(at[0]), low[1].min(at[1])],
-                        [high[0].max(at[0]), high[1].max(at[1])],
-                    ]
-                },
-            );
-            let [from, to] = bounds_of(&join.mesh.positions);
+            let [west, south, east, north] = bounds(&join.hole);
+            let [from, to] = bounds_of(join.mesh.positions.iter().copied());
             Some(Hole {
                 outline: &join.hole,
                 target: attachment.target,
                 near: ((from[2] + to[2]) / 2.0, (to[2] - from[2]) / 2.0 + 3.0),
-                low,
-                high,
+                low: [west, south],
+                high: [east, north],
             })
         })
         .collect()
@@ -449,38 +443,25 @@ fn tiles(mesh: &Mesh, size: f64, settle: bool) -> Vec<([i32; 2], Mesh)> {
         let at = [square(middle(|p| p.x)), square(middle(|p| p.y))];
         squares.entry(at).or_default().push(index);
     }
-    if squares.len() == 1 && !settle {
-        let (at, _) = squares.into_iter().next().expect("one");
-        return vec![(at, mesh.clone())];
+    if !settle {
+        let part = |(at, triangles): (_, Vec<usize>)| (at, mesh.of_triangles(&triangles));
+        return match squares.len() {
+            1 => squares.into_keys().map(|at| (at, mesh.clone())).collect(),
+            _ => squares.into_iter().map(part).collect(),
+        };
+    }
+    // Each triangle from its least corner on, and they in the order of their corners.
+    let mut mesh = mesh.clone();
+    let place = |corner: u32| mesh.positions[corner as usize].as_array().map(f64::to_bits);
+    for triangle in &mut mesh.triangles {
+        let first = (0..3).min_by_key(|&k| place(triangle[k])).unwrap_or(0);
+        triangle.rotate_left(first);
     }
     squares
         .into_iter()
         .map(|(at, mut triangles)| {
-            if !settle {
-                return (at, mesh.of_triangles(&triangles));
-            }
-            let key = |index: usize| {
-                let corners = mesh.triangles[index]
-                    .map(|corner| mesh.positions[corner as usize].as_array().map(f64::to_bits));
-                let first = (0..3).min_by_key(|&k| corners[k]).unwrap_or(0);
-                ([0, 1, 2].map(|k| corners[(first + k) % 3]), first)
-            };
-            triangles.sort_by_cached_key(|&index| key(index).0);
-            let mut turned = mesh.of_triangles(&[]);
-            turned.positions = mesh.positions.clone();
-            turned.uvs = mesh.uvs.clone();
-            for index in triangles {
-                let first = key(index).1;
-                let corners = mesh.triangles[index];
-                turned
-                    .triangles
-                    .push([0, 1, 2].map(|k| corners[(first + k) % 3]));
-                turned.slots.push(mesh.slots[index]);
-                turned.owners.push(mesh.owners[index]);
-                turned.parts.push(mesh.parts[index]);
-            }
-            let all: Vec<usize> = (0..turned.triangles.len()).collect();
-            (at, turned.of_triangles(&all))
+            triangles.sort_by_cached_key(|&index| mesh.triangles[index].map(place));
+            (at, mesh.of_triangles(&triangles))
         })
         .collect()
 }
@@ -496,7 +477,7 @@ pub fn scene(map: &ValidatedMap, config: &PackageConfig) -> Vec<Arc<SceneMesh>> 
 
 /// What a mesh is. Its role, but for a wall or a rail, which CARLA has no role for
 /// and the IR names.
-fn class_of(map: &Map, mesh: &Mesh) -> SemanticClass {
+pub(crate) fn class_of(map: &Map, mesh: &Mesh) -> SemanticClass {
     match mesh.role {
         Role::Road => SemanticClass::Road,
         Role::Marking => SemanticClass::RoadMarking,
@@ -510,19 +491,12 @@ fn class_of(map: &Map, mesh: &Mesh) -> SemanticClass {
         Role::TrafficSign => SemanticClass::TrafficSign,
         Role::Structure => {
             let barrier = mesh.elements.first().and_then(|id| {
-                map.objects
-                    .iter()
-                    .find(|object| object.id.as_str() == id)
-                    .and_then(|object| match &object.kind {
-                        MapObjectKind::Barrier { kind, .. } => Some(kind.as_str()),
-                        _ => None,
-                    })
+                match &map.objects.get(&ObjectId::from_raw(id))?.kind {
+                    MapObjectKind::Barrier { kind, .. } => Some(kind.as_str()),
+                    _ => None,
+                }
             });
-            match barrier {
-                Some("wall" | "jersey" | "concrete") => SemanticClass::Wall,
-                Some(_) => SemanticClass::GuardRail,
-                None => SemanticClass::Structure,
-            }
+            barrier.map_or(SemanticClass::Structure, SemanticClass::of_barrier)
         }
     }
 }

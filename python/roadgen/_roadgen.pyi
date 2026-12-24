@@ -461,7 +461,8 @@ class Map:
         """Sets how the roads' surface is built, in metres, for every export that builds
         one: `kerb_height`, `gutter_width`, `marking_width`, `marking_rise`, `dash_on`,
         `dash_off`, `crosswalk_bar`, `crosswalk_gap`, `stop_line_depth`, `verge_width`,
-        `ground_extent`, `ground_cell`, `relief_cell`."""
+        `ground_extent`, `ground_cell`, `relief_cell`; and `ground_fixed`, which is
+        `fix_ground`'s, true or false."""
     def surface(self) -> dict[str, float]:
         """Every setting `set_surface` takes, as it is."""
     def export_pointcloud_map(
@@ -800,6 +801,7 @@ class Map:
     def connections(self) -> list[tuple[str, str]]: ...
     def successors(self, lane: str) -> list[str]: ...
     def lane_centerline(self, lane: str) -> list[Point]: ...
+    def lane_road(self, lane: str) -> str: ...
     def lane_boundaries(self, lane: str) -> tuple[list[Point], list[Point]]:
         """A lane's two edges, `(left, right)`, in travel order."""
     def reference_line(self, road: str) -> list[tuple[float, Point]]:

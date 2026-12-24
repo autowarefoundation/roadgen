@@ -77,7 +77,9 @@ pub mod units;
 pub mod validation;
 
 pub use arena::Arena;
-pub use asset::{Asset, AssetMode, Evidence, EvidenceKind, Generation, MarkingStyle, Placement};
+pub use asset::{
+    Asset, AssetMode, Evidence, EvidenceKind, Generation, MarkingStyle, Note, Placement,
+};
 pub use builder::{CrossSectionSpec, LaneRef, LaneSpec, MapBuilder, RoadSpec};
 pub use buildings::{Building, BuildingPart, Face, Footprint, Frontage, Roof, RoofShape, Solid};
 pub use error::{BuildError, GeometryError, QuantityError, ValidationError, ValidationIssue};

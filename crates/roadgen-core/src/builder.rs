@@ -8,7 +8,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::asset::{Asset, Evidence, MarkingStyle};
+use crate::arena::Arena;
+use crate::asset::{Asset, Evidence, MarkingStyle, Note};
 use crate::buildings::{Building, BuildingPart, Frontage, Solid};
 use crate::error::{BuildError, GeometryError};
 use crate::geometry::{
@@ -306,6 +307,16 @@ enum ConnectOp {
     },
 }
 
+impl ConnectOp {
+    /// The lanes it joins.
+    fn ends(&self) -> [&LaneRef; 2] {
+        match self {
+            ConnectOp::Direct { from, to } | ConnectOp::ViaJunction { from, to, .. } => [from, to],
+            ConnectOp::Walkway { from, to, .. } => [&from.0, &to.0],
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum ObjectSpec {
     /// A line across a lane at one of its ends, raised by `height` metres, or
@@ -348,6 +359,35 @@ enum RuleSpec {
     },
 }
 
+impl RuleSpec {
+    /// The lanes it is about, by what it says of them.
+    fn lanes(&self) -> Vec<&Vec<LaneRef>> {
+        match self {
+            RuleSpec::TrafficLight { lanes, .. } | RuleSpec::SpeedLimit { lanes, .. } => {
+                vec![lanes]
+            }
+            RuleSpec::RightOfWay {
+                right_of_way,
+                yielding,
+                ..
+            } => vec![right_of_way, yielding],
+        }
+    }
+
+    fn lanes_mut(&mut self) -> Vec<&mut Vec<LaneRef>> {
+        match self {
+            RuleSpec::TrafficLight { lanes, .. } | RuleSpec::SpeedLimit { lanes, .. } => {
+                vec![lanes]
+            }
+            RuleSpec::RightOfWay {
+                right_of_way,
+                yielding,
+                ..
+            } => vec![right_of_way, yielding],
+        }
+    }
+}
+
 /// Collects roads, movements and semantics, then generates the map.
 #[derive(Debug, Clone)]
 pub struct MapBuilder {
@@ -364,7 +404,7 @@ pub struct MapBuilder {
     interchanges: Vec<InterchangeSpec>,
     surface_features: Vec<SurfaceFeature>,
     buildings: Vec<(Building, Vec<BuildingPart>)>,
-    assets: Vec<Asset>,
+    assets: Arena<AssetId, Asset>,
     evidence: Vec<Evidence>,
     marking_styles: Vec<MarkingStyle>,
     auto_road: usize,
@@ -394,7 +434,7 @@ impl MapBuilder {
             interchanges: Vec::new(),
             surface_features: Vec::new(),
             buildings: Vec::new(),
-            assets: Vec::new(),
+            assets: Arena::new(),
             evidence: Vec::new(),
             marking_styles: Vec::new(),
             auto_road: 0,
@@ -1055,42 +1095,19 @@ impl MapBuilder {
         Ok(id)
     }
 
-    /// Puts a 3D model on the map, in place of the one of the same identifier if
-    /// there is one. What it names is checked when the map is validated, since a
-    /// building may not have been generated yet.
-    pub fn set_asset(&mut self, asset: Asset) {
-        match self.assets.iter_mut().find(|held| held.id == asset.id) {
-            Some(held) => *held = asset,
-            None => self.assets.push(asset),
-        }
+    /// Takes a note of an asset, of evidence or of a line's paint. What it names is
+    /// checked when the map is validated, since a building may not have been generated
+    /// yet.
+    pub fn note(&mut self, note: Note) {
+        note.put(
+            &mut self.assets,
+            &mut self.evidence,
+            &mut self.marking_styles,
+        );
     }
 
-    pub fn assets(&self) -> &[Asset] {
+    pub fn assets(&self) -> &Arena<AssetId, Asset> {
         &self.assets
-    }
-
-    /// Takes a model off the map, and the evidence for it. False when it is not
-    /// there.
-    pub fn remove_asset(&mut self, id: &AssetId) -> bool {
-        let before = self.assets.len();
-        self.assets.retain(|asset| asset.id != *id);
-        self.evidence
-            .retain(|held| held.element != IrRef::Asset(id.clone()));
-        self.assets.len() < before
-    }
-
-    /// Says how an element came to be known, in place of what was said before.
-    pub fn set_evidence(&mut self, evidence: Evidence) {
-        self.evidence
-            .retain(|held| held.element != evidence.element);
-        self.evidence.push(evidence);
-    }
-
-    /// Says how one lane boundary is painted, in place of what was said before.
-    pub fn set_marking_style(&mut self, style: MarkingStyle) {
-        self.marking_styles
-            .retain(|held| (&held.lane, held.side) != (&style.lane, style.side));
-        self.marking_styles.push(style);
     }
 
     fn push_object(&mut self, key: String, spec: ObjectSpec) -> Result<ObjectId, BuildError> {
@@ -1285,12 +1302,7 @@ impl Generator {
                 .insert(building.id.clone(), building)
                 .map_err(|duplicate| BuildError::DuplicateId(duplicate.0.to_string()))?;
         }
-        for asset in std::mem::take(&mut self.builder.assets) {
-            self.map
-                .assets
-                .insert(asset.id.clone(), asset)
-                .map_err(|duplicate| BuildError::DuplicateId(duplicate.0.to_string()))?;
-        }
+        self.map.assets = std::mem::take(&mut self.builder.assets);
         self.map.evidence = std::mem::take(&mut self.builder.evidence);
         self.map.marking_styles = std::mem::take(&mut self.builder.marking_styles);
         Ok(UnvalidatedMap::from_map(self.map))

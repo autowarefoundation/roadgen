@@ -38,6 +38,7 @@
 
 use std::collections::HashSet;
 
+use crate::arena::Arena;
 use crate::geometry::Point3;
 use crate::id::{AssetId, LaneId};
 use crate::map::Map;
@@ -440,7 +441,52 @@ pub struct MarkingStyle {
     pub phase: Option<f64>,
 }
 
+/// One thing said of a map beside what is on it, each in place of what was said of the
+/// same before. A builder, a map and a validated map all take one.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Note {
+    Asset(Box<Asset>),
+    /// The asset is off the map, and the evidence for it with it.
+    NoAsset(AssetId),
+    Evidence(Evidence),
+    MarkingStyle(MarkingStyle),
+}
+
+impl Note {
+    pub(crate) fn put(
+        self,
+        assets: &mut Arena<AssetId, Asset>,
+        evidence: &mut Vec<Evidence>,
+        styles: &mut Vec<MarkingStyle>,
+    ) {
+        match self {
+            Note::Asset(asset) => assets.set(asset.id.clone(), *asset),
+            Note::NoAsset(id) => {
+                assets.retain(|asset| asset.id != id);
+                evidence.retain(|held| held.element != IrRef::Asset(id.clone()));
+            }
+            Note::Evidence(said) => {
+                evidence.retain(|held| held.element != said.element);
+                evidence.push(said);
+            }
+            Note::MarkingStyle(style) => {
+                styles.retain(|held| (&held.lane, held.side) != (&style.lane, style.side));
+                styles.push(style);
+            }
+        }
+    }
+}
+
 impl Map {
+    /// Takes a note of an asset, of evidence or of a line's paint.
+    pub fn note(&mut self, note: Note) {
+        note.put(
+            &mut self.assets,
+            &mut self.evidence,
+            &mut self.marking_styles,
+        );
+    }
+
     /// Whether the map holds the element named.
     pub fn holds(&self, element: &IrRef) -> bool {
         match element {
@@ -513,11 +559,6 @@ impl Map {
         self.marking_styles
             .iter()
             .find(|style| style.lane == *lane && style.side == side)
-    }
-
-    /// The evidence for `element`, if any was given.
-    pub fn evidence_of(&self, element: &IrRef) -> Option<&Evidence> {
-        self.evidence.iter().find(|held| held.element == *element)
     }
 
     /// Why `element` cannot be drawn by something other than the generator, or
@@ -693,9 +734,17 @@ mod tests {
             map.as_map().generation_of(&element)
         };
         assert_eq!(drawn(&builder), Generation::Procedural);
-        builder.set_asset(asset("arrow", AssetMode::Add, vec![element.clone()]));
+        builder.note(Note::Asset(Box::new(asset(
+            "arrow",
+            AssetMode::Add,
+            vec![element.clone()],
+        ))));
         assert_eq!(drawn(&builder), Generation::Hybrid);
-        builder.set_asset(asset("plate", AssetMode::Replace, vec![element.clone()]));
+        builder.note(Note::Asset(Box::new(asset(
+            "plate",
+            AssetMode::Replace,
+            vec![element.clone()],
+        ))));
         assert_eq!(drawn(&builder), Generation::Explicit);
         assert!(issues(builder).is_empty());
     }
@@ -704,18 +753,30 @@ mod tests {
     fn a_road_is_never_replaced() {
         let (mut builder, _) = map();
         let road = IrRef::Road(RoadId::new("a"));
-        builder.set_asset(asset("x", AssetMode::Replace, vec![road.clone()]));
+        builder.note(Note::Asset(Box::new(asset(
+            "x",
+            AssetMode::Replace,
+            vec![road.clone()],
+        ))));
         assert!(issues(builder.clone())[0].contains("always generated"));
-        builder.set_asset(asset("x", AssetMode::Add, vec![road]));
+        builder.note(Note::Asset(Box::new(asset(
+            "x",
+            AssetMode::Add,
+            vec![road],
+        ))));
         assert!(issues(builder).is_empty());
     }
 
     #[test]
     fn an_asset_of_nothing_can_only_be_added() {
         let (mut builder, _) = map();
-        builder.set_asset(asset("tree", AssetMode::Add, vec![]));
+        builder.note(Note::Asset(Box::new(asset("tree", AssetMode::Add, vec![]))));
         assert!(issues(builder.clone()).is_empty());
-        builder.set_asset(asset("tree", AssetMode::Replace, vec![]));
+        builder.note(Note::Asset(Box::new(asset(
+            "tree",
+            AssetMode::Replace,
+            vec![],
+        ))));
         assert!(issues(builder)[0].contains("can only be added"));
     }
 
@@ -728,7 +789,7 @@ mod tests {
             vec![IrRef::Object(ObjectId::new("gone"))],
         );
         bad.placement.orientation = [2.0, 0.0, 0.0, 0.0];
-        builder.set_asset(bad);
+        builder.note(Note::Asset(Box::new(bad)));
         let found = issues(builder).join("\n");
         assert!(
             found.contains("not of one") && found.contains("not on the map"),
