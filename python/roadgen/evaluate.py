@@ -630,9 +630,7 @@ def _connectivity(road_map, trace, osm, read, read_trace, problems):
     for a, b in made:
         problems.append("Lanelet2: %s leads to %s, which the map does not have" % (a, b))
     names = _read_names(read, read_trace, trace)
-    links = {
-        (names[a], names[b]) for a, b in read.connections() if a in names and b in names
-    }
+    links = {(names[a], names[b]) for a, b in read.connections() if a in names and b in names}
     known = set(names.values())
     both_ = {pair for pair in wanted if pair[0] in known and pair[1] in known}
     lost_, made_ = sorted(both_ - links), sorted(links - wanted)
@@ -681,9 +679,7 @@ def _shared_boundaries(road_map, trace, osm, tolerance, problems):
             error = _between(lines[role], edge)
             off.append(error)
             if error.max() > tolerance:
-                problems.append(
-                    "Lanelet2: the %s of %s is %.3f m off" % (role, lane, error.max())
-                )
+                problems.append("Lanelet2: the %s of %s is %.3f m off" % (role, lane, error.max()))
         # The middle is between the two: left of the one and right of the other.
         middle = numpy.asarray(road_map.lane_centerline(lane))
         left, right = _along(lines["left"], middle)[0], _along(lines["right"], middle)[0]
@@ -724,10 +720,11 @@ def _centrelines(road_map, trace, read, read_trace, tolerance, problems):
 
 
 def _drawn(road_map, tolerance, problems):
-    """How far under or over each lane's middle the surface drawn for it is."""
+    """How far under or over each lane's middle the surface drawn for it is. A pavement
+    the map says no height of is drawn a kerb up, `kerb_height`, so those are apart."""
     numpy = _numpy()
     surface = Surface(road_map.meshes(classes=GROUND))
-    off, bare = [], []
+    off, raised, bare = [], [], []
     for lane in road_map.lane_ids():
         line = numpy.asarray(road_map.lane_centerline(lane))
         found = surface.measure(line)
@@ -736,9 +733,17 @@ def _drawn(road_map, tolerance, problems):
         if inside.mean() < 0.5:
             bare.append(lane)
             continue
-        off.append(error[inside])
+        under = surface.classes[surface.mesh[found["under"][inside]]]
+        pavement = numpy.isin(under, ("sidewalk", "curb"))
+        off.append(error[inside][~pavement])
+        raised.append(error[inside][pavement])
     whole = numpy.concatenate(off) if off else numpy.zeros(0)
-    out = {**statistics(whole), "lanes": len(off), "lanes_not_drawn": bare}
+    out = {
+        **statistics(whole),
+        "pavements": statistics(numpy.concatenate(raised) if raised else []),
+        "lanes": len(off),
+        "lanes_not_drawn": bare,
+    }
     for lane in bare:
         problems.append("3D: there is no ground under %s" % lane)
     # A rut or a hump is meant to be off the plain road, so that is told and no fault;

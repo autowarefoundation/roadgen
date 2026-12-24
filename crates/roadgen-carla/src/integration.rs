@@ -126,9 +126,9 @@ fn area([a, b, c]: [[f64; 2]; 3]) -> f64 {
 fn bounds<const N: usize>(points: [[f64; 2]; N]) -> ([f64; 2], [f64; 2]) {
     let mut out = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     for point in points {
-        for axis in 0..2 {
-            out.0[axis] = out.0[axis].min(point[axis]);
-            out.1[axis] = out.1[axis].max(point[axis]);
+        for (axis, at) in point.into_iter().enumerate() {
+            out.0[axis] = out.0[axis].min(at);
+            out.1[axis] = out.1[axis].max(at);
         }
     }
     out

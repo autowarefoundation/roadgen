@@ -99,8 +99,11 @@ class SceneState:
     values all, not to be changed in place. `revision` is a digest of them, so two states
     that are the same have the same one, whoever made them and in whatever order."""
 
-    def __init__(self, document, meshes):
+    def __init__(self, document, meshes, before=None):
         self.document = document
+        # The entries whose digest is known, and it: those of the state before this one
+        # that are in this one too need not be read again.
+        self._digests = {} if before is None else before._digests
         # By digest: something with `arrays()`, or the path of a file.
         self._meshes = meshes
         self._revision = None
@@ -125,7 +128,16 @@ class SceneState:
     @property
     def revision(self):
         if self._revision is None:
-            self._revision = _digest(_contents(self.document))
+            known, digests = self._digests, {}
+            for name, entry in self.objects.items():
+                held = known.get(name)
+                if held is None or held[0] is not entry:
+                    held = entry, _digest(_contents(entry))
+                digests[name] = held
+            self._digests = digests
+            rest = {name: held for name, held in self.document.items() if name != "objects"}
+            objects = {name: digest for name, (_, digest) in digests.items()}
+            self._revision = _digest([_contents(rest), objects])
         return self._revision
 
     def arrays(self, object_id):
@@ -312,11 +324,13 @@ class ScenePatch:
             was = old.get(name)
             if was is None:
                 add({"op": "CREATE_OBJECT", "id": name, "mesh": entry["mesh"]})
-            elif was != entry:
+            elif was is not entry and was != entry:
                 operations.extend(_changes(name, was, entry))
         if before is None or before.around != after.around:
             add({"op": "UPDATE_ENVIRONMENT", "id": "environment"})
-        return cls(before.revision if before is not None else None, after.revision, operations, after)
+        return cls(
+            before.revision if before is not None else None, after.revision, operations, after
+        )
 
 
 def _changes(name, was, entry):
@@ -443,9 +457,11 @@ class SceneManager:
         self.looks = {}
         self.overlays = {}
         self.state = None
-        self._cache = cache
+        self.cache = cache
         self._files = {}
         self._joined = {}
+        # What the generated meshes were given, for the ones that are as they were.
+        self._given = (None, {})
 
     def settings(self):
         """Everything it was told, as plain values: `from_settings` has it again."""
@@ -620,12 +636,28 @@ class SceneManager:
                 materials[key] = look
             return key
 
-        for mesh in road_map.meshes(
+        generated = road_map.meshes(
             buildings=self.buildings,
             furniture=self.furniture,
             region=self.region,
             tile_size=self.tile_size,
-        ):
+        )
+        worn = {
+            target: self._dressed({"images": {}, "overlays": []}, change)
+            for target, change in self.looks.items()
+        }
+        told = _digest([worn, overlays, evidence, self._textures()])
+        before = self._given[1] if self._given[0] == told else {}
+        self._given = (told, {})
+        for mesh in generated:
+            held = before.get(mesh.id)
+            if held is not None and held[0]["mesh"] == mesh.digest:
+                entry, worn = held
+                objects[mesh.id] = entry
+                meshes[entry["mesh"]] = mesh
+                materials.update(worn)
+                self._given[1][mesh.id] = held
+                continue
             kind, elements = mesh.semantic_class, mesh.elements
             laid = [held for held in overlays if _under(held, kind, elements, mesh.bounds)]
             slots = mesh.materials
@@ -661,6 +693,8 @@ class SceneManager:
                 entry["evidence"] = evidence[elements[0]]
             objects[mesh.id] = entry
             meshes[mesh.digest] = mesh
+            worn = {*entry["materials"], *(key for keys in own.values() for key in keys)}
+            self._given[1][mesh.id] = entry, {key: materials[key] for key in worn}
         self._assets(objects, materials, meshes, classes, evidence)
         latitude, longitude, altitude = road_map.origin
         document = {
@@ -677,7 +711,22 @@ class SceneManager:
             "environment": self.environment.to_dict(),
             "sky": self._sky(),
         }
-        return SceneState(document, meshes)
+        if self.state is not None:
+            # An asset that is as it was is the entry it had, whose digest is known.
+            for name, was in self.state.objects.items():
+                if name in objects and objects[name] is not was and objects[name] == was:
+                    objects[name] = was
+        return SceneState(document, meshes, self.state)
+
+    def _textures(self):
+        """What `fetch_textures` left in the folder, and when."""
+        if self.textures is None or not os.path.isdir(self.textures):
+            return None
+        return sorted(
+            (held.name, held.stat().st_mtime_ns, held.stat().st_size)
+            for held in os.scandir(self.textures)
+            if held.is_file()
+        )
 
     def _sorted_looks(self):
         out = {"material": set(), "class": set(), "element": set(), "asset": set()}
@@ -805,9 +854,7 @@ class SceneManager:
             if held["collision"] is not None:
                 entry["asset"]["collision"] = held["collision"]
             if name in self.looks:
-                entry["look"] = self._dressed(
-                    {"images": {}, "overlays": []}, self.looks[name]
-                )
+                entry["look"] = self._dressed({"images": {}, "overlays": []}, self.looks[name])
             if own is not None:
                 self._made(entry, own, materials, meshes)
             objects[name] = entry
@@ -851,9 +898,9 @@ class SceneManager:
 
     def _kept(self, data):
         """A picture that is in a model, as a file of its own."""
-        if self._cache is None:
-            self._cache = tempfile.mkdtemp(prefix="roadgen-scene-")
-        folder = os.path.join(os.path.abspath(os.fspath(self._cache)), "images")
+        if self.cache is None:
+            self.cache = tempfile.mkdtemp(prefix="roadgen-scene-")
+        folder = os.path.join(os.path.abspath(os.fspath(self.cache)), "images")
         os.makedirs(folder, exist_ok=True)
         digest = hashlib.sha256(data).hexdigest()
         kind = ".png" if data[:4] == b"\x89PNG" else ".jpg"
@@ -898,9 +945,7 @@ class SceneManager:
         if before is None and any(held["op"] != "CREATE_OBJECT" for held in patch.operations):
             # Where it was is not known, and it may have been in the view.
             return list(cameras)
-        floor = min(
-            (entry["bounds"][0][2] for entry in patch.state.objects.values()), default=0.0
-        )
+        floor = min((entry["bounds"][0][2] for entry in patch.state.objects.values()), default=0.0)
         shadow = _shadow(self.environment)
         out = []
         for camera in cameras:

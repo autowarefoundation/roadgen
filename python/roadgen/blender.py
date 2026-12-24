@@ -220,12 +220,21 @@ def import_map(road_map, clear=None, **settings):
     `update` keeps like the map from then on. The settings are
     `roadgen.scene.SceneManager`'s: `tile_size`, `environment`, `textures` and the rest.
 
+    In place of the map a `SceneManager` of it will do, which is then the scene's.
+
     What was in Blender stays there, unless it is what a Blender nobody has used starts
     with; `clear` says one or the other."""
     bpy = _bpy()
     if clear or (clear is None and _untouched(bpy)):
         _clear(bpy)
-    scene = Scene(bpy, _scene.SceneManager(road_map, **settings))
+    if isinstance(road_map, _scene.SceneManager):
+        if settings:
+            raise ValueError("a manager has its own settings: %s" % ", ".join(settings))
+        manager = road_map
+        manager.state = None
+    else:
+        manager = _scene.SceneManager(road_map, **settings)
+    scene = Scene(bpy, manager)
     scene.update()
     return scene
 
@@ -333,21 +342,23 @@ class Scene:
         state = patch.state
         doing = {
             "CREATE_OBJECT": self._create,
-            "DELETE_OBJECT": lambda name, _: self._delete(name),
             "UPDATE_MESH": self._remesh,
             "REPLACE_ASSET": self._create,
             "UPDATE_TRANSFORM": self._move,
             "UPDATE_SEMANTICS": self._relabel,
         }
+        self._delete(*patch.ids("DELETE_OBJECT"))
         for operation in patch.operations:
             kind, name = operation["op"], operation["id"]
+            if kind == "DELETE_OBJECT":
+                continue
             if kind == "UPDATE_ENVIRONMENT":
                 self._surround(_environment.Environment.from_dict(state.environment))
             elif operation.get("on") == "material":
                 self._material(state, name, again=True)
             elif kind in ("UPDATE_TEXTURE", "UPDATE_MATERIAL"):
                 self._wear(name, state)
-            elif kind != "DELETE_OBJECT" and self._object(name) is None:
+            elif self._object(name) is None:
                 self._create(name, state)
             else:
                 doing[kind](name, state)
@@ -435,20 +446,25 @@ class Scene:
         self._relabel(name, state)
         self._dress_asset(name, entry)
 
-    def _delete(self, name):
-        held = self._registry.pop(name, None)
-        if held is None:
-            return
+    def _delete(self, *names):
+        """Takes objects out, all at once: Blender looks at all it has for each time."""
         bpy = self.bpy
-        for key in held["children"] + [held["object"]]:
-            thing = bpy.data.objects.get(key)
-            if thing is None or thing.get("roadgen_id") != name:
+        things, dropped = [], []
+        for name in names:
+            held = self._registry.pop(name, None)
+            if held is None:
                 continue
-            data = thing.data
-            bpy.data.objects.remove(thing)
-            if data is not None and data.users == 0 and isinstance(data, bpy.types.Mesh):
-                bpy.data.meshes.remove(data)
-        self._drop_materials(held)
+            dropped.append(held)
+            for key in held["children"] + [held["object"]]:
+                thing = bpy.data.objects.get(key)
+                if thing is not None and thing.get("roadgen_id") == name:
+                    things.append(thing)
+        if things:
+            meshes = {t.data for t in things if isinstance(t.data, bpy.types.Mesh)}
+            bpy.data.batch_remove(things)
+            bpy.data.batch_remove([mesh for mesh in meshes if mesh.users == 0])
+        for held in dropped:
+            self._drop_materials(held)
 
     def _drop_materials(self, held):
         for key in held["materials"]:
@@ -596,10 +612,20 @@ class Scene:
         bpy = self.bpy
         made = {kind: set(getattr(bpy.data, kind)) for kind in ("meshes", "materials", "images")}
         parts = []
-        for thing in _import(bpy, asset["file"]):
-            for collection in list(thing.users_collection):
-                collection.objects.unlink(thing)
-            parts.append(thing)
+        # In a scene with nothing in it: an importer goes over all that is in the one
+        # it is run in, and has Blender work it out again.
+        aside = bpy.data.scenes.new("RoadGen Import")
+        try:
+            with bpy.context.temp_override(
+                scene=aside, view_layer=aside.view_layers[0], collection=aside.collection
+            ):
+                found = _import(bpy, asset["file"])
+            for thing in found:
+                for collection in list(thing.users_collection):
+                    collection.objects.unlink(thing)
+                parts.append(thing)
+        finally:
+            bpy.data.scenes.remove(aside)
         # Parents before what is under them.
         depth = {thing.name: 0 for thing in parts}
         for thing in parts:
@@ -712,7 +738,10 @@ class Scene:
         self._mix(tree, surface.inputs["Base Color"], node.outputs["Color"], share.outputs[0])
         if overlay["roughness"] is not None:
             self._mix(
-                tree, surface.inputs["Roughness"], [overlay["roughness"]] * 3 + [1.0], share.outputs[0]
+                tree,
+                surface.inputs["Roughness"],
+                [overlay["roughness"]] * 3 + [1.0],
+                share.outputs[0],
             )
 
     def _mix(self, tree, socket, other, share):
@@ -1305,9 +1334,7 @@ class Scene:
         depth = numpy.where(numpy.rint(numbers[..., 0]) == 0, numpy.inf, numbers[..., 2])
         left = numpy.exp(-environment.fog_density * depth)[..., None]
         color = numpy.array(environment.fog_color)
-        shown = numpy.where(
-            color <= 0.0031308, color * 12.92, 1.055 * color ** (1 / 2.4) - 0.055
-        )
+        shown = numpy.where(color <= 0.0031308, color * 12.92, 1.055 * color ** (1 / 2.4) - 0.055)
         mixed = pixels * left + numpy.clip(shown, 0.0, 1.0) * (1.0 - left)
         _write_png(path, numpy.rint(numpy.clip(mixed, 0.0, 1.0) * 255.0))
 
@@ -1495,12 +1522,19 @@ def _import(bpy, path):
     before = set(bpy.data.objects)
     kind = os.path.splitext(path)[1].lower()
     if kind in (".glb", ".gltf"):
-        bpy.ops.import_scene.gltf(filepath=path)
+        # Its importer tells every step of its work otherwise.
+        told, bpy.app.debug_value = bpy.app.debug_value, bpy.app.debug_value or 1
+        try:
+            bpy.ops.import_scene.gltf(filepath=path)
+        finally:
+            bpy.app.debug_value = told
     elif kind == ".obj":
         # As RoadGen reads one: z up already.
         bpy.ops.wm.obj_import(filepath=path, forward_axis="Y", up_axis="Z")
     elif kind == ".fbx":
         bpy.ops.import_scene.fbx(filepath=path)
+    elif kind in (".usd", ".usda", ".usdc", ".usdz"):
+        bpy.ops.wm.usd_import(filepath=path)
     elif kind == ".ply":
         bpy.ops.wm.ply_import(filepath=path, forward_axis="Y", up_axis="Z")
     elif kind == ".stl":
@@ -1552,9 +1586,9 @@ def model_asset(function, path, *arguments, **settings):
 
 
 def convert(source, target, blender=None):
-    """Turns a model Blender can open — `.blend`, `.fbx`, `.ply`, `.stl`, `.obj` — into
-    the `.glb` that `Map.add_asset` takes, in a Blender started for it. The pictures go
-    inside it. Returns `target`."""
+    """Turns a model Blender can open — `.blend`, `.fbx`, `.usd`, `.ply`, `.stl`,
+    `.obj` — into the `.glb` that `Map.add_asset` takes, in a Blender started for it. The
+    pictures go inside it. Returns `target`."""
     run(["convert", os.fspath(source), os.fspath(target)], blender=blender)
     return os.fspath(target)
 

@@ -42,13 +42,23 @@ def _read(path):
         return json.load(file)
 
 
+def _plain(camera):
+    return camera if isinstance(camera, dict) else camera.to_dict()
+
+
 class Project:
     """A folder with a map and all that its scene is made from."""
 
     def __init__(self, directory, manager, cameras=()):
         self.directory = os.path.abspath(os.fspath(directory))
         self.manager = manager
-        self.cameras = {camera.name: camera for camera in cameras}
+        self.cameras = {}
+        for camera in cameras:
+            self.set_camera(camera)
+
+    def set_camera(self, camera):
+        """Keeps a `Camera`, or a view `blender.bev_camera` made, by its name."""
+        self.cameras[camera["name"] if isinstance(camera, dict) else camera.name] = camera
 
     @property
     def map(self):
@@ -68,12 +78,16 @@ class Project:
             os.makedirs(self.path(name), exist_ok=True)
         before = self._saved_state()
         self._bring_assets()
-        settings = _with_files(self.manager.settings(), self._bring)
-        environment = settings.pop("environment")
-        environment = _with_files(environment, self._bring)
         # From here on it is the folder's own files that are looked at.
-        self.manager = self._manager(settings, environment, self.map)
-        state = self.manager.update().state
+        manager = self.manager
+        manager.cache = self.path("cache")
+        manager.looks = _with_files(manager.looks, self._bring)
+        manager.overlays = _with_files(manager.overlays, self._bring)
+        sky = _with_files(manager.environment.to_dict(), self._bring)
+        manager.environment = Environment.from_dict(sky)
+        state = manager.look()
+        settings = manager.settings()
+        del settings["environment"]
         kept = _with_files(settings, lambda file: _relative(file, self.directory))
         if kept["textures"] is not None:
             kept["textures"] = _relative(kept["textures"], self.directory)
@@ -89,7 +103,7 @@ class Project:
             },
         )
         state.write(self.directory)
-        _json(self.path("sensors.json"), [c.to_dict() for c in self.cameras.values()])
+        _json(self.path("sensors.json"), [_plain(c) for c in self.cameras.values()])
         copied = []
         for script in scripts:
             target = self.path("scripts", os.path.basename(os.fspath(script)))
@@ -129,18 +143,13 @@ class Project:
         if settings["textures"] is not None:
             settings["textures"] = absolute(settings["textures"])
         environment = _with_files(_read(at("environment.json")), absolute)
-        project = cls(directory, None)
-        project.manager = project._manager(settings, environment, road_map)
-        project.cameras = {
-            held["name"]: Camera.from_dict(held) for held in _read(at("sensors.json"))
-        }
-        return project
-
-    def _manager(self, settings, environment, road_map):
-        environment = Environment.from_dict(environment).to_dict()
-        return SceneManager.from_settings(
-            road_map, {**settings, "environment": environment}, cache=self.path("cache")
-        )
+        manager = SceneManager.from_settings(road_map, {**settings, "environment": environment})
+        manager.cache = os.path.join(directory, "cache")
+        cameras = [
+            camera if "metres_per_pixel" in camera else Camera.from_dict(camera)
+            for camera in _read(at("sensors.json"))
+        ]
+        return cls(directory, manager, cameras)
 
     def history(self):
         """Every time it was saved, the first first."""

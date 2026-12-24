@@ -58,11 +58,18 @@ def fingerprint():
     """Everything of Blender's that is somebody's to look at, by name."""
     out = {}
     for thing in bpy.data.objects:
-        held = [thing.name, tuple(tuple(row) for row in thing.matrix_world), thing.data and thing.data.name]
+        held = [
+            thing.name,
+            tuple(tuple(row) for row in thing.matrix_world),
+            thing.data and thing.data.name,
+        ]
         if thing.type == "MESH":
             co = numpy.empty(len(thing.data.vertices) * 3, "f4")
             thing.data.vertices.foreach_get("co", co)
-            held += [co.tobytes(), tuple(slot.material and slot.material.name for slot in thing.material_slots)]
+            held += [
+                co.tobytes(),
+                tuple(slot.material and slot.material.name for slot in thing.material_slots),
+            ]
         out[thing.get("roadgen_id", thing.name)] = out.get(
             thing.get("roadgen_id", thing.name), ()
         ) + tuple(held)
@@ -278,7 +285,13 @@ def test_a_cube_is_the_sky_all_round(scene, tmp_path):
     for name, color in colors.items():
         _write_png(tmp_path / "cube" / (name + ".png"), numpy.full((8, 8, 3), color))
     scene.set_environment(skybox=str(tmp_path / "cube"), sun=False, ambient_strength=0.0)
-    towards = {"px": (1, 0, 0.3), "nx": (-1, 0, 0.3), "py": (0, 1, 0.3), "ny": (0, -1, 0.3), "pz": (0.05, 0, 1)}
+    towards = {
+        "px": (1, 0, 0.3),
+        "nx": (-1, 0, 0.3),
+        "py": (0, 1, 0.3),
+        "ny": (0, -1, 0.3),
+        "pz": (0.05, 0, 1),
+    }
     cameras = [
         Camera(name, 16, 16, 60, pose=Transform.looking_at((50, 0, 50), [50 + x, y, 50 + z]))
         for name, (x, y, z) in towards.items()
@@ -301,4 +314,28 @@ def test_a_model_made_in_blender_is_an_asset(town, scene, tmp_path):
     blender.model_asset(post, tmp_path / "post.glb", 3.0)
     town.add_asset("post", tmp_path / "post.glb", position=(10, 10, 0))
     [mesh] = town.asset_meshes(["post"])
-    assert mesh.bounds[1][2] == pytest.approx(3.0) and math.isclose(mesh.bounds[0][2], 0, abs_tol=1e-6)
+    assert mesh.bounds[1][2] == pytest.approx(3.0) and math.isclose(
+        mesh.bounds[0][2], 0, abs_tol=1e-6
+    )
+
+
+@pytest.mark.parametrize("kind", ["fbx", "usda", "obj"])
+def test_what_blender_reads_is_made_a_glb(town, tmp_path, kind):
+    from roadgen.blender import _clear, _export, _import  # noqa: F401
+
+    _clear(bpy)
+    bpy.ops.mesh.primitive_cube_add(size=2.0, location=(0, 0, 1))
+    source = str(tmp_path / ("cube." + kind))
+    if kind == "fbx":
+        bpy.ops.export_scene.fbx(filepath=source)
+    elif kind == "obj":
+        bpy.ops.wm.obj_export(filepath=source, forward_axis="Y", up_axis="Z")
+    else:
+        bpy.ops.wm.usd_export(filepath=source)
+    blender.convert(source, tmp_path / "cube.glb")
+    town.add_asset("cube", tmp_path / "cube.glb", position=(10, 10, 0))
+    [mesh] = town.asset_meshes(["asset/cube"])
+    low, high = mesh.bounds
+    assert low == pytest.approx((9, 9, 0), abs=1e-5) and high == pytest.approx(
+        (11, 11, 2), abs=1e-5
+    )

@@ -50,7 +50,12 @@ def test_a_cloud_s_distance_is_the_distance():
     found = evaluate.cloud(m, points)
     assert found["count"] == len(points)
     assert found["max"] == pytest.approx(0.1, abs=1e-6)
-    assert found["within"] == {"0.02": 0.0, "0.05": 0.0, "0.1": pytest.approx(1.0, abs=1), "0.2": 1.0}
+    assert found["within"] == {
+        "0.02": 0.0,
+        "0.05": 0.0,
+        "0.1": pytest.approx(1.0, abs=1),
+        "0.2": 1.0,
+    }
     assert {held["element"] for held in found["worst"]} <= {LANE, "lane/main/1"}
     car = [(50, 0, 7.0)] * 10
     found = evaluate.cloud(m, numpy.vstack([points, car]), farthest=0.5)
@@ -282,4 +287,28 @@ def test_the_land_is_the_scan_s_and_not_the_road_s():
     assert len(thin) < len(grid) / 10
     assert min(abs(y) for x, y, _ in thin if 0 <= x <= 100) > 3.5
     m.set_ground_points(thin)
-    assert evaluate.elevation(m, [p for p in grid if abs(p[1]) > 12 and 0 < p[0] < 100])["p95"] < 0.15
+    assert (
+        evaluate.elevation(m, [p for p in grid if abs(p[1]) > 12 and 0 < p[0] < 100])["p95"] < 0.15
+    )
+
+
+@pytest.mark.parametrize("stated", [True, False])
+def test_a_pavement_is_as_high_in_a_junction_as_before_it(stated):
+    """Whether the map says how high it is or the generator does: a kerb up, once."""
+    lift = {"height": (0.15, 0.15)} if stated else {}
+    street = [
+        roadgen.Lane(3.5, "forward"),
+        roadgen.Lane(2.0, "forward", type_="sidewalk", **lift),
+        roadgen.Lane(3.5, "backward"),
+    ]
+    m = roadgen.Map(name="m")
+    crossing = m.add_junction("j")
+    west = m.add_road(start=(-60, 0, 5), end=(-15, 0, 5), lanes=street, name="west")
+    east = m.add_road(start=(15, 0, 5), end=(60, 0, 5), lanes=street, name="east")
+    m.connect(west, east, crossing)
+    surface = evaluate.Surface(m.meshes(classes=evaluate.GROUND))
+    places = [(x, -4.5, 5) for x in (-40, -16, -14, 0, 14, 16, 40)]
+    assert surface.measure(places)["height"] == pytest.approx([5.15] * len(places), abs=1e-6)
+    # And its kerb comes down to the road, with no gap under it.
+    for held in evaluate.scene(m)["seams"]["where"]:
+        assert abs(abs(held["position"][0]) - 60) < 0.1, held
