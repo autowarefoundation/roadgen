@@ -2344,6 +2344,29 @@ trade the town was exported under:
   has a shininess exponent and no roughness map. The files are in the package for a
   material rebuilt in the editor.
 
+## A real place, in Blender
+
+The generated scene can be handed to Python as meshes, joined with 3D models from
+elsewhere, kept open in Blender while the map is edited, rendered, and compared with a scan
+or a photograph:
+
+```python
+from roadgen import blender
+
+m.add_asset("shop", "shop.glb", position=(60, 16, 5), semantic_class="building",
+            attachment=roadgen.Attachment("foundation"))
+scene = blender.import_map(m, tile_size=100.0)       # needs `pip install bpy`
+scene.set_camera("front", intrinsics=K, extrinsics=pose, size=(1920, 1080))
+m.update_lane("lane/main/0", width=[(0, 3.5), (60, 4.2), (100, 3.5)])
+scene.update()                                       # only what that changed
+scene.render("renders/", passes=("rgb", "depth", "semantic"))
+```
+
+The roads stay RoadGen's and the map stays the one source of all of it: the Lanelet2 and
+the OpenDRIVE are of the same roads the picture is. Blender is optional and the core
+knows nothing of it. [`docs/digital-twin.md`](docs/digital-twin.md) is the guide, and
+[`examples/digital_twin.py`](examples/digital_twin.py) does all of it once.
+
 ## ClipGT
 
 ClipGT is the scene format NVIDIA's Cosmos world-scenario tooling reads: a directory
@@ -3201,8 +3224,9 @@ roadgen/
 │   ├── roadgen-trace/       the IR dump, trace files, and lookups across them
 │   ├── roadgen-viewer/      reading the exports back, and drawing them as SVG
 │   └── roadgen-python/      PyO3 bindings
-├── examples/                ClipGT/RDS-HQ and GPUDrive scenario files, and an IR importer
-│                            that knows only the Protocol Buffers schema
+├── examples/                ClipGT/RDS-HQ and GPUDrive scenario files, an IR importer
+│                            that knows only the Protocol Buffers schema, and a real
+│                            place rebuilt in Blender, with a benchmark of it
 ├── web/                     the demo page: roadgen in a browser, through Pyodide
 ├── python/roadgen/          the Python package
 ├── tests/

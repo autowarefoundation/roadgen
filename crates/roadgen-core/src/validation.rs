@@ -133,6 +133,7 @@ impl UnvalidatedMap {
         check_land_covers(&self.0, &mut issues);
         check_surface_features(&self.0, &mut issues);
         check_sites(&self.0, &mut issues);
+        issues.extend(asset_issues(&self.0));
         crate::structure::check(
             &self.0,
             config.position_tolerance.max(1e-2),
@@ -174,6 +175,25 @@ impl ValidatedMap {
     pub fn into_map(self) -> Map {
         self.0
     }
+
+    /// Takes a note of an asset, of evidence or of a line's paint, checking those and
+    /// nothing else: none has a say in whether the rest of a map holds together. The map
+    /// is as it was when it is refused.
+    pub fn note(&mut self, note: crate::asset::Note) -> Result<(), ValidationError> {
+        let map = &mut self.0;
+        let before = (
+            map.assets.clone(),
+            map.evidence.clone(),
+            map.marking_styles.clone(),
+        );
+        map.note(note);
+        let issues = asset_issues(map);
+        if issues.is_empty() {
+            return Ok(());
+        }
+        (map.assets, map.evidence, map.marking_styles) = before;
+        Err(ValidationError { issues })
+    }
 }
 
 impl Deref for ValidatedMap {
@@ -181,6 +201,13 @@ impl Deref for ValidatedMap {
     fn deref(&self) -> &Map {
         &self.0
     }
+}
+
+fn asset_issues(map: &Map) -> Vec<ValidationIssue> {
+    crate::asset::problems(map)
+        .into_iter()
+        .map(|(feature, detail)| ValidationIssue::ImplausibleFeature { feature, detail })
+        .collect()
 }
 
 /// Buildings are checked for what only becomes wrong once the pieces are put

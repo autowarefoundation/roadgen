@@ -1,0 +1,654 @@
+//! The map's 3D scene, handed to Python as numbers.
+//!
+//! What a `Mesh` holds is what `roadgen_carla::scene` built — the package's own
+//! triangles, standing where they stand — so a renderer, a point-to-surface distance
+//! and CARLA all read one surface. Its arrays come as little-endian `bytes`, which
+//! `numpy.frombuffer` and Blender's `foreach_set` take without a copy per number and
+//! which need nothing of Python but itself.
+
+use std::sync::Arc;
+
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict};
+
+use roadgen_carla::assets::{Model, ModelMaterial};
+use roadgen_carla::materials::MATERIALS;
+use roadgen_carla::measure::Measure;
+use roadgen_carla::{SceneAsset, SceneMesh, Surface, SurfaceConfig};
+use roadgen_core::geometry::Point3;
+use roadgen_core::semantics::SemanticClass;
+
+use crate::{value_error, PyMap};
+
+/// One mesh of the map's scene, in the map's own frame: metres, right-handed, `x`
+/// east, `y` north, `z` up, faces anticlockwise seen from outside.
+#[pyclass(name = "Mesh", module = "roadgen", frozen, skip_from_py_object)]
+pub struct PyMesh {
+    inner: Arc<SceneMesh>,
+    made: Made,
+}
+
+/// Where a mesh came from, and so what its materials are indices into.
+enum Made {
+    Generated,
+    /// An asset's own, and its model.
+    Asset(String, Arc<Model>),
+    /// What was made where an asset meets the ground, and what it is made of.
+    Join(String, ModelMaterial, Vec<String>),
+}
+
+/// A material a mesh has a slot for, wherever it came from.
+struct Look<'a> {
+    name: &'a str,
+    color: [f64; 3],
+    roughness: f64,
+    image: Option<&'a [u8]>,
+}
+
+fn bytes<const N: usize>(values: impl Iterator<Item = [u8; N]>) -> Vec<u8> {
+    values.flatten().collect()
+}
+
+#[pymethods]
+impl PyMesh {
+    /// The mesh's name, which is the one it has in the CARLA package.
+    #[getter]
+    fn name(&self) -> &str {
+        &self.inner.mesh.name
+    }
+
+    /// What the mesh is called from one state of the map to the next: made of what it
+    /// is and which element it draws, so that an edit elsewhere does not rename it.
+    #[getter]
+    fn id(&self) -> &str {
+        &self.inner.id
+    }
+
+    /// SHA-256, in hex, of all that is drawn of it: two meshes with one digest are
+    /// one shape.
+    #[getter]
+    fn digest(&self) -> String {
+        roadgen_carla::assets::hex(&self.inner.digest)
+    }
+
+    /// The low and the high corner of the box round it.
+    #[getter]
+    fn bounds(&self) -> ((f64, f64, f64), (f64, f64, f64)) {
+        let [[a, b, c], [d, e, f]] = self.inner.bounds;
+        ((a, b, c), (d, e, f))
+    }
+
+    /// The square of the plan it is the part of, counted in `tile_size`s east and
+    /// north of the origin, or `None` when the scene was not cut into them.
+    #[getter]
+    fn tile(&self) -> Option<(i32, i32)> {
+        self.inner.tile.map(|[x, y]| (x, y))
+    }
+
+    /// What the mesh is: `road`, `road_marking`, `sidewalk`, `curb`, `building`….
+    #[getter]
+    fn semantic_class(&self) -> &'static str {
+        self.inner.class.as_str()
+    }
+
+    /// The class's number in CARLA's semantic segmentation (`CityObjectLabel`).
+    #[getter]
+    fn semantic_id(&self) -> u8 {
+        self.inner.class.id()
+    }
+
+    /// The IDs of the IR elements the mesh draws, the most specific first. Empty for
+    /// the land round a map that states no terrain.
+    #[getter]
+    fn elements(&self) -> Vec<String> {
+        self.inner.mesh.elements.clone()
+    }
+
+    /// How the mesh came to be: `procedural`, generated from the map; `external`, an
+    /// asset's; or `join`, made where an asset meets the ground.
+    #[getter]
+    fn generation(&self) -> &'static str {
+        match self.made {
+            Made::Generated => "procedural",
+            Made::Asset(..) => "external",
+            Made::Join(..) => "join",
+        }
+    }
+
+    /// The ID of the asset the mesh is the model of, or was made for, or `None` for a
+    /// generated one.
+    #[getter]
+    fn asset(&self) -> Option<&str> {
+        match &self.made {
+            Made::Generated => None,
+            Made::Asset(id, _) | Made::Join(id, ..) => Some(id),
+        }
+    }
+
+    /// The `id`s of the generated meshes a join was worked out from: when one of them
+    /// changes, so may this. Empty for everything else.
+    #[getter]
+    fn grounds(&self) -> Vec<String> {
+        match &self.made {
+            Made::Join(_, _, grounds) => grounds.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    #[getter]
+    fn vertex_count(&self) -> usize {
+        self.inner.mesh.positions.len()
+    }
+
+    #[getter]
+    fn triangle_count(&self) -> usize {
+        self.inner.mesh.triangles.len()
+    }
+
+    /// The vertices, one `(x, y, z)` each.
+    #[getter]
+    fn vertices(&self) -> Vec<(f64, f64, f64)> {
+        let positions = &self.inner.mesh.positions;
+        positions.iter().map(|p| (p.x, p.y, p.z)).collect()
+    }
+
+    /// The triangles, as indices into `vertices`.
+    #[getter]
+    fn triangles(&self) -> Vec<(u32, u32, u32)> {
+        let triangles = &self.inner.mesh.triangles;
+        triangles.iter().map(|&[a, b, c]| (a, b, c)).collect()
+    }
+
+    /// A texture coordinate per vertex, in repeats of the material's texture.
+    #[getter]
+    fn uvs(&self) -> Vec<(f64, f64)> {
+        self.inner.mesh.uvs.iter().map(|&[u, v]| (u, v)).collect()
+    }
+
+    /// The materials the mesh has a slot for, in the order of its slots.
+    #[getter]
+    fn materials(&self) -> Vec<&str> {
+        self.looks().map(|look| look.name).collect()
+    }
+
+    /// What each of `materials` looks like: `(red, green, blue, roughness)`, the
+    /// colour linear and from 0 to 1.
+    #[getter]
+    fn material_colors(&self) -> Vec<(f64, f64, f64, f64)> {
+        self.looks()
+            .map(|look| {
+                let [r, g, b] = look.color;
+                (r, g, b, look.roughness)
+            })
+            .collect()
+    }
+
+    /// The picture of each of `materials` that an asset brings, as the bytes of a PNG
+    /// or a JPEG; `None` for one that has none.
+    fn material_images<'py>(&self, py: Python<'py>) -> Vec<Option<Bound<'py, PyBytes>>> {
+        self.looks()
+            .map(|look| look.image.map(|bytes| PyBytes::new(py, bytes)))
+            .collect()
+    }
+
+    /// The mesh as numpy arrays by name: `vertices`, `normals`, `uvs`, `triangles`, and
+    /// `materials` and `elements`, one index for each triangle. Needs numpy.
+    fn arrays<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let from = py.import("numpy")?.getattr("frombuffer")?;
+        let out = PyDict::new(py);
+        for (name, bytes, kind, width) in [
+            ("vertices", self.vertex_bytes(py), "<f8", 3),
+            ("normals", self.normal_bytes(py), "<f8", 3),
+            ("uvs", self.uv_bytes(py), "<f8", 2),
+            ("triangles", self.triangle_bytes(py), "<u4", 3),
+            ("materials", self.material_bytes(py), "<i4", 1),
+            ("elements", self.element_bytes(py), "<i4", 1),
+        ] {
+            let mut array = from.call1((bytes, kind))?;
+            if width > 1 {
+                array = array.call_method1("reshape", (-1, width))?;
+            }
+            out.set_item(name, array)?;
+        }
+        Ok(out)
+    }
+
+    /// Which of `materials` each triangle takes.
+    #[getter]
+    fn material_indices(&self) -> Vec<usize> {
+        self.inner.mesh.slots.clone()
+    }
+
+    /// Which of `elements` each triangle belongs to, or -1.
+    #[getter]
+    fn element_indices(&self) -> Vec<i32> {
+        self.owners().collect()
+    }
+
+    /// `vertices` as little-endian float64, three to a vertex.
+    fn vertex_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        let positions = &self.inner.mesh.positions;
+        let values = positions.iter().flat_map(|p| p.as_array());
+        PyBytes::new(py, &bytes(values.map(f64::to_le_bytes)))
+    }
+
+    /// A unit normal per vertex, as little-endian float64: smooth across a road, as
+    /// the package has them.
+    fn normal_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        let normals = self.inner.mesh.normals();
+        let values = normals.iter().flat_map(|n| [n.x, n.y, n.z]);
+        PyBytes::new(py, &bytes(values.map(f64::to_le_bytes)))
+    }
+
+    /// `uvs` as little-endian float64, two to a vertex.
+    fn uv_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        let values = self.inner.mesh.uvs.iter().flatten();
+        PyBytes::new(py, &bytes(values.map(|value| value.to_le_bytes())))
+    }
+
+    /// `triangles` as little-endian uint32, three to a triangle.
+    fn triangle_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        let values = self.inner.mesh.triangles.iter().flatten();
+        PyBytes::new(py, &bytes(values.map(|value| value.to_le_bytes())))
+    }
+
+    /// `material_indices` as little-endian int32.
+    fn material_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        let values = self.inner.mesh.slots.iter();
+        PyBytes::new(py, &bytes(values.map(|&slot| (slot as i32).to_le_bytes())))
+    }
+
+    /// `element_indices` as little-endian int32.
+    fn element_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &bytes(self.owners().map(i32::to_le_bytes)))
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Mesh(name={:?}, semantic_class={:?}, vertices={}, triangles={}, elements={:?})",
+            self.inner.mesh.name,
+            self.semantic_class(),
+            self.vertex_count(),
+            self.triangle_count(),
+            self.inner.mesh.elements
+        )
+    }
+}
+
+impl PyMesh {
+    fn generated(inner: Arc<SceneMesh>) -> PyMesh {
+        PyMesh {
+            inner,
+            made: Made::Generated,
+        }
+    }
+
+    /// The asset's own mesh and the one that joins it to the ground, if there is one.
+    pub(crate) fn of_asset(entry: SceneAsset) -> impl Iterator<Item = PyMesh> {
+        let id = entry.asset.id.to_string();
+        let class = entry.asset.class;
+        let own = SceneMesh::new(entry.mesh(), class, id.clone());
+        let join = entry.join.map(|join| {
+            let name = join.mesh.name.clone();
+            PyMesh {
+                inner: Arc::new(SceneMesh::new(join.mesh, class, name)),
+                made: Made::Join(id.clone(), join.paint, entry.contact.grounds),
+            }
+        });
+        let own = PyMesh {
+            inner: Arc::new(own),
+            made: Made::Asset(id, entry.model),
+        };
+        std::iter::once(own).chain(join)
+    }
+
+    fn looks(&self) -> impl Iterator<Item = Look<'_>> {
+        fn own<'a>(material: &'a ModelMaterial, model: Option<&'a Model>) -> Look<'a> {
+            let image = material.image.zip(model);
+            Look {
+                name: &material.name,
+                color: material.color,
+                roughness: material.roughness,
+                image: image.and_then(|(at, model)| Some(&model.images.get(at)?.bytes[..])),
+            }
+        }
+        let materials = self.inner.mesh.materials.iter();
+        materials.map(|&index| match &self.made {
+            Made::Asset(_, model) => own(&model.materials[index], Some(model)),
+            Made::Join(_, paint, _) => own(paint, None),
+            Made::Generated => {
+                let material = &MATERIALS[index];
+                Look {
+                    name: material.name,
+                    color: material.color,
+                    roughness: material.roughness,
+                    image: None,
+                }
+            }
+        })
+    }
+
+    fn owners(&self) -> impl Iterator<Item = i32> + '_ {
+        let owners = self.inner.mesh.owners.iter();
+        owners.map(|owner| owner.map_or(-1, |index| index as i32))
+    }
+}
+
+/// What the map generates, kept until something it is generated from changes.
+pub(crate) struct KeptScene {
+    /// The settings it was generated with, in words.
+    key: String,
+    pub(crate) surface: Surface,
+}
+
+impl PyMap {
+    /// Generates the scene's surface, unless the one that is kept is it.
+    pub(crate) fn ensure_surface(
+        &mut self,
+        py: Python<'_>,
+        config: &roadgen_carla::PackageConfig,
+        tile: Option<f64>,
+    ) {
+        let key = format!(
+            "{} {:?} {:?} {:?} {tile:?}",
+            config.map, config.buildings, config.furniture, config.surfaces
+        );
+        if self.scene.as_ref().is_some_and(|kept| kept.key == key) {
+            return;
+        }
+        let map = self.built.as_ref().expect("built before its scene is");
+        let surface = py.detach(|| Surface::build(map, config, tile));
+        self.scene = Some(KeptScene { key, surface });
+    }
+}
+
+/// Every setting of a surface, by the name Python gives it.
+type Setting = (&'static str, fn(&mut SurfaceConfig) -> &mut f64);
+/// The one that is yes or no: what `fix_ground` sets.
+const FIXED: &str = "ground_fixed";
+const SETTINGS: [Setting; 13] = [
+    ("kerb_height", |c| &mut c.kerb_height),
+    ("gutter_width", |c| &mut c.gutter_width),
+    ("marking_width", |c| &mut c.marking_width),
+    ("marking_rise", |c| &mut c.marking_rise),
+    ("dash_on", |c| &mut c.dash_on),
+    ("dash_off", |c| &mut c.dash_off),
+    ("crosswalk_bar", |c| &mut c.crosswalk_bar),
+    ("crosswalk_gap", |c| &mut c.crosswalk_gap),
+    ("stop_line_depth", |c| &mut c.stop_line_depth),
+    ("verge_width", |c| &mut c.verge_width),
+    ("ground_extent", |c| &mut c.ground_extent),
+    ("ground_cell", |c| &mut c.ground_cell),
+    ("relief_cell", |c| &mut c.relief_cell),
+];
+
+#[pymethods]
+impl PyMap {
+    /// The meshes of the map's 3D scene, in the map's own frame.
+    ///
+    /// The same triangles `export_carla` writes, by the same generator: the roads,
+    /// their paint, pavements, kerbs and gutters, the land, water, bridges, tunnels
+    /// and barriers, the town, and the lights and signs where they stand. `name`,
+    /// `buildings` and `furniture` mean what they mean to `export_carla`; the
+    /// surface's own settings are `set_surface`'s. An element an asset replaces is
+    /// not here; with `assets`, what is drawn instead is, which is `asset_meshes`'.
+    ///
+    /// Only some of them, if asked: those that draw any of `elements`, are of one of
+    /// `classes`, and touch `region`, `(west, south, east, north)` in metres.
+    ///
+    /// `tile_size` cuts the scene into squares of the plan that many metres across,
+    /// each triangle whole and in one of them, so that an edit changes the meshes of
+    /// the squares it is in and no others.
+    ///
+    /// What is generated is kept until the map is edited: asking again, or after
+    /// nothing but assets changed, generates nothing.
+    #[pyo3(signature = (
+        name = None,
+        buildings = None,
+        furniture = None,
+        elements = None,
+        classes = None,
+        region = None,
+        tile_size = None,
+        assets = false,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn meshes(
+        &mut self,
+        py: Python<'_>,
+        name: Option<&str>,
+        buildings: Option<&str>,
+        furniture: Option<bool>,
+        elements: Option<Vec<String>>,
+        classes: Option<Vec<String>>,
+        region: Option<(f64, f64, f64, f64)>,
+        tile_size: Option<f64>,
+        assets: bool,
+    ) -> PyResult<Vec<PyMesh>> {
+        if tile_size.is_some_and(|size| !(size.is_finite() && size >= 1.0)) {
+            return Err(PyValueError::new_err("a tile is a metre across at least"));
+        }
+        let classes = classes
+            .into_iter()
+            .flatten()
+            .map(|class| {
+                SemanticClass::parse(&class)
+                    .ok_or_else(|| PyValueError::new_err(format!("{class:?} is no semantic class")))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let config = self.carla_config(name, None, buildings, None, None, None, None, furniture)?;
+        self.ensure_surface(py, &config, tile_size);
+        let map = self.built.as_ref().expect("just built");
+        let surface = &self.scene.as_ref().expect("just generated").surface;
+        // Nothing of a model shows in what is generated but where the ground is cut for
+        // it, so a map with none that has it cut is drawn without reading any.
+        let cut =
+            |asset: &roadgen_core::Asset| asset.attachment.as_ref().is_some_and(|held| held.cut);
+        let standing = match assets || map.assets.iter().any(cut) {
+            true => surface
+                .stand(map, &config, &mut self.shelf, false)
+                .map_err(value_error)?,
+            false => Vec::new(),
+        };
+        let mut meshes: Vec<PyMesh> = surface
+            .drawn(map, &standing)
+            .into_iter()
+            .map(PyMesh::generated)
+            .collect();
+        if assets {
+            meshes.extend(standing.into_iter().flat_map(PyMesh::of_asset));
+        }
+        meshes.retain(|mesh| {
+            let inner = &mesh.inner;
+            let [low, high] = inner.bounds;
+            (classes.is_empty() || classes.contains(&inner.class))
+                && elements.as_ref().is_none_or(|wanted| {
+                    inner.mesh.elements.iter().any(|held| wanted.contains(held))
+                })
+                && region.is_none_or(|(west, south, east, north)| {
+                    low[0] <= east && high[0] >= west && low[1] <= north && high[1] >= south
+                })
+        });
+        Ok(meshes)
+    }
+
+    /// A number that changes when what is generated may have: when the map is edited or
+    /// its surface settings are, and not when nothing but assets is.
+    #[getter]
+    fn surface_revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Sets how the roads' surface is built, in metres, for every export that builds
+    /// one — `meshes`, `export_carla`, `export_pointcloud_map` — from here on. An
+    /// argument those take themselves still overrides it.
+    ///
+    /// `kerb_height`, `gutter_width`; `marking_width`, `marking_rise`, and `dash_on`
+    /// and `dash_off`, a broken line's paint and the gap after it; `crosswalk_bar`
+    /// and `crosswalk_gap`; `stop_line_depth`; `verge_width`, `ground_extent` and
+    /// `ground_cell`, the land round the roads; `relief_cell`, how fine a surface
+    /// feature is drawn; and `ground_fixed`, which is `fix_ground`'s. A name that is none of these is refused.
+    #[pyo3(signature = (**settings))]
+    fn set_surface(&mut self, settings: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
+        let mut config = self.surface;
+        for (key, value) in settings.into_iter().flatten() {
+            let key: String = key.extract()?;
+            if key == FIXED {
+                config.ground_fixed = value.extract()?;
+                continue;
+            }
+            let value: f64 = value.extract()?;
+            let Some((_, field)) = SETTINGS.iter().find(|(name, _)| *name == key) else {
+                let known: Vec<&str> = SETTINGS.iter().map(|(name, _)| *name).collect();
+                return Err(PyValueError::new_err(format!(
+                    "a surface has no setting {key:?}: it has {}",
+                    known.join(", ")
+                )));
+            };
+            // The cells are divided by, and nothing here is a length below zero.
+            let least = if key.ends_with("_cell") { 1e-3 } else { 0.0 };
+            if !value.is_finite() || value < least {
+                return Err(PyValueError::new_err(format!(
+                    "{key} is a length in metres of at least {least}, not {value}"
+                )));
+            }
+            *field(&mut config) = value;
+        }
+        // The land is the map's own, and the rest only how it is drawn.
+        let moved = config.ground_fixed != self.surface.ground_fixed;
+        self.surface = config;
+        if moved {
+            self.invalidate();
+        } else {
+            self.revision += 1;
+            self.scene = None;
+        }
+        Ok(())
+    }
+
+    /// How the roads' surface is built: every setting `set_surface` takes, as it is.
+    fn surface<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let mut config = self.surface;
+        let out = PyDict::new(py);
+        for (name, field) in &SETTINGS {
+            out.set_item(name, *field(&mut config))?;
+        }
+        out.set_item(FIXED, config.ground_fixed)?;
+        Ok(out)
+    }
+}
+
+/// Every material a mesh may name: its colour in linear RGB, its roughness, and the
+/// scanned texture it stands for, if any, with the metres one repeat of it covers.
+#[pyfunction]
+pub fn mesh_materials(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    let out = PyDict::new(py);
+    for material in MATERIALS {
+        let entry = PyDict::new(py);
+        let [r, g, b] = material.color;
+        entry.set_item("color", (r, g, b))?;
+        entry.set_item("roughness", material.roughness)?;
+        entry.set_item("texture_scale", material.texture.map(|t| t.scale))?;
+        let textures = PyDict::new(py);
+        if let Some(texture) = material.texture {
+            for &map in texture.maps {
+                textures.set_item(map.api_key(), texture.file_name(map))?;
+            }
+        }
+        entry.set_item("textures", textures)?;
+        out.set_item(material.name, entry)?;
+    }
+    Ok(out)
+}
+
+/// Every semantic class and its number in CARLA's segmentation, which rendered masks
+/// use too.
+#[pyfunction]
+pub fn semantic_classes(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    let out = PyDict::new(py);
+    for class in SemanticClass::ALL {
+        out.set_item(class.as_str(), class.id())?;
+    }
+    Ok(out)
+}
+
+/// How far points are from a surface, `(distances, triangles, heights, under)`.
+///
+/// `vertices` and `points` are little-endian float64 triples and `triangles` uint32 ones,
+/// as `Mesh` has them. `distances` are float64 to the nearest point of the surface, and
+/// `triangles` int32, the one it is in. `heights` are float64: how high the surface is at
+/// each point's own place in plan, nan where there is none, and `under`, int32, the
+/// triangle that has it. Every distance is infinite and triangle -1 if there are none.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+pub fn measure<'py>(
+    py: Python<'py>,
+    vertices: &[u8],
+    triangles: &[u8],
+    points: &[u8],
+) -> PyResult<(
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+)> {
+    let read = |data: &[u8], what: &str| -> PyResult<Vec<Point3>> {
+        if data.len() % 24 != 0 {
+            return Err(PyValueError::new_err(format!(
+                "{what} are three float64 each"
+            )));
+        }
+        let numbers: Vec<f64> = data
+            .chunks_exact(8)
+            .map(|held| f64::from_le_bytes(held.try_into().expect("eight bytes")))
+            .collect();
+        if numbers.iter().any(|number| !number.is_finite()) {
+            return Err(PyValueError::new_err(format!(
+                "{what} have to be finite numbers"
+            )));
+        }
+        Ok(numbers
+            .chunks_exact(3)
+            .map(|at| Point3::new(at[0], at[1], at[2]))
+            .collect())
+    };
+    let positions = read(vertices, "vertices")?;
+    let points = read(points, "points")?;
+    let corners: Vec<u32> = triangles
+        .chunks_exact(4)
+        .map(|held| u32::from_le_bytes(held.try_into().expect("four bytes")))
+        .collect();
+    if triangles.len() % 12 != 0 || corners.iter().any(|&c| c as usize >= positions.len()) {
+        return Err(PyValueError::new_err(
+            "triangles are three uint32 each, and each the place of a vertex",
+        ));
+    }
+    let corners: Vec<[u32; 3]> = corners
+        .chunks_exact(3)
+        .map(|t| [t[0], t[1], t[2]])
+        .collect();
+    let (mut far, mut nearest) = (Vec::new(), Vec::new());
+    let (mut heights, mut under) = (Vec::new(), Vec::new());
+    py.detach(|| {
+        let surface = Measure::new(&positions, &corners);
+        for &point in &points {
+            let (distance, triangle) = surface
+                .nearest(point)
+                .map_or((f64::INFINITY, -1), |n| (n.distance, n.triangle as i32));
+            far.extend(distance.to_le_bytes());
+            nearest.extend(triangle.to_le_bytes());
+            let (height, triangle) = surface
+                .height(point)
+                .map_or((f64::NAN, -1), |(height, n)| (height, n as i32));
+            heights.extend(height.to_le_bytes());
+            under.extend(triangle.to_le_bytes());
+        }
+    });
+    Ok((
+        PyBytes::new(py, &far),
+        PyBytes::new(py, &nearest),
+        PyBytes::new(py, &heights),
+        PyBytes::new(py, &under),
+    ))
+}

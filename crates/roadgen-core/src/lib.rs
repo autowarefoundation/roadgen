@@ -57,6 +57,7 @@
 //! a GDF-conformant implementation.
 
 pub mod arena;
+pub mod asset;
 pub mod builder;
 pub mod buildings;
 pub mod error;
@@ -76,6 +77,9 @@ pub mod units;
 pub mod validation;
 
 pub use arena::Arena;
+pub use asset::{
+    Asset, AssetMode, Evidence, EvidenceKind, Generation, MarkingStyle, Note, Placement,
+};
 pub use builder::{CrossSectionSpec, LaneRef, LaneSpec, MapBuilder, RoadSpec};
 pub use buildings::{Building, BuildingPart, Face, Footprint, Frontage, Roof, RoofShape, Solid};
 pub use error::{BuildError, GeometryError, QuantityError, ValidationError, ValidationIssue};
@@ -84,9 +88,9 @@ pub use geometry::{
     Polyline3, SamplingConfig, Taper, Vector3, VerticalProfile, WidthProfile,
 };
 pub use id::{
-    BuildingId, BuildingPartId, ConnectionId, GradeSeparationId, InterchangeId, JunctionId,
-    LandCoverId, LaneId, ObjectId, RoadId, SiteId, StructureId, SurfaceFeatureId, TinBreaklineId,
-    TinSurfaceId,
+    AssetId, BuildingId, BuildingPartId, ConnectionId, GradeSeparationId, InterchangeId,
+    JunctionId, LandCoverId, LaneId, ObjectId, RoadId, SiteId, StructureId, SurfaceFeatureId,
+    TinBreaklineId, TinSurfaceId,
 };
 pub use land_cover::LandCover;
 pub use map::{
@@ -96,7 +100,7 @@ pub use map::{
 pub use semantics::{
     BoundaryMarking, FormOfWay, LaneType, LightArrow, LightBulb, LightColor, LightHead, MapObject,
     MapObjectKind, MarkingColor, ObjectGeometry, PavedSurface, Pavement, PavementProfile,
-    RoadMarking, RoadType, TrafficRule, UnpavedSurface,
+    RoadMarking, RoadType, SemanticClass, TrafficRule, UnpavedSurface,
 };
 pub use site::Site;
 pub use structure::{

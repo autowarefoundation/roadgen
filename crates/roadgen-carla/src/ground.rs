@@ -54,6 +54,15 @@ pub fn with_reference_lines(map: &Map, mut samples: Vec<Point3>) -> Vec<Point3> 
     samples
 }
 
+/// Where a grid of `cell` metres begins that has to reach down to `low`: there, or when
+/// it is `fixed`, at the whole cell from the origin before it.
+pub(crate) fn grid_start(low: f64, cell: f64, fixed: bool) -> f64 {
+    match fixed {
+        true => (low / cell).floor() * cell,
+        false => low,
+    }
+}
+
 /// The ground as a height field: a grid of heights, read between its vertices.
 pub struct Field {
     x0: f64,
@@ -105,11 +114,13 @@ impl Field {
             &buildings,
             config.ground_extent + config.verge_width,
             config.ground_cell,
+            config.ground_fixed,
         )
     }
 
     /// The field under `samples` — points of the roads a vehicle drives on — over
-    /// their extent and `extent`'s, plus `margin` all round, in `cell`-metre cells.
+    /// their extent and `extent`'s, plus `margin` all round, in `cell`-metre cells, `fixed`
+    /// where the origin has them ([`SurfaceConfig::ground_fixed`]) or not.
     /// Shared by the export, which samples the surface it built, and by an
     /// environment's land, which samples the lanes.
     pub fn from_samples(
@@ -117,6 +128,7 @@ impl Field {
         extent: &[Point3],
         margin: f64,
         cell: f64,
+        fixed: bool,
     ) -> Option<Field> {
         if samples.is_empty() || cell <= 0.0 {
             return None;
@@ -131,8 +143,8 @@ impl Field {
         };
         samples.iter().for_each(&mut widen);
         extent.iter().for_each(&mut widen);
-        let x0 = min[0] - margin;
-        let y0 = min[1] - margin;
+        let x0 = grid_start(min[0] - margin, cell, fixed);
+        let y0 = grid_start(min[1] - margin, cell, fixed);
         let columns = ((max[0] + margin - x0) / cell).ceil().max(1.0) as usize;
         let rows = ((max[1] + margin - y0) / cell).ceil().max(1.0) as usize;
         let stride = columns + 1;

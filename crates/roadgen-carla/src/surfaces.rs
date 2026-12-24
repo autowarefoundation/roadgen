@@ -102,10 +102,19 @@ pub struct SurfaceConfig {
     pub ground_extent: f64,
     /// How far apart the land's vertices are past the verges.
     pub ground_cell: f64,
+    /// Whether the ground's grid is at whole cells from the origin, rather than from the
+    /// corner of whatever is on the map: an edit that widens the map then moves none of
+    /// the ground that was there.
+    pub ground_fixed: bool,
     /// How far apart the road surface's vertices are where a surface feature
     /// displaces it, along the road and across it, at most: a feature finer than
     /// this is sampled at its own resolution instead.
     pub relief_cell: f64,
+    /// A zebra crossing's bar, across the road, and then the gap after it.
+    pub crosswalk_bar: f64,
+    pub crosswalk_gap: f64,
+    /// How deep a stop line is painted, along the road.
+    pub stop_line_depth: f64,
 }
 
 impl Default for SurfaceConfig {
@@ -124,7 +133,11 @@ impl Default for SurfaceConfig {
             // past the last road keeps every return it makes on something.
             ground_extent: 150.0,
             ground_cell: 10.0,
+            ground_fixed: false,
             relief_cell: 0.1,
+            crosswalk_bar: crate::crosswalks::BAR,
+            crosswalk_gap: crate::crosswalks::GAP,
+            stop_line_depth: crate::crosswalks::STOP_LINE_DEPTH,
         }
     }
 }
@@ -196,8 +209,12 @@ pub fn build(map: &Map, map_name: &str, config: &SurfaceConfig) -> Vec<Mesh> {
             let extra = layout.relief_rungs(map, road, &within);
             let refined = refine(&within, &extra, &layout);
             let surface: &[Cross] = refined.as_deref().unwrap_or(&within);
+            let first = meshes.len();
             layout.surfaces(surface, map_name, &mut ordinal, &mut meshes);
-            layout.markings(surface, map_name, config, &mut ordinal, &mut meshes);
+            layout.markings(map, surface, map_name, config, &mut ordinal, &mut meshes);
+            for mesh in &mut meshes[first..] {
+                mesh.also(&road.id);
+            }
             // The land meets the road only where the road is on the ground: a
             // stretch on a bridge has the land under it, one in a tunnel the land
             // over it, and neither has a verge.
@@ -225,7 +242,15 @@ pub fn build(map: &Map, map_name: &str, config: &SurfaceConfig) -> Vec<Mesh> {
     };
     land.bores(crate::structures::bores(map));
     land.decks(crate::structures::decks(map));
-    if let Some(terrain) = land.mesh(ground.as_ref(), verge, map_name, &mut ordinal) {
+    if let Some(mut terrain) = land.mesh(ground.as_ref(), verge, map_name, &mut ordinal) {
+        // One mesh over every surface the map states, so it is the first's only
+        // where there is no other.
+        if let [surface] = map.tin_surfaces.iter().collect::<Vec<_>>()[..] {
+            terrain.belongs_to(&surface.id);
+        }
+        for surface in map.tin_surfaces.iter() {
+            terrain.also(&surface.id);
+        }
         meshes.push(terrain);
     }
     meshes.extend(crate::water::meshes(map, map_name, &mut ordinal));
@@ -781,6 +806,7 @@ impl<'a> Layout<'a> {
             // Both gutters come out of one lane, so a lane narrow enough for either to
             // be clamped has to be checked against their sum rather than against each.
             let (inner_gutter, outer_gutter) = share(inner_gutter, outer_gutter);
+            let first = out.len();
 
             if inner_gutter > 0.0 {
                 self.band(
@@ -860,6 +886,11 @@ impl<'a> Layout<'a> {
                     ordinals,
                     out,
                 );
+            }
+            // Everything the lane is surfaced with, its kerb included, is the
+            // lane's.
+            for mesh in &mut out[first..] {
+                mesh.belongs_to(&lane.id);
             }
         }
     }
@@ -1086,6 +1117,7 @@ impl<'a> Layout<'a> {
     /// same mesh.
     fn markings(
         &self,
+        map: &Map,
         rungs: &[Cross],
         map_name: &str,
         config: &SurfaceConfig,
@@ -1105,6 +1137,26 @@ impl<'a> Layout<'a> {
                 Some(lane) => lane.left_marking,
                 None => self.lanes[cut - 1].right_marking,
             };
+            mesh.begin(&self.lanes[cut.min(self.lanes.len() - 1)].id);
+            // The line's own style, from whichever lane beside it has one.
+            let style = self
+                .lanes
+                .get(cut)
+                .and_then(|lane| map.marking_style(&lane.id, LateralSide::Left))
+                .or_else(|| {
+                    let lane = self.lanes[cut.checked_sub(1)?];
+                    map.marking_style(&lane.id, LateralSide::Right)
+                });
+            let mut config = *config;
+            let mut aside = 0.0;
+            let mut phase = None;
+            if let Some(style) = style {
+                config.marking_width = style.width.unwrap_or(config.marking_width);
+                (config.dash_on, config.dash_off) =
+                    style.dash.unwrap_or((config.dash_on, config.dash_off));
+                aside = style.offset;
+                phase = style.phase;
+            }
             let lines: &[f64] = match boundary.marking {
                 RoadMarking::None | RoadMarking::Curbstone => continue,
                 RoadMarking::Solid | RoadMarking::Broken => &[0.0],
@@ -1118,7 +1170,7 @@ impl<'a> Layout<'a> {
                 MarkingColor::Yellow => materials::MARKING_YELLOW,
             });
             for (index, side) in lines.iter().enumerate() {
-                let shift = side * config.marking_width;
+                let shift = side * config.marking_width + aside;
                 // On the surface the line is painted on: the higher of the two lanes
                 // either side of it, as the IR lifts them, at each station.
                 let lift = |station: f64| {
@@ -1137,7 +1189,7 @@ impl<'a> Layout<'a> {
                     RoadMarking::SolidBroken => index == 1,
                     _ => false,
                 };
-                paint(&mut mesh, &rail, config, broken, slot);
+                paint(&mut mesh, &rail, &config, broken, phase, slot);
             }
         }
         out.push(mesh);
@@ -1221,23 +1273,29 @@ impl<'a> Layout<'a> {
                 // rail on the outside of the face.
                 let lift = move |station: f64| edge_rise(side, station);
                 let ground = |_: f64| 0.0;
-                let (first, second): (Lift, Lift) = if side == 0 {
+                let (one, other): (Lift, Lift) = if side == 0 {
                     (Box::new(ground), Box::new(lift))
                 } else {
                     (Box::new(lift), Box::new(ground))
                 };
+                let already = out.len();
                 self.band(
                     rungs,
                     move |cuts| cuts[cut],
                     move |cuts| cuts[cut],
-                    first,
-                    second,
+                    one,
+                    other,
                     Role::Curb,
                     materials::CURB,
                     map_name,
                     ordinals,
                     out,
                 );
+                let lane = self.lanes[if side == 0 { first } else { last }];
+                for mesh in &mut out[already..] {
+                    mesh.belongs_to(&lane.id);
+                    mesh.also(&lane.road);
+                }
             }
             crate::terrain::Flank { rail, toe }
         });
@@ -1359,6 +1417,8 @@ fn puddles(map: &Map, map_name: &str, ordinals: &mut Ordinals) -> Vec<Mesh> {
             materials::STILL_WATER,
         );
         mesh.sheet(&positions, &triangles, 0);
+        mesh.belongs_to(&feature.id);
+        mesh.also(&feature.road);
         out.push(mesh);
     }
     out
@@ -1391,6 +1451,7 @@ fn paint(
     rail: &[(Point3, Vector3)],
     config: &SurfaceConfig,
     broken: bool,
+    phase: Option<f64>,
     slot: usize,
 ) {
     let half = config.marking_width / 2.0;
@@ -1411,7 +1472,7 @@ fn paint(
         mesh.strip(&left, &right, slot);
         return;
     }
-    for span in dashes(rail, config.dash_on, config.dash_off) {
+    for span in dashes(rail, config.dash_on, config.dash_off, phase) {
         let (left, right) = widen(&span);
         mesh.strip(&left, &right, slot);
     }
@@ -1423,8 +1484,14 @@ fn paint(
 /// wherever the curve sampler put them and a dash that started at one would be a dash
 /// whose length depended on the road's curvature. Both the position and the lateral
 /// direction are interpolated at a cut, so a dash ending mid-curve still has a width
-/// perpendicular to the line it is part of.
-fn dashes(rail: &[(Point3, Vector3)], on: f64, off: f64) -> Vec<Vec<(Point3, Vector3)>> {
+/// perpendicular to the line it is part of. `phase` is where a dash begins, metres
+/// along the line.
+fn dashes(
+    rail: &[(Point3, Vector3)],
+    on: f64,
+    off: f64,
+    phase: Option<f64>,
+) -> Vec<Vec<(Point3, Vector3)>> {
     let pitch = on + off;
     if rail.len() < 2 || on <= 0.0 || pitch <= 0.0 {
         return Vec::new();
@@ -1469,12 +1536,18 @@ fn dashes(rail: &[(Point3, Vector3)], on: f64, off: f64) -> Vec<Vec<(Point3, Vec
     // end begins with a stub of paint.
     let count = (total / pitch).floor().max(1.0);
     let start = (total - (count * pitch - off)).max(0.0) / 2.0;
-    let mut from = start;
+    // From a stated phase, the dash the line begins in or before.
+    let mut from = phase.map_or(start, |phase| phase.rem_euclid(pitch) - pitch);
     while from < total - 1e-9 {
         let to = (from + on).min(total);
-        let mut span = vec![at(from)];
+        if to <= 1e-9 {
+            from += pitch;
+            continue;
+        }
+        let begin = from.max(0.0);
+        let mut span = vec![at(begin)];
         for (index, &length) in lengths.iter().enumerate() {
-            if length > from + 1e-9 && length < to - 1e-9 {
+            if length > begin + 1e-9 && length < to - 1e-9 {
                 span.push(rail[index]);
             }
         }
@@ -1497,12 +1570,19 @@ fn dashes(rail: &[(Point3, Vector3)], on: f64, off: f64) -> Vec<Vec<(Point3, Vec
 /// and tiles laid flat read as a mistake.
 pub fn buildings(map: &Map, map_name: &str, ordinals: &mut Ordinals) -> Vec<Mesh> {
     let mut meshes = Vec::new();
+    let replaced = map.replaced();
     for building in map.buildings.iter() {
         let mut mesh = Mesh::new(
             mesh_name(map_name, Role::Building, ordinals.take(Role::Building)),
             Role::Building,
             wall_material(&building.kind),
         );
+        // A building or a part somebody modelled is drawn by its model alone. Its
+        // ordinal is taken all the same, so that the others keep their names.
+        if replaced.contains(building.id.as_str()) {
+            continue;
+        }
+        mesh.begin(&building.id);
         let walls = mesh.materials[0];
         let parts = map.parts_of(&building.id);
         // The door goes on the part that stands on the ground, which is the lowest
@@ -1512,7 +1592,11 @@ pub fn buildings(map: &Map, map_name: &str, ordinals: &mut Ordinals) -> Vec<Mesh
             .map(|part| part.solid.base_height())
             .fold(f64::INFINITY, f64::min);
         for part in parts {
+            if replaced.contains(part.id.as_str()) {
+                continue;
+            }
             let solid = &part.solid;
+            mesh.begin(&part.id);
             let faces = solid.shell();
             // `Solid::shell` returns the base, then one quad per wall, then the roof:
             // the split is the footprint's own vertex count, which is exact where
@@ -1974,7 +2058,7 @@ mod tests {
     fn a_dash_is_as_long_as_it_was_asked_to_be() {
         // Cut by arc length, not by vertex: a three-metre dash is three metres
         // however far apart the curve sampler put its vertices.
-        let spans = dashes(&rail(101, 1.0), 3.0, 6.0);
+        let spans = dashes(&rail(101, 1.0), 3.0, 6.0, None);
         assert!(!spans.is_empty());
         for span in &spans {
             let length: f64 = span
@@ -1991,17 +2075,31 @@ mod tests {
     #[test]
     fn dashes_are_centred_so_a_line_reads_the_same_from_either_end() {
         let total = 100.0;
-        let spans = dashes(&rail(101, 1.0), 3.0, 6.0);
+        let spans = dashes(&rail(101, 1.0), 3.0, 6.0, None);
         let first = spans.first().unwrap().first().unwrap().0.x;
         let last = total - spans.last().unwrap().last().unwrap().0.x;
         assert!((first - last).abs() < 1e-6, "{first} in, {last} out");
     }
 
     #[test]
+    fn a_dash_begins_where_the_phase_says_and_the_line_may_begin_in_one() {
+        let begins = |phase| -> Vec<f64> {
+            dashes(&rail(101, 1.0), 3.0, 6.0, Some(phase))
+                .iter()
+                .map(|span| span[0].0.x)
+                .collect()
+        };
+        assert_eq!(begins(4.0)[..2], [4.0, 13.0]);
+        // The dash before this one is still going at the start of the line.
+        assert_eq!(begins(7.0)[..3], [0.0, 7.0, 16.0]);
+        assert_eq!(begins(13.0), begins(4.0));
+    }
+
+    #[test]
     fn a_line_shorter_than_one_dash_still_gets_paint() {
         // A connector through a junction can be two metres long. Emitting nothing
         // there leaves a gap in a line that runs through the junction.
-        let spans = dashes(&rail(3, 1.0), 3.0, 6.0);
+        let spans = dashes(&rail(3, 1.0), 3.0, 6.0, None);
         assert_eq!(spans.len(), 1);
     }
 
@@ -2011,7 +2109,7 @@ mod tests {
             (Point3::ORIGIN, Vector3::new(0.0, 1.0, 0.0)),
             (Point3::ORIGIN, Vector3::new(0.0, 1.0, 0.0)),
         ];
-        assert!(dashes(&flat, 3.0, 6.0).is_empty());
+        assert!(dashes(&flat, 3.0, 6.0, None).is_empty());
     }
 
     #[test]

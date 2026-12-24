@@ -65,6 +65,11 @@ macro_rules! define_id {
 }
 
 define_id!(
+    /// Identifies a 3D model from outside put on the map, e.g. `asset/stop_sign_3`.
+    AssetId,
+    "asset"
+);
+define_id!(
     /// Identifies a road, e.g. `road/north`.
     RoadId,
     "road"
@@ -155,6 +160,14 @@ impl LaneId {
     /// so inserting a lane renames only the lanes after it.
     pub fn of_road(road: &RoadId, index: usize) -> Self {
         LaneId::new(format!("{}/{}", road.local_name(), index))
+    }
+
+    /// Whether [`LaneId::of_road`] made it of `road`.
+    pub fn is_of(&self, road: &RoadId) -> bool {
+        self.as_str()
+            .strip_prefix("lane/")
+            .and_then(|name| name.rsplit_once('/'))
+            .is_some_and(|(of, _)| of == road.local_name())
     }
 }
 

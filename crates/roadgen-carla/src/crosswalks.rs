@@ -56,7 +56,9 @@ pub fn paint(
             }
             _ => None,
         };
-        if let Some(mesh) = mesh {
+        if let Some(mut mesh) = mesh {
+            mesh.belongs_to(&object.id);
+            mesh.also(&road.id);
             out.push(mesh);
         }
     }
@@ -83,8 +85,8 @@ fn stop_line(
     let station = (ends[0].s + ends[1].s) / 2.0;
     let (outer, inner) = (ends[0].t.max(ends[1].t), ends[0].t.min(ends[1].t));
     let back = match lane.direction {
-        Direction::Forward => -STOP_LINE_DEPTH,
-        Direction::Backward => STOP_LINE_DEPTH,
+        Direction::Forward => -config.stop_line_depth,
+        Direction::Backward => config.stop_line_depth,
     };
     let length = road.horizontal_length().ok()?;
     let (at, behind) = (
@@ -140,17 +142,24 @@ fn bars(
     );
     // Bars from the left kerb to the right, each `BAR` wide with `GAP` after it,
     // and the same margin at both ends so that the pattern is centred.
+    let (bar, pitch) = (
+        config.crosswalk_bar,
+        config.crosswalk_bar + config.crosswalk_gap,
+    );
+    if bar <= 0.0 || pitch <= 0.0 {
+        return None;
+    }
     let span = outer_left - outer_right;
-    let count = ((span + GAP) / (BAR + GAP)).floor().max(0.0) as usize;
-    let margin = (span - (count as f64 * (BAR + GAP) - GAP)) / 2.0;
+    let count = ((span + config.crosswalk_gap) / pitch).floor().max(0.0) as usize;
+    let margin = (span - (count as f64 * pitch - config.crosswalk_gap)) / 2.0;
     for index in 0..count {
-        let outer = outer_left - margin - index as f64 * (BAR + GAP);
+        let outer = outer_left - margin - index as f64 * pitch;
         patch(
             map,
             road,
             &relief,
             (from, to),
-            (outer, outer - BAR),
+            (outer, outer - bar),
             config,
             &mut mesh,
         );

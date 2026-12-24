@@ -111,6 +111,7 @@ pub fn meshes(map: &Map, map_name: &str, ordinals: &mut Ordinals) -> Vec<Mesh> {
             // ends — still runs; it just has no along to lay its texture by.
             None => mesh.sheet(&positions, &triangles, 0),
         }
+        mesh.belongs_to(&cover.id);
         out.push(mesh);
     }
     out

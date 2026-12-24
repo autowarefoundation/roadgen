@@ -151,9 +151,10 @@ fn a_raised_pavement_turns_each_corner_raised_and_without_a_step() {
         .collect();
     assert_eq!(corners.len(), 4);
     for lane in corners {
-        // The corner's reference line runs through the arms' lifted lane centres,
-        // so a kerb the same height all across leaves nothing to lift off it.
-        assert!(lane.height.is_flat(), "{}", lane.id);
+        // It says so itself, as the arms' do, over a road that is as low as theirs:
+        // whoever draws it knows it for raised, and does not put a kerb on it again.
+        let (inner, outer) = lane.height.evaluate(1.0);
+        assert!((inner - KERB).abs() < 1e-9 && (outer - KERB).abs() < 1e-9);
         for point in lane.centerline.to_polyline(config).unwrap().points() {
             assert!(
                 (point.z - KERB).abs() < 1e-9,

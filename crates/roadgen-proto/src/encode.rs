@@ -3,6 +3,9 @@
 //! A table, field for field: nothing is derived here except a curve's `samples`,
 //! which the schema marks as informative and the reader ignores.
 
+use roadgen_core::asset::{
+    Asset, AssetMode, Attachment, Evidence, EvidenceKind, JoinMode, JoinTarget, MarkingStyle,
+};
 use roadgen_core::buildings::{Building, BuildingPart, Footprint, Frontage, Roof, RoofShape};
 use roadgen_core::geometry::{
     Curve3, LaneHeight, Point3, Poly3Profile, SamplingConfig, Taper, Vector3, WidthProfile,
@@ -12,7 +15,7 @@ use roadgen_core::map::{Lane, Map, MapMetadata, Projection, Road, TrafficHandedn
 use roadgen_core::semantics::{
     BoundaryMarking, FormOfWay, LaneType, LightArrow, LightColor, LightHead, MapObject,
     MapObjectKind, MarkingColor, ObjectGeometry, PavedSurface, Pavement, RoadMarking, RoadType,
-    TrafficRule, UnpavedSurface,
+    SemanticClass, TrafficRule, UnpavedSurface,
 };
 use roadgen_core::site::Site;
 use roadgen_core::structure::{
@@ -62,6 +65,9 @@ pub(crate) fn map(map: &Map, options: &WriteOptions) -> Result<v1::Map> {
         grade_separations: map.grade_separations.iter().map(grade_separation).collect(),
         interchanges: map.interchanges.iter().map(interchange).collect(),
         surface_features: map.surface_features.iter().map(surface_feature).collect(),
+        assets: map.assets.iter().map(asset).collect(),
+        evidence: map.evidence.iter().map(evidence).collect(),
+        marking_styles: map.marking_styles.iter().map(marking_style).collect(),
     })
 }
 
@@ -346,6 +352,107 @@ fn form(form: FormOfWay) -> i32 {
         FormOfWay::ServiceRoad => v1::FormOfWay::ServiceRoad,
         FormOfWay::Roundabout => v1::FormOfWay::Roundabout,
     })
+}
+
+fn asset(asset: &Asset) -> v1::Asset {
+    let [w, x, y, z] = asset.placement.orientation;
+    let [sx, sy, sz] = asset.placement.scale;
+    v1::Asset {
+        id: asset.id.to_string(),
+        uri: asset.uri.clone(),
+        sha256: asset.sha256.clone(),
+        elements: asset.elements.iter().map(ToString::to_string).collect(),
+        placement: Some(v1::Placement {
+            position: Some(point(asset.placement.position)),
+            orientation: Some(v1::Quaternion { w, x, y, z }),
+            scale: Some(vector(Vector3::new(sx, sy, sz))),
+        }),
+        semantic_class: semantic_class(asset.class) as i32,
+        mode: match asset.mode {
+            AssetMode::Replace => v1::AssetMode::Replace,
+            AssetMode::Add => v1::AssetMode::Add,
+        } as i32,
+        component: asset.component.clone(),
+        collision: asset.collision.clone(),
+        attachment: asset.attachment.as_ref().map(attachment),
+    }
+}
+
+fn attachment(attachment: &Attachment) -> v1::Attachment {
+    v1::Attachment {
+        mode: match attachment.mode {
+            JoinMode::Snap => v1::JoinMode::Snap,
+            JoinMode::Extend => v1::JoinMode::Extend,
+            JoinMode::Foundation => v1::JoinMode::Foundation,
+            JoinMode::Blend => v1::JoinMode::Blend,
+            JoinMode::Drape => v1::JoinMode::Drape,
+        } as i32,
+        target: match attachment.target {
+            JoinTarget::Ground => v1::JoinTarget::Ground,
+            JoinTarget::Terrain => v1::JoinTarget::Terrain,
+            JoinTarget::Road => v1::JoinTarget::Road,
+        } as i32,
+        anchor: attachment.anchor.map(point),
+        outline: attachment
+            .outline
+            .iter()
+            .map(|&[x, y]| v1::attachment::Corner { x, y })
+            .collect(),
+        width: attachment.width,
+        depth: attachment.depth,
+        tolerance: attachment.tolerance,
+        cut: attachment.cut,
+        color: attachment
+            .color
+            .map(|[red, green, blue]| v1::attachment::Color { red, green, blue }),
+    }
+}
+
+fn semantic_class(class: SemanticClass) -> v1::SemanticClass {
+    match class {
+        SemanticClass::Road => v1::SemanticClass::Road,
+        SemanticClass::RoadMarking => v1::SemanticClass::RoadMarking,
+        SemanticClass::Sidewalk => v1::SemanticClass::Sidewalk,
+        SemanticClass::Curb => v1::SemanticClass::Curb,
+        SemanticClass::Gutter => v1::SemanticClass::Gutter,
+        SemanticClass::Terrain => v1::SemanticClass::Terrain,
+        SemanticClass::Water => v1::SemanticClass::Water,
+        SemanticClass::Structure => v1::SemanticClass::Structure,
+        SemanticClass::Building => v1::SemanticClass::Building,
+        SemanticClass::Wall => v1::SemanticClass::Wall,
+        SemanticClass::Fence => v1::SemanticClass::Fence,
+        SemanticClass::GuardRail => v1::SemanticClass::GuardRail,
+        SemanticClass::Pole => v1::SemanticClass::Pole,
+        SemanticClass::TrafficLight => v1::SemanticClass::TrafficLight,
+        SemanticClass::TrafficSign => v1::SemanticClass::TrafficSign,
+        SemanticClass::Vegetation => v1::SemanticClass::Vegetation,
+        SemanticClass::Static => v1::SemanticClass::Static,
+        SemanticClass::Other => v1::SemanticClass::Other,
+    }
+}
+
+fn evidence(evidence: &Evidence) -> v1::Evidence {
+    v1::Evidence {
+        element: evidence.element.to_string(),
+        kind: match evidence.kind {
+            EvidenceKind::Observed => v1::EvidenceKind::Observed,
+            EvidenceKind::Inferred => v1::EvidenceKind::Inferred,
+        } as i32,
+        confidence: evidence.confidence,
+        source: evidence.source.clone(),
+    }
+}
+
+fn marking_style(style: &MarkingStyle) -> v1::MarkingStyle {
+    v1::MarkingStyle {
+        lane: style.lane.to_string(),
+        side: side(style.side),
+        width: style.width,
+        dash_length: style.dash.map(|dash| dash.0),
+        dash_gap: style.dash.map(|dash| dash.1),
+        offset: style.offset,
+        phase: style.phase,
+    }
 }
 
 fn surface_feature(feature: &SurfaceFeature) -> v1::SurfaceFeature {

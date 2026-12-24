@@ -33,7 +33,7 @@ use roadgen_core::validation::UnvalidatedMap;
 
 use super::noise;
 use super::tin::{self, Constraint};
-use crate::ground::{with_reference_lines, Field};
+use crate::ground::{grid_start, with_reference_lines, Field};
 
 /// Clearance past a road's edge inside which no line of the land runs, metres.
 pub const ROAD_CLEARANCE: f64 = 3.0;
@@ -55,6 +55,9 @@ pub struct GroundSpec {
     /// distance.
     pub relief: f64,
     pub wavelength: f64,
+    /// Whether the country's points are at whole cells from the origin, as
+    /// [`crate::SurfaceConfig::ground_fixed`] has the ground's.
+    pub fixed: bool,
 }
 
 impl Default for GroundSpec {
@@ -65,6 +68,7 @@ impl Default for GroundSpec {
             spacing: 5.0,
             relief: 6.0,
             wavelength: 180.0,
+            fixed: false,
         }
     }
 }
@@ -173,6 +177,9 @@ pub struct Landforms {
     /// Heights the country meets besides the roads': a pit's rim, a heap's toe.
     /// Read by [`Base::Roads`] only; a level base has its height already.
     pub anchors: Vec<Point3>,
+    /// Points of the ground as it was measured, which the land goes through where no
+    /// road or part shapes it.
+    pub measured: Vec<Point3>,
     /// Swells added to the country's height: a hill, a ridge.
     pub rises: Vec<Rise>,
     /// Roads whose height says nothing about the country's: a motorway's
@@ -209,6 +216,7 @@ impl Landforms {
         self.holes.extend(other.holes);
         self.flats.extend(other.flats);
         self.anchors.extend(other.anchors);
+        self.measured.extend(other.measured);
         self.rises.extend(other.rises);
         self.floating.extend(other.floating);
     }
@@ -612,7 +620,13 @@ pub(crate) fn base_field(
         .filter(|p| floating_lines.within([p.x, p.y], 0.5).is_none())
         .chain(anchors)
         .collect();
-    Field::from_samples(samples, &[], ground.margin + ground.cell, ground.cell)
+    Field::from_samples(
+        samples,
+        &[],
+        ground.margin + ground.cell,
+        ground.cell,
+        ground.fixed,
+    )
 }
 
 /// Builds the land round every road on `map` and `forms`, and puts it on the map as
@@ -643,10 +657,14 @@ pub fn generate(
         levels,
         holes,
         flats,
-        anchors,
+        mut anchors,
+        measured,
         rises,
         floating,
     } = forms;
+    // What was measured beyond where the land would end widens it, and what was
+    // measured says what the country's height is where nothing was.
+    anchors.extend(measured.iter().copied());
     let zones = super::structures::Zones::of(source, ground.cell);
     // The roads' edges first: where anything else would cross one, the road wins.
     let mut constraints: Vec<Constraint> = roads
@@ -701,6 +719,7 @@ pub fn generate(
         .for_each(|p| widen([p.x, p.y]));
     flats.iter().flatten().copied().for_each(&mut widen);
     zones.rings().flatten().copied().for_each(&mut widen);
+    measured.iter().for_each(|p| widen([p.x, p.y]));
     if !bounds[0].is_finite() {
         return Err(Error::Spec(
             "there is nothing on the map to build land round".into(),
@@ -735,15 +754,43 @@ pub fn generate(
 
     // The free points: the country on a grid, and the levels.
     let (cell, margin) = (ground.cell, ground.margin);
-    let (x0, y0) = (bounds[0] - margin, bounds[1] - margin);
+    let (x0, y0) = (
+        grid_start(bounds[0] - margin, cell, ground.fixed),
+        grid_start(bounds[1] - margin, cell, ground.fixed),
+    );
     let columns = ((bounds[2] + margin - x0) / cell).ceil() as usize;
     let rows = ((bounds[3] + margin - y0) / cell).ceil() as usize;
     let off_lines = |p: PlanPoint, reach: f64| lines.within(p, reach).is_none();
     let mut free = Vec::new();
+    // The measured points, one to a square a tenth of a cell across, and the country's
+    // own only where none was measured near.
+    let fine = cell / 10.0;
+    let square =
+        |p: PlanPoint, size: f64| [(p[0] / size).floor() as i64, (p[1] / size).floor() as i64];
+    let mut taken = std::collections::HashSet::new();
+    let mut known = std::collections::HashSet::new();
+    for point in &measured {
+        let p = [point.x, point.y];
+        if in_hole.contain(p) || roads.near(p, 0.5) || !off_lines(p, fine) {
+            continue;
+        }
+        if taken.insert(square(p, fine)) {
+            free.push(*point);
+            known.insert(square(p, cell));
+        }
+    }
+    let measured_near = |p: PlanPoint| {
+        let [x, y] = square(p, cell);
+        (-1..=1).any(|i| (-1..=1).any(|j| known.contains(&[x + i, y + j])))
+    };
     for j in 0..=rows {
         for i in 0..=columns {
             let p = [x0 + cell * i as f64, y0 + cell * j as f64];
-            if in_hole.contain(p) || roads.near(p, cell * 0.5) || !off_lines(p, cell * 0.45) {
+            if in_hole.contain(p)
+                || roads.near(p, cell * 0.5)
+                || !off_lines(p, cell * 0.45)
+                || (!known.is_empty() && measured_near(p))
+            {
                 continue;
             }
             free.push(Point3::new(p[0], p[1], height(p[0], p[1])));

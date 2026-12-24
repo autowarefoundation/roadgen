@@ -527,7 +527,7 @@ impl Track {
         let unit = |a: [f64; 2], b: [f64; 2]| {
             let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
             let n = dx.hypot(dy);
-            (n > 1e-9).then(|| [dx / n, dy / n])
+            (n > 1e-9).then_some([dx / n, dy / n])
         };
         for index in 1..plan.len() {
             let (a, b) = (plan[index - 1], plan[index]);
@@ -1400,7 +1400,7 @@ impl CorridorSpec {
                 offsets.windows(2).find_map(|pair| {
                     let ((ps, pl), (s, l)) = (pair[0], pair[1]);
                     let (pl, l) = (pl - target, l - target);
-                    (pl.signum() != l.signum()).then(|| ps + (s - ps) * pl / (pl - l))
+                    (pl.signum() != l.signum()).then_some(ps + (s - ps) * pl / (pl - l))
                 })
             };
             let c_station = at_lateral(0.0).ok_or_else(|| {

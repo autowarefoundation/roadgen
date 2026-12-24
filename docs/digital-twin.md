@@ -1,0 +1,268 @@
+# A real place, rebuilt
+
+How to have a map drawn by RoadGen, models made elsewhere, and one scene of both that is
+fitted to what was measured, a small change at a time.
+
+The roads, their markings, kerbs and land are RoadGen's, generated from the map as ever.
+What is one of a kind — a building, a sign, a light's head — is a 3D file from outside:
+modelled by hand, by a script, by an AI agent, or reconstructed. This is the join of the
+two, and what an agent needs to go round the loop of *look, change, look again*.
+
+```
+                    ┌──────────────── Map (Rust): the one source of truth ───────────────┐
+ a log, a scan ───▶ │ roads · lanes · rules · ground · assets by ID, with their pose     │
+   roadgen.fitting  └───┬──────────────────┬─────────────────────────────┬───────────────┘
+                        │ meshes, by ID,   │ joins                       │ exporters
+                        │ digest and tile  │ (integration)               ▼
+                        ▼                  ▼                      Lanelet2, OpenDRIVE,
+                    SceneManager: looks, overlays, sky            CARLA, point cloud, …
+                        │ SceneState ── ScenePatch
+                        ▼
+                    roadgen.blender: objects, renders, .blend ───▶ roadgen.evaluate
+```
+
+`python examples/digital_twin.py out/` does all of it once, on a place it makes up.
+
+| Module | What it is | Needs |
+| --- | --- | --- |
+| `roadgen.Map` | the map, its meshes, assets, joins and edits | nothing |
+| `roadgen.modeling` | small models from Python, as `.glb` | nothing |
+| `roadgen.frames` | transforms, cameras, Unreal's axes | nothing |
+| `roadgen.environment` | the sky, the sun, the air | nothing |
+| `roadgen.scene` | the scene as data, and what is different in it | nothing (numpy for `arrays`) |
+| `roadgen.blender` | that scene in Blender, and rendered | the `bpy` package, or a `blender` |
+| `roadgen.evaluate`, `roadgen.fitting` | numbers from observations, and back | numpy |
+| `roadgen.project` | all of it as a folder | nothing |
+
+## Three ways to have a thing drawn
+
+| | said by | drawn |
+| --- | --- | --- |
+| Procedural | nothing | by RoadGen |
+| Explicit | an asset for an element, `mode="replace"` | by the asset, and not by RoadGen as well |
+| Hybrid | `mode="add"`, or an asset for a `component` | by both |
+
+```python
+brief = m.brief("object/trafficsign/main_0/end/stop")      # its size, place and class
+m.add_asset("stop", "assets/stop.glb", elements=["object/trafficsign/main_0/end/stop"])
+m.add_asset("head", "assets/head.glb", elements=[light], component="head")
+m.add_asset("house", "assets/house.glb", position=(10, 20, 0), semantic_class="building")
+```
+
+A light has a `pole`, an `arm`, a `head` and its `lamps`; a sign a `pole` and a `plate`.
+One asset can be for several elements, and several for one. Whatever draws it, the light is
+the map's: its lanes, its rule and its stop line are what they were, and the exports that
+know no shapes are the same to the byte. The file stays where it is, known by its digest;
+the map has its path and its pose. `.glb`, `.gltf` and `.obj` are read by the core;
+`blender.convert` makes a `.glb` of what Blender reads, FBX and USD among it.
+
+Roads, land and markings cannot be replaced: they are what everything else is measured from.
+
+## Where a model meets the ground
+
+`attachment=roadgen.Attachment(mode)` says what is done about the gap:
+
+| `mode` | |
+| --- | --- |
+| `snap_to_surface` | it is moved up or down onto the ground |
+| `extend_to_surface` | it stays, and its foot is carried on down |
+| `foundation` | it stays, on a block that reaches the ground all round |
+| `blend_surface` | it stays, and the ground comes up to it by an apron |
+| `project_to_surface` | it is bent to lie on the ground |
+
+An apron's rim is made of the ground's own vertices, so there is no crack, and the ground
+under it is taken away. The pose that was stated stays in the map: the join is worked out
+from it and the ground as they are, so moving either makes it again. A join is a mesh of its
+own, `join/asset/…`, with its asset's class and elements. Nothing is united with Booleans,
+and no road's geometry is ever changed by one. `m.contacts()` says how each asset stands.
+
+## Changing the map
+
+```python
+m.update_road(road.id, elevation=[(0, 5.0), (40, 5.6), (100, 5.2)], superelevation=[(0, 0.02)])
+m.update_lane("lane/main/0", width=[(0, 3.5), (60, 4.2), (100, 3.5)])
+m.set_marking_style("lane/main/0", "left", width=0.12, dash=(6, 9), phase=2.0)
+m.set_ground_points(points, breaklines=[ridge])
+m.update_object(light, setback=0.8); m.remove_road("road/old")
+m.issues()                                     # what is wrong with it now, if anything
+```
+
+IDs stay. Each edit builds the map again from what it was told and validates it, so
+nothing half-changed is ever exported: a lane made wider than the one it runs into is an
+error until that is put right too. `element_digests()` compares two moments.
+
+A map read from a file can be given other assets, looks and skies. Its roads cannot be
+edited: a file has the result, not what it was made from. Run the script again.
+
+`m.fix_ground()` holds the land's grid still. Without it the grid begins at the edge of the
+map, and an edit there shifts every point of it.
+
+## A picture on a mesh, and no new mesh
+
+```python
+manager.set_look("road", image="asphalt.png", uv_scale=4.0)       # in place of
+manager.set_look("lane/main/0", color=(0.05, 0.05, 0.06), roughness=0.4)
+manager.set_overlay("stain", "oil.png", position=(75, -2), size=(4, 2), heading=0.3)  # on top
+```
+
+A look is what a material, a class, an element or an asset is surfaced with. An overlay is
+a picture with an alpha, laid on whatever ground is under it, across lanes and tiles:
+dirt, a patch, a tyre mark, a crop of a photograph taken straight down. Neither changes a
+triangle, and both are `UPDATE_TEXTURE`. They are the scene's and not the map's: Blender
+draws them, and CARLA's package does not have them.
+
+## A scene that is kept, and what is different in it
+
+```python
+from roadgen import blender
+scene = blender.import_map(m, tile_size=100.0)
+scene.set_camera("front", intrinsics=K, extrinsics=camera_to_map, size=(1920, 1080))
+scene.render("before/")
+m.update_asset("house", position=(12, 20, 0))
+before = scene.state
+patch = scene.update()                         # ScenePatch(UPDATE_TRANSFORM=1)
+scene.render("after/", cameras=scene.manager.affected_cameras(patch, cameras, before))
+```
+
+A `SceneState` has every object by ID, with the digest of its mesh. A `ScenePatch` is what
+is different between two, from one `revision` to another:
+
+`CREATE_OBJECT` `DELETE_OBJECT` `UPDATE_TRANSFORM` `UPDATE_MESH` `REPLACE_ASSET`
+`UPDATE_MATERIAL` `UPDATE_TEXTURE` `UPDATE_SEMANTICS` `UPDATE_ENVIRONMENT`
+
+The change is found by comparing results and not by guessing them from the edit: a mesh
+whose digest is the same is the same, whatever was edited. `manager.dependencies()` is the
+graph of what is made from what, to ask beforehand. Applying a patch twice does nothing the
+second time; one that is for another revision is not applied, and the scene is brought to
+the patch's state by comparing it with that instead. An object somebody deleted comes back;
+one somebody added is never touched. Every object has its elements, asset, class, instance
+number, tile and how it was made as custom properties.
+
+Meshes go to Blender as arrays, or through files named by their digest: never as text.
+Assets of one file share one mesh.
+
+### Tiles
+
+`tile_size` cuts the generated meshes into squares by the triangles' centres: every
+triangle is in one tile, and the vertices along a border are the same numbers on both sides.
+Each mesh has its vertices about a point of its own, so single precision is enough far
+from the origin. `region=(west, south, east, north)` loads part of a map.
+
+### How long it takes
+
+On four cores of a 2.3 GHz Xeon with no graphics card, Blender 5.3.1, an optimised build,
+tiles of 100 m; each edit is timed from the call to Blender having it:
+
+| | 2.5 km of road, 1000 assets, 1776 objects | 17.6 km, 1000 assets, 5018 objects |
+| --- | --- | --- |
+| built: meshes, then the scene | 0.03 s + 1.7 s | 0.24 s + 7.7 s |
+| nothing changed | 18 ms | 35 ms |
+| one asset moved | 20 ms | 45 ms |
+| one asset swapped | 56 ms | 148 ms |
+| the sky | 35 ms | 74 ms |
+| one look | 28 ms | 72 ms |
+| one lane wider | 217 ms | 823 ms |
+| one road higher | 374 ms | 794 ms |
+| a hill | 199 ms | 820 ms |
+| rendered, 640 × 400: colours; masks | 2.9 s; 0.7 s | 3.0 s; 1.5 s |
+| most memory | 364 MB | 880 MB |
+
+`python examples/benchmark_scene.py --blocks 2 4 8 --assets 200 1000 --render` measures it.
+
+An asset, a look or a sky costs what it changes, and a little for each object there is, to
+see that it is as it was. An edit of a road or of the ground builds the whole map's surface
+again, in Rust, and then changes in Blender only the tiles that came out different: that is
+the part that grows with the map.
+
+## The sky
+
+`scene.set_environment("overcast")`, or `clear`, `sunset`, `sunrise`, `night`, needs no
+file. `skybox=` takes an `.hdr`, an `.exr`, a panorama, six faces of a cube, or a `.blend`
+whose world it is. What a camera sees (`background_strength`) and what lights the scene
+(`ambient_strength`) are apart. A photograph's sky has its own sun, so it is given no other
+unless one is asked for. `Environment.at(time, latitude, longitude)` puts the sun where it
+was. The sky has no shape: depth is infinite there, its class is `sky`, and changing it is
+one operation.
+
+## Frames
+
+| Frame | Axes, units | From the map |
+| --- | --- | --- |
+| the map's own | x east, y north, z up, right-handed, m | — |
+| WGS84 | degrees, m | `m.to_wgs84`, `m.from_wgs84` |
+| Autoware's `map` | as `projection` says, m | `m.to_autoware`, `m.from_autoware` |
+| `base_link`, a sensor | the log's | `Transform`, one after another with `*` |
+| a camera | x right, y down, z forward | `Camera.pose` is camera-to-map |
+| Blender | the map's | the same numbers |
+| Unreal, CARLA | y south, left-handed, cm | `frames.to_unreal` |
+
+`Camera.along(poses, mount)` is a camera at each of a log's poses, with its time. There is no
+lens distortion: undistort the photograph, and compare with that.
+
+## Rendering
+
+`scene.render(out, passes=…)` writes `rgb`, `depth`, `normal`, `semantic`, `instance` and
+`element`, the last being which IR element each pixel is of. The masks are one exact sample
+a pixel, with no blending at an edge. `blender.bev_camera` looks straight down.
+`quality="preview"` is quick and `"final"` is not; `scale`, `region` and `cameras` do less of
+it. Cycles on the processor is the default and is what is tested; `gpu=True` asks for a
+graphics card, and `engine="eevee"` needs one.
+
+Blender is not needed to be in the same process: `blender.render(folder, cameras, out)`
+starts one for a scene that was written with `state.write(folder)`.
+
+`affected_cameras` leaves out a camera only if what changed, and its shadow, is wholly
+outside what it sees, before and after. Light that bounces off it is not looked at, so render
+everything for a last comparison.
+
+## Fitting, and saying how good it is
+
+`roadgen.fitting` turns observations into what the setters take — `road_heights`,
+`reference_points`, `lane_width`, `ground_points` — and refuses what contradicts the map: a
+lane's inner edge is where the reference line has it, and a width cannot move it. Nothing
+there is needed; every parameter can be read, changed and measured from outside, by any
+optimiser.
+
+`roadgen.evaluate` measures and changes nothing:
+
+| | |
+| --- | --- |
+| `cloud`, `elevation`, `boundaries`, `poses` | against a scan or a survey |
+| `scene` | cracks, doubled faces, bad triangles, what floats |
+| `images`, `masks`, `markings` | against a photograph: PSNR, SSIM, LPIPS if installed, IoU, pixels |
+| `hd_map` | OpenDRIVE and Lanelet2 read back from their files, against each other and the scene |
+
+`evaluate.report(path, …)` writes them as JSON. A better number is not a reason to have a
+lane that is not there: look at `hd_map` after every fit.
+
+## Keeping it
+
+`Project(folder, manager, cameras).save(scripts=[__file__])` writes the map, the scene's
+settings, the sky, the cameras, the models, the scripts and a line of history;
+`Project.open(folder)` has the same scene again, to the same revision, with or without
+`cache/`. `export()`, `render()` and `evaluate()` write beside them.
+
+## Installing
+
+`pip install roadgen numpy bpy` is all of it, on a Python that `bpy` has a wheel for. With
+no screen, Blender still loads the libraries it would draw one with; on a bare Ubuntu, or in
+a container of it, those are
+
+```bash
+apt-get install -y libgl1 libegl1 libsm6 libxi6 libxfixes3 libxkbcommon0 libxrender1 libxxf86vm1
+```
+
+which is what CI does before it runs the example. The map, its exports, `roadgen.scene` and
+`roadgen.evaluate` need none of that. No log format is known to any of it: decode yours, and
+give points, pictures and poses.
+
+## What it does not do
+
+- An edit of a road or of the land makes the whole map's surface again, not that road's.
+- There are no levels of detail; tiles and `region` are what keeps a large scene small.
+- An asset's `collision` model is kept with the map and is not written to CARLA's package,
+  which says so: CARLA makes its own.
+- Looks, overlays and the sky are Blender's alone.
+- Fog is worked out from the depth after rendering, so it dims nothing's light.
+- The imports into Unreal were not run with joins and components; the package's files are
+  tested.

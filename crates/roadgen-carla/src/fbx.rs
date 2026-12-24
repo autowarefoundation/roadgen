@@ -63,6 +63,49 @@ const PLACES: usize = 6;
 /// `materials` is indexed by the indices the meshes carry, and `creator` goes in the
 /// header where a reader looks to find out what wrote a file it cannot import.
 pub fn document(meshes: &[Mesh], creator: &str) -> String {
+    document_in(meshes, &paints(), creator)
+}
+
+/// The crate's own materials, in the order [`Mesh::materials`] indexes them by.
+pub fn paints() -> Vec<Paint> {
+    materials::MATERIALS.iter().map(Paint::of).collect()
+}
+
+/// What a surface is drawn in, as the format says it: a colour, and pictures by the
+/// path they are at beside the file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Paint {
+    pub name: String,
+    /// Linear RGB, 0 to 1.
+    pub color: [f64; 3],
+    pub roughness: f64,
+    /// `(name, path, channel)`, the channel being the property a picture is put on.
+    pub pictures: Vec<(String, String, &'static str)>,
+}
+
+impl Paint {
+    fn of(material: &Material) -> Paint {
+        let maps = material.texture.iter().flat_map(|texture| {
+            texture.maps.iter().filter_map(|&map| {
+                Some((
+                    texture.file_name(map).replace('.', "_"),
+                    texture.relative_path(map),
+                    channel_of(map)?,
+                ))
+            })
+        });
+        Paint {
+            name: material.name.to_owned(),
+            color: material.color,
+            roughness: material.roughness,
+            pictures: maps.collect(),
+        }
+    }
+}
+
+/// [`document`], for meshes whose materials are indices into `paints` rather than
+/// into this crate's own table: models that were not made here.
+pub fn document_in(meshes: &[Mesh], paints: &[Paint], creator: &str) -> String {
     let mut used: Vec<usize> = meshes
         .iter()
         .flat_map(|mesh| mesh.materials.iter().copied())
@@ -76,7 +119,7 @@ pub fn document(meshes: &[Mesh], creator: &str) -> String {
     let geometries: Vec<i64> = meshes.iter().map(|_| ids.next()).collect();
     let models: Vec<i64> = meshes.iter().map(|_| ids.next()).collect();
     let material_ids: Vec<i64> = used.iter().map(|_| ids.next()).collect();
-    let textures: Vec<Picture> = pictures(&used, &mut ids);
+    let textures: Vec<Picture> = pictures(&used, paints, &mut ids);
 
     let mut out = String::new();
     header(&mut out, creator);
@@ -90,7 +133,7 @@ pub fn document(meshes: &[Mesh], creator: &str) -> String {
         model(&mut out, models[index], mesh);
     }
     for (slot, &index) in used.iter().enumerate() {
-        material(&mut out, material_ids[slot], &materials::MATERIALS[index]);
+        material(&mut out, material_ids[slot], &paints[index]);
     }
     for picture in &textures {
         texture(&mut out, picture);
@@ -158,23 +201,16 @@ struct Picture {
     channel: &'static str,
 }
 
-fn pictures(used: &[usize], ids: &mut Ids) -> Vec<Picture> {
+fn pictures(used: &[usize], paints: &[Paint], ids: &mut Ids) -> Vec<Picture> {
     let mut pictures = Vec::new();
     for &index in used {
-        let material = &materials::MATERIALS[index];
-        let Some(texture) = material.texture else {
-            continue;
-        };
-        for &map in texture.maps {
-            let Some(channel) = channel_of(map) else {
-                continue;
-            };
+        for (name, path, channel) in &paints[index].pictures {
             pictures.push(Picture {
                 texture: ids.next(),
                 video: ids.next(),
                 material: index,
-                name: texture.file_name(map).replace('.', "_"),
-                path: texture.relative_path(map),
+                name: name.clone(),
+                path: path.clone(),
                 channel,
             });
         }
@@ -375,11 +411,11 @@ fn model(out: &mut String, id: i64, mesh: &Mesh) {
     out.push_str("\t\t}\n\t\tShading: T\n\t\tCulling: \"CullingOff\"\n\t}\n");
 }
 
-fn material(out: &mut String, id: i64, material: &Material) {
+fn material(out: &mut String, id: i64, material: &Paint) {
     let _ = writeln!(
         out,
         "\tMaterial: {id}, \"Material::{}\", \"\" {{",
-        escape(material.name)
+        escape(&material.name)
     );
     out.push_str("\t\tVersion: 102\n\t\tShadingModel: \"phong\"\n\t\tMultiLayer: 0\n");
     out.push_str("\t\tProperties70:  {\n");

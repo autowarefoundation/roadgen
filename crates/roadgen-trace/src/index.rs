@@ -632,6 +632,13 @@ fn neighbour_table(catalog: &IrCatalog) -> HashMap<String, Vec<String>> {
                 .or_insert_with(|| vec![feature.road.clone()]);
         }
     }
+    for asset in &catalog.assets {
+        if is(&asset.id, |r| matches!(r, IrRef::Asset(_))) {
+            table
+                .entry(asset.id.clone())
+                .or_insert_with(|| asset.elements.clone());
+        }
+    }
     table
 }
 

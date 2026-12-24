@@ -61,6 +61,25 @@ pub struct Mesh {
     /// whose name holds `Yellow`, so the colours have to be slots of one mesh rather
     /// than two meshes of one colour.
     pub slots: Vec<usize>,
+    /// The IR elements the mesh is made for, by their IDs, the most specific first:
+    /// a lane and then its road, a building and then its parts. Empty for a surface
+    /// no element of the IR states, which the land round an unstated terrain is.
+    ///
+    /// None of the files CARLA imports carries this; it is what
+    /// [`crate::scene`] hands on so that a mesh can be found from the element it
+    /// draws, and an element from whatever pixel shows it.
+    pub elements: Vec<String>,
+    /// Which of `elements` each triangle belongs to, parallel to `triangles`:
+    /// the lines painted on a road are one mesh, and each is some lane's boundary.
+    pub owners: Vec<Option<usize>>,
+    /// Which part of its element each triangle is — a light's `pole`, its `arm` —
+    /// by the names [`roadgen_core::asset::components_of`] has, and `""` for one
+    /// that is no part in particular. Parallel to `triangles`.
+    pub parts: Vec<&'static str>,
+    /// The element the next triangles pushed belong to.
+    owner: Option<usize>,
+    /// And the part of it.
+    part: &'static str,
 }
 
 impl Mesh {
@@ -73,7 +92,135 @@ impl Mesh {
             triangles: Vec::new(),
             materials: vec![material],
             slots: Vec::new(),
+            elements: Vec::new(),
+            owners: Vec::new(),
+            parts: Vec::new(),
+            owner: None,
+            part: "",
         }
+    }
+
+    /// From here on, every triangle added is `element`'s, until the next call.
+    pub fn begin(&mut self, element: impl ToString) {
+        let element = element.to_string();
+        let index = match self.elements.iter().position(|held| *held == element) {
+            Some(index) => index,
+            None => {
+                self.elements.push(element);
+                self.elements.len() - 1
+            }
+        };
+        self.owner = Some(index);
+    }
+
+    /// From here on, every triangle added is this part of its element.
+    pub fn part(&mut self, part: &'static str) {
+        self.part = part;
+    }
+
+    /// Keeps the triangles `keep` says to, by their place, and the vertices they use.
+    pub fn retain(&mut self, keep: impl Fn(&Mesh, usize) -> bool) {
+        let kept: Vec<usize> = (0..self.triangles.len())
+            .filter(|&index| keep(self, index))
+            .collect();
+        if kept.len() < self.triangles.len() {
+            *self = self.of_triangles(&kept);
+        }
+    }
+
+    /// The mesh of some of this one's triangles, in the order given, its vertices in
+    /// the order they are come across.
+    pub fn of_triangles(&self, triangles: &[usize]) -> Mesh {
+        let mut mesh = Mesh {
+            name: self.name.clone(),
+            role: self.role,
+            positions: Vec::new(),
+            uvs: Vec::new(),
+            triangles: Vec::with_capacity(triangles.len()),
+            materials: self.materials.clone(),
+            slots: Vec::with_capacity(triangles.len()),
+            elements: self.elements.clone(),
+            owners: Vec::with_capacity(triangles.len()),
+            parts: Vec::with_capacity(triangles.len()),
+            owner: self.owner,
+            part: self.part,
+        };
+        let mut moved = std::collections::HashMap::with_capacity(triangles.len());
+        for &index in triangles {
+            mesh.triangles.push(self.triangles[index].map(|corner| {
+                *moved.entry(corner).or_insert_with(|| {
+                    mesh.positions.push(self.positions[corner as usize]);
+                    mesh.uvs.push(self.uvs[corner as usize]);
+                    mesh.positions.len() as u32 - 1
+                })
+            }));
+            mesh.slots.push(self.slots[index]);
+            mesh.owners.push(self.owners[index]);
+            mesh.parts.push(self.parts[index]);
+        }
+        mesh
+    }
+
+    /// Adds all of another mesh to this one: its triangles, with their materials,
+    /// elements and parts.
+    pub fn absorb(&mut self, other: &Mesh) {
+        let slots: Vec<usize> = other
+            .materials
+            .iter()
+            .map(|&material| self.slot_for(material))
+            .collect();
+        for element in &other.elements {
+            self.also(element);
+        }
+        let place = |element: &String| self.elements.iter().position(|held| held == element);
+        let owners: Vec<Option<usize>> = other.elements.iter().map(place).collect();
+        let base = self.positions.len() as u32;
+        self.positions.extend_from_slice(&other.positions);
+        self.uvs.extend_from_slice(&other.uvs);
+        for (index, triangle) in other.triangles.iter().enumerate() {
+            self.triangles.push(triangle.map(|corner| base + corner));
+            self.slots.push(slots[other.slots[index]]);
+            self.owners
+                .push(other.owners[index].and_then(|at| owners[at]));
+            self.parts.push(other.parts[index]);
+        }
+    }
+
+    /// Names another element the mesh is made for, which owns none of its
+    /// triangles by itself: the road a lane's surface is part of.
+    pub fn also(&mut self, element: impl ToString) {
+        let element = element.to_string();
+        if !self.elements.contains(&element) {
+            self.elements.push(element);
+        }
+    }
+
+    /// Makes the whole mesh `element`'s, whatever has been added to it already
+    /// without an owner of its own.
+    pub fn belongs_to(&mut self, element: impl ToString) {
+        self.begin(element);
+        let owner = self.owner;
+        for held in &mut self.owners {
+            if held.is_none() {
+                *held = owner;
+            }
+        }
+    }
+
+    /// The mesh turned by `heading` about the vertical through its origin and then
+    /// moved to `position`: a post's mesh, which is drawn round its own foot, where
+    /// it stands.
+    pub fn placed(&self, position: Point3, heading: f64) -> Mesh {
+        let (sin, cos) = heading.sin_cos();
+        let mut mesh = self.clone();
+        for point in &mut mesh.positions {
+            *point = Point3::new(
+                position.x + point.x * cos - point.y * sin,
+                position.y + point.x * sin + point.y * cos,
+                position.z + point.z,
+            );
+        }
+        mesh
     }
 
     pub fn is_empty(&self) -> bool {
@@ -251,6 +398,24 @@ impl Mesh {
         }
     }
 
+    /// Adds triangles that are already mapped, their coordinates in repeats of the
+    /// texture rather than in metres: a model's, which its file says.
+    pub fn append(
+        &mut self,
+        positions: &[Point3],
+        uvs: &[[f64; 2]],
+        triangles: &[[u32; 3]],
+        slot: usize,
+    ) {
+        debug_assert_eq!(positions.len(), uvs.len());
+        let base = self.positions.len() as u32;
+        self.positions.extend_from_slice(positions);
+        self.uvs.extend_from_slice(uvs);
+        for triangle in triangles {
+            self.push_triangle(triangle.map(|index| base + index), slot);
+        }
+    }
+
     /// Metres of surface per repeat of the texture in `slot`, or [`TEXTURE_SCALE`]
     /// for a material without one.
     fn texture_scale(&self, slot: usize) -> f64 {
@@ -264,6 +429,8 @@ impl Mesh {
     fn push_triangle(&mut self, triangle: [u32; 3], slot: usize) {
         self.triangles.push(triangle);
         self.slots.push(slot);
+        self.owners.push(self.owner);
+        self.parts.push(self.part);
     }
 
     /// Whether every triangle uses the same slot, which is what lets the FBX say so

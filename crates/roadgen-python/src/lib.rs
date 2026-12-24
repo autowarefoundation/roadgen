@@ -12,7 +12,6 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
-use roadgen_core::builder::CrossSectionSpec;
 use roadgen_core::builder::{LaneRef, LaneSpec, MapBuilder, RoadSpec};
 use roadgen_core::geometry::{
     Alignment, Curve3, LaneHeight, Point3, Poly3Profile, SamplingConfig, Taper, WidthProfile,
@@ -22,9 +21,7 @@ use roadgen_core::id::{
     TinSurfaceId,
 };
 use roadgen_core::map::{MapMetadata, Projection, TrafficHandedness};
-use roadgen_core::semantics::{
-    BoundaryMarking, LaneType, MarkingColor, Pavement, PavementProfile, RoadMarking, RoadType,
-};
+use roadgen_core::semantics::{BoundaryMarking, LaneType, MarkingColor, RoadMarking, RoadType};
 use roadgen_core::topology::{Direction, LaneEnd, LateralSide, RoadEnd};
 use roadgen_core::units::{GeoOrigin, PositiveWidth, SpeedLimit};
 use roadgen_core::validation::{UnvalidatedMap, ValidatedMap, ValidationConfig};
@@ -32,7 +29,11 @@ use roadgen_core::validation::{UnvalidatedMap, ValidatedMap, ValidationConfig};
 use roadgen_buildings::Rules as BuildingRules;
 use roadgen_carla::environment::{self, HeapSpec, PadSpec, PitSpec, RampSpec};
 
+mod assets;
+mod edit;
+mod frames;
 mod highway;
+mod scene;
 mod trace;
 
 fn value_error<E: std::fmt::Display>(error: E) -> PyErr {
@@ -103,6 +104,15 @@ fn parse_marking(value: &str, color: &str) -> PyResult<BoundaryMarking> {
     Ok(BoundaryMarking::new(marking, color))
 }
 
+/// A lane's width from `(station, metres)` pairs.
+fn width_profile_of(knots: Vec<(f64, f64)>, taper: &str) -> PyResult<WidthProfile> {
+    let knots = knots
+        .into_iter()
+        .map(|(station, metres)| Ok((station, PositiveWidth::new(metres).map_err(value_error)?)))
+        .collect::<PyResult<Vec<_>>>()?;
+    WidthProfile::new(knots, parse_taper(taper)?).map_err(value_error)
+}
+
 fn parse_taper(value: &str) -> PyResult<Taper> {
     match value.to_ascii_lowercase().as_str() {
         "linear" => Ok(Taper::Linear),
@@ -167,16 +177,7 @@ impl PyLane {
         // lane that narrows or widens; `width` alone is the same width throughout.
         let profile = match width_profile {
             None => WidthProfile::constant(PositiveWidth::new(width).map_err(value_error)?),
-            Some(knots) => WidthProfile::new(
-                knots
-                    .into_iter()
-                    .map(|(station, metres)| {
-                        Ok((station, PositiveWidth::new(metres).map_err(value_error)?))
-                    })
-                    .collect::<PyResult<Vec<_>>>()?,
-                parse_taper(taper)?,
-            )
-            .map_err(value_error)?,
+            Some(knots) => width_profile_of(knots, taper)?,
         };
         let mut spec = LaneSpec::new(profile, parse_direction(direction)?)
             .with_type(parse_lane_type(type_)?)
@@ -576,6 +577,16 @@ pub struct PyMap {
     /// What generating the places onto the map last came to: where a rule could
     /// not be kept, or only just.
     notes: Vec<String>,
+    /// How the roads' surface is built, for every export that builds one.
+    surface: roadgen_carla::SurfaceConfig,
+    /// Where the files of the map's assets are kept.
+    asset_root: PathBuf,
+    /// The 3D scene generated from the map as it is, if it was asked for.
+    scene: Option<scene::KeptScene>,
+    /// The assets' models, read.
+    shelf: roadgen_carla::Shelf,
+    /// How many times what the scene is generated from has changed.
+    revision: u64,
 }
 
 /// Where a map comes from: the builder its roads are added to, or a file it was
@@ -611,6 +622,11 @@ impl PyMap {
             land: None,
             places: environment::Places::default(),
             notes: Vec::new(),
+            surface: roadgen_carla::SurfaceConfig::default(),
+            asset_root: PathBuf::new(),
+            scene: None,
+            shelf: roadgen_carla::Shelf::default(),
+            revision: 0,
         }
     }
 }
@@ -669,6 +685,11 @@ impl PyMap {
             land: None,
             places: environment::Places::default(),
             notes: Vec::new(),
+            surface: roadgen_carla::SurfaceConfig::default(),
+            asset_root: PathBuf::new(),
+            scene: None,
+            shelf: roadgen_carla::Shelf::default(),
+            revision: 0,
         })
     }
 
@@ -726,20 +747,8 @@ impl PyMap {
                 )))
             }
         };
-        let reference_line = match (start, end, points, alignment) {
-            (Some(start), Some(end), None, None) => {
-                Curve3::line(point(start), point(end)).map_err(value_error)?
-            }
-            (None, None, Some(points), None) => {
-                Curve3::polyline(points.into_iter().map(point)).map_err(value_error)?
-            }
-            (None, None, None, Some(alignment)) => alignment.curve()?,
-            _ => {
-                return Err(PyValueError::new_err(
-                    "pass exactly one of start= with end=, points=, or alignment=",
-                ))
-            }
-        };
+        let reference_line = edit::reference_line(start, end, points, alignment)?
+            .ok_or_else(|| PyValueError::new_err(edit::ONE_SHAPE))?;
         let mut spec = RoadSpec::new(
             reference_line,
             lanes.into_iter().map(|lane| lane.spec).collect(),
@@ -754,20 +763,8 @@ impl PyMap {
         if let Some(limit) = speed_limit_kph {
             spec = spec.with_speed_limit(SpeedLimit::from_kph(limit).map_err(value_error)?);
         }
-        // Further cross-sections, each taking over at its station. Use these where
-        // the *number* of lanes changes; a lane that only tapers stays in one
-        // cross-section and carries a width profile instead.
-        for (station, section_lanes) in cross_sections.unwrap_or_default() {
-            if section_lanes.is_empty() {
-                return Err(PyValueError::new_err(format!(
-                    "the cross-section at station {station} has no lanes"
-                )));
-            }
-            spec.cross_sections.push(CrossSectionSpec {
-                station,
-                lanes: section_lanes.into_iter().map(|lane| lane.spec).collect(),
-            });
-        }
+        spec.cross_sections
+            .extend(edit::cross_sections(cross_sections.unwrap_or_default())?);
         if let Some(points) = superelevation {
             // `(station, radians)` pairs, straight between them and flat outside —
             // the shape a caller describes a bank in.
@@ -775,18 +772,7 @@ impl PyMap {
                 .with_superelevation(Poly3Profile::piecewise_linear(points).map_err(value_error)?);
         }
         if let Some(spans) = pavement {
-            // `(station, surface)` pairs, each surface holding to the next station.
-            let spans = spans
-                .into_iter()
-                .map(|(station, surface)| {
-                    Pavement::parse(&surface)
-                        .map(|pavement| (station, pavement))
-                        .ok_or_else(|| {
-                            PyValueError::new_err(format!("unknown surface {surface:?}"))
-                        })
-                })
-                .collect::<PyResult<Vec<_>>>()?;
-            spec = spec.with_pavement(PavementProfile::new(spans).map_err(PyValueError::new_err)?);
+            spec = spec.with_pavement(edit::pavement(spans)?);
         }
         if let Some(form) = form {
             spec = spec.with_form(highway::form_of_way(form)?);
@@ -2082,6 +2068,15 @@ impl PyMap {
                 .as_ref()
                 .map(|path| path.to_string_lossy()),
         )?;
+        report.set_item("assets", written.assets)?;
+        report.set_item(
+            "assets_fbx",
+            written
+                .assets_fbx
+                .iter()
+                .map(|path| path.to_string_lossy())
+                .collect::<Vec<_>>(),
+        )?;
         report.set_item("lights", written.lights)?;
         report.set_item("signs", written.signs)?;
         report.set_item("meshes", written.meshes)?;
@@ -3215,6 +3210,54 @@ impl PyMap {
             .collect())
     }
 
+    /// The ID of the road a lane is of.
+    fn lane_road(&mut self, lane: &str) -> PyResult<String> {
+        self.ensure_built()?;
+        let map = self.built.as_ref().expect("just built");
+        map.lane(&LaneId::parse_printed(lane))
+            .map(|held| held.road.to_string())
+            .ok_or_else(|| PyValueError::new_err(format!("no such lane: {lane}")))
+    }
+
+    /// The vertices of a lane's two edges, `(left, right)`, in travel order.
+    #[allow(clippy::type_complexity)]
+    fn lane_boundaries(
+        &mut self,
+        lane: String,
+    ) -> PyResult<(Vec<(f64, f64, f64)>, Vec<(f64, f64, f64)>)> {
+        self.ensure_built()?;
+        let map = self.built.as_ref().expect("just built");
+        let sampling = map.metadata.sampling;
+        let lane = map
+            .lane(&LaneId::from_raw(lane.clone()))
+            .ok_or_else(|| PyValueError::new_err(format!("no such lane: {lane}")))?;
+        let travel = lane.travel_geometry(sampling).map_err(value_error)?;
+        let edge = |curve: &roadgen_core::geometry::Curve3| -> PyResult<Vec<(f64, f64, f64)>> {
+            let line = curve.to_polyline(sampling).map_err(value_error)?;
+            Ok(line.points().iter().map(|p| (p.x, p.y, p.z)).collect())
+        };
+        Ok((edge(&travel.left)?, edge(&travel.right)?))
+    }
+
+    /// A road's reference line, as `(station, point)` pairs: what `elevation` and the
+    /// stations of a width are measured along.
+    #[allow(clippy::type_complexity)]
+    fn reference_line(&mut self, road: String) -> PyResult<Vec<(f64, (f64, f64, f64))>> {
+        self.ensure_built()?;
+        let map = self.built.as_ref().expect("just built");
+        let road = map
+            .road(&RoadId::parse_printed(&road))
+            .ok_or_else(|| PyValueError::new_err(format!("no such road: {road}")))?;
+        let samples = road
+            .reference_line
+            .samples(map.metadata.sampling)
+            .map_err(value_error)?;
+        Ok(samples
+            .iter()
+            .map(|s| (s.station, (s.point.x, s.point.y, s.point.z)))
+            .collect())
+    }
+
     /// The vertices of a lane's centreline, in travel order.
     fn lane_centerline(&mut self, lane: String) -> PyResult<Vec<(f64, f64, f64)>> {
         self.ensure_built()?;
@@ -3248,6 +3291,8 @@ impl PyMap {
 impl PyMap {
     fn invalidate(&mut self) {
         self.built = None;
+        self.scene = None;
+        self.revision += 1;
         self.fingerprint = None;
     }
 
@@ -3314,6 +3359,10 @@ impl PyMap {
         };
         let mut notes = Vec::new();
         if places != environment::Places::default() {
+            let places = environment::Places {
+                fixed_ground: self.surface.ground_fixed,
+                ..places
+            };
             notes = environment::generate(&mut map, &places)
                 .map_err(value_error)?
                 .notes;
@@ -3394,6 +3443,8 @@ impl PyMap {
             Some(name) => roadgen_carla::PackageConfig::new(name),
             None => roadgen_carla::PackageConfig::for_map(map),
         };
+        config.surfaces = self.surface;
+        config.assets = self.asset_root.clone();
         if let Some(package) = package {
             config = config.with_package(package);
         }
@@ -3668,10 +3719,13 @@ fn read_opendrive(
 fn read_proto(path: PathBuf) -> PyResult<PyMap> {
     let map = roadgen_proto::read(&path).map_err(value_error)?;
     let mut trace = roadgen_core::trace::Trace::imported(roadgen_proto::TRACE_FORMAT);
+    let folder = path.parent().map(PathBuf::from).unwrap_or_default();
     trace.files.push(path);
     // Nothing to note: the document is the IR, and nothing was approximated. It is
     // held to the checks the map it was written from was, which the IR records.
-    Ok(PyMap::from_read(map, Vec::new(), trace))
+    let mut read = PyMap::from_read(map, Vec::new(), trace);
+    read.asset_root = folder;
+    Ok(read)
 }
 
 /// The Protocol Buffers schema of the IR, as `{import path: source}` in
@@ -3787,6 +3841,11 @@ fn _roadgen(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<highway::PyCorridorPlan>()?;
     module.add_class::<PyAlignment>()?;
     module.add_class::<trace::PyTrace>()?;
+    module.add_class::<scene::PyMesh>()?;
+    module.add_class::<assets::PyAttachment>()?;
+    module.add_function(wrap_pyfunction!(scene::mesh_materials, module)?)?;
+    module.add_function(wrap_pyfunction!(scene::measure, module)?)?;
+    module.add_function(wrap_pyfunction!(scene::semantic_classes, module)?)?;
     module.add_function(wrap_pyfunction!(read_opendrive, module)?)?;
     module.add_function(wrap_pyfunction!(read_proto, module)?)?;
     module.add_function(wrap_pyfunction!(proto_schema, module)?)?;

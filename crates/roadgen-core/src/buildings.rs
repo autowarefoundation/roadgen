@@ -225,6 +225,18 @@ impl RoofShape {
             RoofShape::Pyramidal => "pyramidal",
         }
     }
+
+    pub fn parse(value: &str) -> Option<RoofShape> {
+        [
+            RoofShape::Flat,
+            RoofShape::Skillion,
+            RoofShape::Gabled,
+            RoofShape::Hipped,
+            RoofShape::Pyramidal,
+        ]
+        .into_iter()
+        .find(|shape| shape.as_str() == value)
+    }
 }
 
 /// A part's roof.

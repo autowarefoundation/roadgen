@@ -1,0 +1,1050 @@
+"""The map's 3D scene as a thing that is kept, and what has to change in it when the map
+does.
+
+`Map.meshes` says what the scene is. This says what is different: a `SceneManager` holds
+the scene's last `SceneState`, looks at the map again when told to, and gives a
+`ScenePatch` of the operations between the two, each on an object that has the same name
+before and after. Whatever draws the scene applies the patch and touches nothing else.
+`roadgen.blender` is one such; nothing here needs Blender, or knows of it.
+
+    manager = SceneManager(road_map, tile_size=100.0)
+    road_map.update_road("road/main", speed_limit_kph=40)   # nothing to draw: no patch
+    road_map.update_asset("house", position=(12.0, 30.0, 0.0))
+    for operation in manager.update().operations:
+        print(operation["op"], operation["id"])             # UPDATE_TRANSFORM asset/house
+
+A state is made of plain values and of meshes, which are named by what is in them. The
+values are a few hundred bytes an object and go in JSON; the meshes do not, and are read
+through `SceneState.arrays`. `SceneState.write` puts both in a folder, for a program that
+RoadGen is not in, and `SceneState.read` has them back.
+
+What a surface looks like is the manager's as well: `set_look` puts other colours and
+pictures on a material, a class of things or one element, and `set_overlay` lays a picture
+on the ground at a place on the map — dirt, a crack, tyre marks, an orthophoto. Neither
+moves a vertex, so neither makes a mesh anew.
+"""
+
+import hashlib
+import json
+import math
+import os
+import tempfile
+
+__all__ = [
+    "OPERATIONS",
+    "SKY_CLASS",
+    "DependencyGraph",
+    "SceneManager",
+    "ScenePatch",
+    "SceneState",
+]
+
+FORMAT = "roadgen-scene"
+VERSION = 1
+
+#: What a patch may ask for.
+OPERATIONS = (
+    "CREATE_OBJECT",
+    "DELETE_OBJECT",
+    "UPDATE_TRANSFORM",
+    "UPDATE_MESH",
+    "REPLACE_ASSET",
+    "UPDATE_MATERIAL",
+    "UPDATE_TEXTURE",
+    "UPDATE_SEMANTICS",
+    "UPDATE_ENVIRONMENT",
+)
+
+#: The class of a pixel nothing is in, numbered as `roadgen.semantic_classes` numbers the
+#: others: CARLA's tag.
+SKY_CLASS = ("sky", 11)
+
+# What an overlay is laid on unless it says: what is walked and driven on, with its paint.
+_GROUND = ("road", "road_marking", "sidewalk", "gutter", "curb", "terrain")
+
+# What each mesh file holds, one array after another, little-endian.
+_ARRAYS = (
+    ("vertices", "<f8", 3, "vertex_count"),
+    ("normals", "<f8", 3, "vertex_count"),
+    ("uvs", "<f8", 2, "vertex_count"),
+    ("triangles", "<u4", 3, "triangle_count"),
+    ("materials", "<i4", 1, "triangle_count"),
+    ("elements", "<i4", 1, "triangle_count"),
+)
+
+_PICTURES = {"image": "color", "normal_image": "normal", "roughness_image": "roughness"}
+
+
+def _digest(value):
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _file_digest(file):
+    with open(file, "rb") as source:
+        return hashlib.sha256(source.read()).hexdigest()
+
+
+def _under_sky(environment, digest):
+    """What a scene's document has of an `Environment`: its settings, and the digest of
+    each picture of the sky, since where that is does not say what it is."""
+    files = environment.skybox
+    files = [files] if isinstance(files, str) else files or []
+    return {"environment": environment.to_dict(), "sky": [digest(file) for file in files]}
+
+
+def _contents(value):
+    """`value` with no file named that is known by what is in it: the same scene in
+    another folder is the same scene."""
+    if isinstance(value, dict):
+        known = "sha256" in value
+        return {
+            name: None if name == "skybox" else _contents(held)
+            for name, held in value.items()
+            if not (known and name == "file")
+        }
+    return [_contents(held) for held in value] if isinstance(value, list) else value
+
+
+class SceneState:
+    """The scene at one moment. `objects` is every object by its ID, `materials` every
+    material they wear by its key, and `environment` an `Environment.to_dict()`: plain
+    values all, not to be changed in place. `revision` is a digest of them, so two states
+    that are the same have the same one, whoever made them and in whatever order."""
+
+    def __init__(self, document, meshes, before=None):
+        self.document = document
+        # The entries whose digest is known, and it: those of the state before this one
+        # that are in this one too need not be read again.
+        self._digests = {} if before is None else before._digests
+        # By digest: something with `arrays()`, or the path of a file.
+        self._meshes = meshes
+        self._revision = None
+
+    @property
+    def objects(self):
+        return self.document["objects"]
+
+    @property
+    def materials(self):
+        return self.document["materials"]
+
+    @property
+    def environment(self):
+        return self.document["environment"]
+
+    def with_environment(self, environment):
+        """This state under another `Environment`."""
+        document = {**self.document, **_under_sky(environment, _file_digest)}
+        return SceneState(document, self._meshes, self)
+
+    @property
+    def around(self):
+        """The environment and what its pictures are, to compare."""
+        return self.document["environment"], self.document["sky"]
+
+    @property
+    def revision(self):
+        if self._revision is None:
+            known, digests = self._digests, {}
+            for name, entry in self.objects.items():
+                held = known.get(name)
+                if held is None or held[0] is not entry:
+                    held = entry, _digest(_contents(entry))
+                digests[name] = held
+            self._digests = digests
+            rest = {name: held for name, held in self.document.items() if name != "objects"}
+            objects = {name: digest for name, (_, digest) in digests.items()}
+            self._revision = _digest([_contents(rest), objects])
+        return self._revision
+
+    def arrays(self, object_id):
+        """An object's mesh as numpy arrays by name: `vertices`, `normals`, `uvs`,
+        `triangles`, and for each triangle `materials`, an index into the entry's
+        `materials`, and `elements`, one into its `elements` or -1."""
+        entry = self.objects[object_id]
+        held = self._meshes[entry["mesh"]]
+        if not isinstance(held, str):
+            return held.arrays()
+        import numpy
+
+        with open(held, "rb") as file:
+            data = file.read()
+        out, start = {}, 0
+        for name, kind, width, count in _ARRAYS:
+            array = numpy.frombuffer(data, kind, entry[count] * width, start)
+            start += array.nbytes
+            out[name] = array.reshape(-1, width) if width > 1 else array
+        if start != len(data):
+            raise ValueError("%s is not the size the scene says" % held)
+        return out
+
+    def write(self, directory, cache="cache/meshes", prune=True):
+        """Puts the state in a folder: `scene_manifest.json`, `environment.json`, and
+        under `cache` each mesh as `<digest>.bin`. A mesh that is there already is not
+        written again. Those of the state that was there before and not of this one are
+        removed, unless `prune` is false. Returns how many meshes were written."""
+        directory = os.path.abspath(os.fspath(directory))
+        folder = os.path.join(directory, cache)
+        os.makedirs(folder, exist_ok=True)
+        stale = set()
+        if prune and os.path.exists(os.path.join(directory, "scene_manifest.json")):
+            try:
+                with open(os.path.join(directory, "scene_manifest.json"), encoding="utf-8") as f:
+                    before = json.load(f)
+                stale = {entry.get("mesh") for entry in before["objects"].values()}
+            except (ValueError, KeyError, AttributeError):
+                pass
+        written = 0
+        for name, held in self._meshes.items():
+            path = os.path.join(folder, name + ".bin")
+            stale.discard(name)
+            if os.path.exists(path):
+                continue
+            if isinstance(held, str):
+                with open(held, "rb") as file:
+                    data = file.read()
+            else:
+                data = b"".join(
+                    (
+                        held.vertex_bytes(),
+                        held.normal_bytes(),
+                        held.uv_bytes(),
+                        held.triangle_bytes(),
+                        held.material_bytes(),
+                        held.element_bytes(),
+                    )
+                )
+            _write(path, data)
+            written += 1
+        for name in stale - {None}:
+            path = os.path.join(folder, name + ".bin")
+            if os.path.exists(path):
+                os.remove(path)
+        document = _with_files(self.document, lambda file: _relative(file, directory))
+        environment = document.pop("environment")
+        document["cache"] = cache
+        for name, value in (
+            ("scene_manifest.json", document),
+            ("environment.json", environment),
+        ):
+            text = json.dumps(value, indent=1, ensure_ascii=False) + "\n"
+            _write(os.path.join(directory, name), text.encode("utf-8"))
+        return written
+
+    @classmethod
+    def read(cls, directory):
+        """The state `write` put in a folder."""
+        directory = os.path.abspath(os.fspath(directory))
+        path = os.path.join(directory, "scene_manifest.json")
+        with open(path, encoding="utf-8") as file:
+            document = json.load(file)
+        if document.get("format") != FORMAT or document.get("version") != VERSION:
+            raise ValueError("%s is no scene this version of roadgen reads" % path)
+        with open(os.path.join(directory, "environment.json"), encoding="utf-8") as file:
+            document["environment"] = json.load(file)
+        folder = os.path.join(directory, document.pop("cache"))
+        document = _with_files(
+            document, lambda file: os.path.normpath(os.path.join(directory, file))
+        )
+        names = {entry["mesh"] for entry in document["objects"].values()} - {None}
+        return cls(document, {name: os.path.join(folder, name + ".bin") for name in names})
+
+
+def _write(path, data):
+    # Under another name first: a file half written has the name of a whole one.
+    partial = "%s.%d.part" % (path, os.getpid())
+    with open(partial, "wb") as file:
+        file.write(data)
+    os.replace(partial, path)
+
+
+def _relative(path, directory):
+    try:
+        return os.path.relpath(path, directory).replace(os.sep, "/")
+    except ValueError:  # another drive
+        return path.replace(os.sep, "/")
+
+
+def _with_files(value, change, key=None):
+    """`value` with every path of a file in it changed: whatever is called `file`, a
+    look's pictures, the sky's or its six, and the folder of `textures`."""
+    if isinstance(value, dict):
+        return {name: _with_files(held, change, name) for name, held in value.items()}
+    if key == "skybox" and isinstance(value, list):
+        return [change(file) for file in value]
+    if isinstance(value, list):
+        return [_with_files(held, change) for held in value]
+    if (key in ("file", "skybox", "textures") or key in _PICTURES) and value is not None:
+        return change(value)
+    return value
+
+
+class ScenePatch:
+    """What takes the scene from one state to another: `operations`, each a dict with its
+    `op`, one of `OPERATIONS`, the `id` of the object it is on — or of the material, when
+    `on` is `material` — and what is now true of it. `before` and `after` are the two
+    states' revisions, and `state` is the second of them, where the meshes are.
+
+    A patch is for a scene at `before`. One that is at `after` has had it already; one at
+    anything else is not the scene it was made for, and has to be made to match `state`
+    from whatever it is.
+    """
+
+    def __init__(self, before, after, operations, state):
+        self.before, self.after = before, after
+        self.operations, self.state = operations, state
+
+    def __bool__(self):
+        return bool(self.operations)
+
+    def __len__(self):
+        return len(self.operations)
+
+    def ids(self, *kinds):
+        """The IDs operated on, by any of `kinds` or by all."""
+        return [held["id"] for held in self.operations if not kinds or held["op"] in kinds]
+
+    def counts(self):
+        out = {}
+        for held in self.operations:
+            out[held["op"]] = out.get(held["op"], 0) + 1
+        return out
+
+    def to_dict(self):
+        """The patch as plain values, for a log: its meshes by their digests."""
+        return {"before": self.before, "after": self.after, "operations": self.operations}
+
+    def __repr__(self):
+        held = ", ".join("%s=%d" % item for item in self.counts().items())
+        return "ScenePatch(%s)" % (held or "nothing")
+
+    @classmethod
+    def between(cls, before, after):
+        """The patch from one `SceneState` to another. `before` may be `None`: nothing."""
+        operations = []
+        if before is not None and before.revision == after.revision:
+            return cls(before.revision, after.revision, operations, after)
+        old = before.objects if before is not None else {}
+        add = operations.append
+        for name in old:
+            if name not in after.objects:
+                add({"op": "DELETE_OBJECT", "id": name})
+        if before is not None:
+            for key, look in after.materials.items():
+                was = before.materials.get(key)
+                if was is not None and was != look:
+                    pictures = ("images", "overlays", "uv_scale")
+                    changed = any(was.get(part) != look.get(part) for part in pictures)
+                    kind = "UPDATE_TEXTURE" if changed else "UPDATE_MATERIAL"
+                    add({"op": kind, "on": "material", "id": key})
+        for name, entry in after.objects.items():
+            was = old.get(name)
+            if was is None:
+                add({"op": "CREATE_OBJECT", "id": name, "mesh": entry["mesh"]})
+            elif was is not entry and was != entry:
+                operations.extend(_changes(name, was, entry))
+        if before is None or before.around != after.around:
+            add({"op": "UPDATE_ENVIRONMENT", "id": "environment"})
+        return cls(
+            before.revision if before is not None else None, after.revision, operations, after
+        )
+
+
+def _changes(name, was, entry):
+    def differ(*keys):
+        return any(was.get(key) != entry.get(key) for key in keys)
+
+    asset, before = entry.get("asset"), was.get("asset")
+    if (asset is None) != (before is None) or was["generation"] != entry["generation"]:
+        yield {"op": "DELETE_OBJECT", "id": name}
+        yield {"op": "CREATE_OBJECT", "id": name, "mesh": entry["mesh"]}
+        return
+    drawn = False
+    if asset is not None and (
+        asset["sha256"] != before["sha256"]
+        or asset["file"] != before["file"]
+        or (entry["mesh"] is None) != (was["mesh"] is None)
+    ):
+        drawn = True
+        yield {"op": "REPLACE_ASSET", "id": name, "file": asset["file"]}
+    elif differ("mesh"):
+        drawn = True
+        yield {"op": "UPDATE_MESH", "id": name, "mesh": entry["mesh"]}
+    if asset is not None and any(
+        asset[key] != before[key] for key in ("position", "orientation", "scale")
+    ):
+        place = {key: asset[key] for key in ("position", "orientation", "scale")}
+        yield {"op": "UPDATE_TRANSFORM", "id": name, **place}
+    if differ("materials", "own", "look") and not drawn:
+        yield {"op": "UPDATE_TEXTURE", "on": "object", "id": name}
+    if differ("name", "class", "elements", "evidence", "tile", "component", "grounds"):
+        yield {"op": "UPDATE_SEMANTICS", "id": name}
+
+
+class DependencyGraph:
+    """What each part of a scene is made from. The nodes are IR elements and objects of
+    the scene by their IDs, `material:<key>`, `image:<file>` and `tile:<x>_<y>`."""
+
+    def __init__(self, state):
+        self._on = {}
+        self._of = {}
+        roads = {}
+        for name, entry in state.objects.items():
+            for element in entry["elements"]:
+                self._add(name, element)
+            for ground in entry.get("grounds", ()):
+                self._add(name, ground)
+            if "join_of" in entry:
+                self._add(name, entry["join_of"])
+            if "asset" in entry:
+                self._add(name, "image:%s" % entry["asset"]["file"])
+            for key in entry["materials"]:
+                self._add(name, "material:%s" % key)
+            if entry["tile"] is not None:
+                self._add("tile:%d_%d" % tuple(entry["tile"]), name)
+            if entry["class"] != "terrain" and entry["generation"] == "procedural":
+                roads.setdefault(tuple(entry["tile"] or ()), set()).update(entry["elements"])
+        # The land meets whatever stands in its square and in those round it.
+        for name, entry in state.objects.items():
+            if entry["class"] != "terrain" or entry["generation"] != "procedural":
+                continue
+            near = [()]
+            if entry["tile"] is not None:
+                x, y = entry["tile"]
+                near = [(x + i, y + j) for i in (-1, 0, 1) for j in (-1, 0, 1)]
+            for square in near:
+                for element in roads.get(square, ()):
+                    self._add(name, element)
+        for key, look in state.materials.items():
+            pictures = list(look["images"].values())
+            pictures += [overlay["image"] for overlay in look["overlays"]]
+            for picture in pictures:
+                self._add("material:%s" % key, "image:%s" % picture["file"])
+
+    def _add(self, node, on):
+        if node != on:
+            self._on.setdefault(node, set()).add(on)
+            self._of.setdefault(on, set()).add(node)
+
+    def made_from(self, node):
+        """What `node` is made from, directly."""
+        return sorted(self._on.get(node, ()))
+
+    def dependents(self, *nodes):
+        """Everything that may be different once any of `nodes` is, near or far."""
+        seen, left = set(), list(nodes)
+        while left:
+            for node in self._of.get(left.pop(), ()):
+                if node not in seen:
+                    seen.add(node)
+                    left.append(node)
+        return sorted(seen)
+
+
+class SceneManager:
+    """Keeps the scene of a map. `state` is the one last seen; `update` looks again.
+
+    `tile_size` cuts the generated meshes into squares of the plan that many metres
+    across: what an edit changes is then the squares it is in, and `region` can leave the
+    rest out. `textures` is a folder `fetch_textures` filled. `buildings` and `furniture`
+    are `Map.meshes`'. `environment` is an `Environment` or the name of a preset.
+    """
+
+    def __init__(
+        self,
+        road_map,
+        tile_size=None,
+        environment="clear",
+        textures=None,
+        buildings=None,
+        furniture=None,
+        region=None,
+        cache=None,
+    ):
+        from .environment import Environment
+
+        if isinstance(environment, str):
+            environment = Environment.preset(environment)
+        self.map = road_map
+        self.tile_size = None if tile_size is None else float(tile_size)
+        self.environment = environment
+        self.textures = None if textures is None else os.path.abspath(os.fspath(textures))
+        self.buildings, self.furniture = buildings, furniture
+        self.region = region
+        self.looks = {}
+        self.overlays = {}
+        self.state = None
+        self.cache = cache
+        self._files = {}
+        self._joined = {}
+        # What the generated meshes were given, for the ones that are as they were.
+        self._given = (None, {})
+
+    def settings(self):
+        """Everything it was told, as plain values: `from_settings` has it again."""
+        return {
+            "tile_size": self.tile_size,
+            "environment": self.environment.to_dict(),
+            "textures": self.textures,
+            "buildings": self.buildings,
+            "furniture": self.furniture,
+            "region": self.region,
+            "looks": self.looks,
+            "overlays": self.overlays,
+        }
+
+    @classmethod
+    def from_settings(cls, road_map, settings, cache=None):
+        from .environment import Environment
+
+        settings = dict(settings)
+        looks, overlays = settings.pop("looks", {}), settings.pop("overlays", {})
+        if "environment" in settings:
+            settings["environment"] = Environment.from_dict(settings["environment"])
+        manager = cls(road_map, cache=cache, **settings)
+        manager.looks.update(looks)
+        manager.overlays.update(overlays)
+        return manager
+
+    # What it looks like
+
+    def set_look(
+        self,
+        target,
+        color=None,
+        roughness=None,
+        metallic=None,
+        image=None,
+        normal_image=None,
+        roughness_image=None,
+        uv_scale=None,
+    ):
+        """What a surface looks like, in place of what was said of it before, and without
+        changing its shape. `target` is one of `roadgen.mesh_materials`, one of
+        `roadgen.semantic_classes`, the ID of an element — whose triangles alone it is
+        then for — or an asset's. The last of those that says something wins.
+
+        `color` is linear RGB, and `image` a picture laid by the mesh's own UVs, which on
+        generated ground are in metres along and across; `uv_scale` lays it that many
+        times as large. Nothing given takes the look away."""
+        look = {}
+        if color is not None:
+            look["color"] = [float(value) for value in color]
+        for name, value in (
+            ("roughness", roughness),
+            ("metallic", metallic),
+            ("uv_scale", uv_scale),
+        ):
+            if value is not None:
+                look[name] = float(value)
+        for name, file in (
+            ("image", image),
+            ("normal_image", normal_image),
+            ("roughness_image", roughness_image),
+        ):
+            if file is not None:
+                look[name] = _existing(file)
+        self._target(target)
+        if look:
+            self.looks[target] = look
+        else:
+            self.looks.pop(target, None)
+
+    def _target(self, name):
+        from ._roadgen import mesh_materials, semantic_classes
+
+        if name in mesh_materials():
+            return "material"
+        if name in semantic_classes():
+            return "class"
+        if name.startswith("asset/"):
+            return "asset"
+        if "/" in name:
+            return "element"
+        raise ValueError("%r is no material, no semantic class and no element's ID" % name)
+
+    def set_overlay(
+        self,
+        overlay_id,
+        image,
+        position,
+        size,
+        heading=0.0,
+        opacity=1.0,
+        roughness=None,
+        classes=None,
+        elements=None,
+        reach=2.0,
+    ):
+        """Lays a picture on the ground, straight down: `position` is its middle on the
+        map, `(x, y)` or `(x, y, z)`; `size` its width and height in metres, the top of
+        the picture towards `heading`, radians anticlockwise from east, so that `pi / 2`
+        is north up. Its own transparency is kept, and `opacity` multiplies it.
+        `roughness` is what the ground is where the picture is: low for oil or water.
+
+        It is on what is of `classes` — whatever is walked or driven on, unless said — or
+        draws one of `elements`, and with a `z`, on what is within `reach` of it: the
+        road on the bridge and not the one below. The same `overlay_id` again is the same
+        overlay, changed. No mesh is, and what the map is exported to does not have it.
+        """
+        from ._roadgen import semantic_classes
+
+        position = [float(value) for value in position]
+        size = [float(value) for value in size]
+        if len(position) not in (2, 3) or len(size) != 2 or min(size) <= 0.0:
+            raise ValueError("an overlay has a position and a width and a height")
+        unknown = set(classes or ()) - set(semantic_classes())
+        if unknown:
+            raise ValueError("no semantic classes %s" % sorted(unknown))
+        self.overlays[str(overlay_id)] = {
+            "image": _existing(image),
+            "position": position,
+            "size": size,
+            "heading": float(heading),
+            "opacity": float(opacity),
+            "roughness": None if roughness is None else float(roughness),
+            "classes": sorted(classes) if classes is not None else None,
+            "elements": sorted(elements) if elements is not None else None,
+            "reach": float(reach),
+        }
+
+    def remove_overlay(self, overlay_id):
+        del self.overlays[overlay_id]
+
+    # Looking again
+
+    def update(self, road_map=None):
+        """Looks at the map — another one, if given — and returns the `ScenePatch` from
+        the last state to this one, which is `state` from now on. With nothing changed it
+        is empty."""
+        if road_map is not None and road_map is not self.map:
+            self.map = road_map
+            self._joined = {}
+        patch = ScenePatch.between(self.state, self.look())
+        self.state = patch.state
+        return patch
+
+    def look(self):
+        """The scene as the map has it now, as a `SceneState`."""
+        from ._roadgen import mesh_materials, semantic_classes
+
+        road_map = self.map
+        classes = semantic_classes()
+        evidence = {name: dict(held) for name, held in road_map.evidence().items()}
+        known = mesh_materials()
+        base = {}
+        objects, materials, meshes = {}, {}, {}
+        looked = self._sorted_looks()
+        overlays = [self._overlay(name, held) for name, held in self.overlays.items()]
+
+        def wear(name, looks, laid):
+            """The key of a material so changed, which is among `materials` from now."""
+            key = name
+            for target in looks:
+                key += " + " + target
+            if laid:
+                key += " + " + _digest([held["id"] for held in laid])[:12]
+            if key not in materials:
+                if name not in base:
+                    base[name] = self._material(known[name])
+                look = {**base[name], "overlays": laid}
+                for target in looks:
+                    look = self._dressed(look, self.looks[target])
+                materials[key] = look
+            return key
+
+        generated = road_map.meshes(
+            buildings=self.buildings,
+            furniture=self.furniture,
+            region=self.region,
+            tile_size=self.tile_size,
+        )
+        worn = {
+            target: self._dressed({"images": {}, "overlays": []}, change)
+            for target, change in self.looks.items()
+        }
+        told = _digest([worn, overlays, evidence, self._textures()])
+        before = self._given[1] if self._given[0] == told else {}
+        self._given = (told, {})
+        for mesh in generated:
+            held = before.get(mesh.id)
+            if held is not None and held[0]["mesh"] == mesh.digest:
+                entry, worn = held
+                objects[mesh.id] = entry
+                meshes[entry["mesh"]] = mesh
+                materials.update(worn)
+                self._given[1][mesh.id] = held
+                continue
+            kind, elements = mesh.semantic_class, mesh.elements
+            laid = [held for held in overlays if _under(held, kind, elements, mesh.bounds)]
+            slots = mesh.materials
+            whole = [kind] if kind in looked["class"] else []
+            entry = {
+                "name": mesh.name,
+                "class": kind,
+                "class_id": classes[kind],
+                "generation": "procedural",
+                "tile": None if mesh.tile is None else list(mesh.tile),
+                "elements": elements,
+                "materials": [
+                    wear(name, ([name] if name in self.looks else []) + whole, laid)
+                    for name in slots
+                ],
+                "mesh": mesh.digest,
+                "bounds": [list(corner) for corner in mesh.bounds],
+                "vertex_count": mesh.vertex_count,
+                "triangle_count": mesh.triangle_count,
+            }
+            own = {
+                element: [
+                    wear(name, ([name] if name in self.looks else []) + whole + [element], laid)
+                    for name in slots
+                ]
+                for element in elements
+                if element in looked["element"]
+            }
+            if own:
+                entry["own"] = own
+            # Of the one thing it is, if it is one.
+            if len(elements) == 1 and elements[0] in evidence:
+                entry["evidence"] = evidence[elements[0]]
+            objects[mesh.id] = entry
+            meshes[mesh.digest] = mesh
+            worn = {*entry["materials"], *(key for keys in own.values() for key in keys)}
+            self._given[1][mesh.id] = entry, {key: materials[key] for key in worn}
+        self._assets(objects, materials, meshes, classes, evidence)
+        latitude, longitude, altitude = road_map.origin
+        document = {
+            "format": FORMAT,
+            "version": VERSION,
+            "map": road_map.name,
+            "origin": {"latitude": latitude, "longitude": longitude, "altitude": altitude},
+            "projection": road_map.projection,
+            "frame": "metres, right-handed, x east, y north, z up, about the origin",
+            "tile_size": self.tile_size,
+            "classes": {**classes, SKY_CLASS[0]: SKY_CLASS[1]},
+            "objects": objects,
+            "materials": materials,
+            **_under_sky(self.environment, self._hash),
+        }
+        if self.state is not None:
+            # An asset that is as it was is the entry it had, whose digest is known.
+            for name, was in self.state.objects.items():
+                if name in objects and objects[name] is not was and objects[name] == was:
+                    objects[name] = was
+        return SceneState(document, meshes, self.state)
+
+    def _textures(self):
+        """What `fetch_textures` left in the folder, and when."""
+        if self.textures is None or not os.path.isdir(self.textures):
+            return None
+        return sorted(
+            (held.name, held.stat().st_mtime_ns, held.stat().st_size)
+            for held in os.scandir(self.textures)
+            if held.is_file()
+        )
+
+    def _sorted_looks(self):
+        out = {"material": set(), "class": set(), "element": set(), "asset": set()}
+        for target in self.looks:
+            out[self._target(target)].add(target)
+        return out
+
+    def _material(self, material):
+        look = {
+            "color": list(material["color"]),
+            "roughness": material["roughness"],
+            "metallic": 0.0,
+            "uv_scale": 1.0,
+            "images": {},
+            "overlays": [],
+        }
+        for kind, name in material["textures"].items():
+            if self.textures is None:
+                break
+            file = os.path.join(self.textures, name)
+            kind = {"diffuse": "color", "nor_gl": "normal", "rough": "roughness"}.get(kind.lower())
+            if kind is not None and os.path.exists(file):
+                look["images"][kind] = self._picture(file)
+        return look
+
+    def _dressed(self, look, change):
+        look = {**look, "images": dict(look["images"])}
+        for name in ("color", "roughness", "metallic", "uv_scale"):
+            if name in change:
+                look[name] = change[name]
+                # A stated colour is the colour, and no picture's.
+                look["images"].pop(name, None)
+        for name, kind in _PICTURES.items():
+            if name in change:
+                look["images"][kind] = self._picture(change[name])
+        return look
+
+    def _overlay(self, name, held):
+        return {**held, "id": name, "image": self._picture(held["image"])}
+
+    def _picture(self, file):
+        return {"file": file, "sha256": self._hash(file)}
+
+    def _hash(self, file):
+        """The file's digest: read again only when it was written since."""
+        state = os.stat(file)
+        stamp = (state.st_mtime_ns, state.st_size)
+        held = self._files.get(file)
+        if held is None or held[0] != stamp:
+            held = (stamp, _file_digest(file))
+            self._files[file] = held
+        return held[1]
+
+    def _assets(self, objects, materials, meshes, classes, evidence):
+        states = self.map.asset_states()
+        # The meshes made for the assets are asked for only where they are not the ones
+        # that were made last time.
+        keys = {
+            held["id"]: (held["join"], held["draped"], held["sha256"], held["file"])
+            for held in states
+        }
+        wanted = [
+            name
+            for name, key in keys.items()
+            if (key[0] or key[1]) and self._joined.get(name, (None,))[0] != key
+        ]
+        self._joined = {
+            name: held for name, held in self._joined.items() if keys.get(name) == held[0]
+        }
+        if wanted:
+            made = {name: [] for name in wanted}
+            for mesh in self.map.asset_meshes(wanted):
+                made[mesh.asset].append(mesh)
+            for name, held in made.items():
+                self._joined[name] = (keys[name], held)
+
+        for held in states:
+            name = held["id"]
+            if self.region is not None and not _touches(held["bounds"], self.region):
+                continue
+            own, join = None, None
+            for mesh in self._joined.get(name, (None, ()))[1]:
+                if mesh.generation == "join":
+                    join = mesh
+                elif held["draped"] is not None:
+                    own = mesh
+            tile = None
+            if self.tile_size is not None:
+                x, y, _ = held["position"]
+                tile = [math.floor(x / self.tile_size), math.floor(y / self.tile_size)]
+            shared = {
+                "class": held["semantic_class"],
+                "class_id": classes[held["semantic_class"]],
+                "tile": tile,
+                "elements": held["elements"],
+            }
+            if name in evidence:
+                shared["evidence"] = evidence[name]
+            entry = {
+                "name": name,
+                **shared,
+                "generation": "external",
+                "materials": [],
+                "mesh": None,
+                "bounds": [list(corner) for corner in held["bounds"]],
+                "asset": {
+                    "id": name,
+                    "file": os.path.abspath(held["file"]),
+                    "sha256": held["sha256"] or self._hash(held["file"]),
+                    "position": list(held["position"]),
+                    "orientation": list(held["orientation"]),
+                    "scale": list(held["scale"]),
+                    "mode": held["mode"],
+                },
+            }
+            if held["component"] is not None:
+                entry["component"] = held["component"]
+            if held["collision"] is not None:
+                entry["asset"]["collision"] = held["collision"]
+            if name in self.looks:
+                entry["look"] = self._dressed({"images": {}, "overlays": []}, self.looks[name])
+            if own is not None:
+                self._made(entry, own, materials, meshes)
+            objects[name] = entry
+            if join is not None:
+                entry = {
+                    "name": join.name,
+                    **shared,
+                    "generation": "join",
+                    "grounds": list(held["grounds"]),
+                    "join_of": name,
+                }
+                self._made(entry, join, materials, meshes)
+                objects["join/" + name] = entry
+
+    def _made(self, entry, mesh, materials, meshes):
+        """Fills in the entry of a mesh made for an asset, and what it is painted with."""
+        entry["mesh"] = mesh.digest
+        entry["bounds"] = [list(corner) for corner in mesh.bounds]
+        entry["vertex_count"] = mesh.vertex_count
+        entry["triangle_count"] = mesh.triangle_count
+        entry["materials"] = []
+        meshes[mesh.digest] = mesh
+        pictures = mesh.material_images()
+        looks = zip(mesh.materials, mesh.material_colors, pictures)
+        for slot, (name, color, picture) in enumerate(looks):
+            look = {
+                "color": list(color[:3]),
+                "roughness": color[3],
+                "metallic": 0.0,
+                "uv_scale": 1.0,
+                "images": {},
+                "overlays": [],
+            }
+            if picture is not None:
+                look["images"]["color"] = self._kept(picture)
+            key = "%s %d %s" % (entry.get("join_of", entry["name"]), slot, name)
+            if entry["generation"] == "join":
+                key = "join/" + key
+            materials[key] = look
+            entry["materials"].append(key)
+
+    def _kept(self, data):
+        """A picture that is in a model, as a file of its own."""
+        if self.cache is None:
+            self.cache = tempfile.mkdtemp(prefix="roadgen-scene-")
+        folder = os.path.join(os.path.abspath(os.fspath(self.cache)), "images")
+        os.makedirs(folder, exist_ok=True)
+        digest = hashlib.sha256(data).hexdigest()
+        kind = ".png" if data[:4] == b"\x89PNG" else ".jpg"
+        path = os.path.join(folder, digest + kind)
+        if not os.path.exists(path):
+            _write(path, data)
+        return {"file": path, "sha256": digest}
+
+    # What follows from what
+
+    def dependencies(self):
+        """The `DependencyGraph` of the last state."""
+        if self.state is None:
+            self.update()
+        return DependencyGraph(self.state)
+
+    def affected_cameras(self, patch, cameras, before=None):
+        """Those of `cameras`, `roadgen.frames.Camera`s, whose picture `patch` may have
+        changed: with anything it changed in the view, or the shadow of it, as it was in
+        `before`, the state it was made from, or is. A light or a material that changed
+        may show anywhere, and is all of them.
+
+        Light that reaches the view by way of something that is not in it is not looked
+        for: a white wall behind the camera makes a road a little lighter, and this does
+        not say so."""
+        if not patch:
+            return []
+        if any(held["op"] == "UPDATE_ENVIRONMENT" for held in patch.operations):
+            return list(cameras)
+        touched = {held["id"] for held in patch.operations if held.get("on") == "material"}
+        names = {held["id"] for held in patch.operations} - touched
+        for name, entry in patch.state.objects.items():
+            worn = list(entry["materials"])
+            for keys in entry.get("own", {}).values():
+                worn += keys
+            if touched.intersection(worn):
+                names.add(name)
+        boxes = []
+        for state in (before, patch.state):
+            if state is not None:
+                boxes += [state.objects[n]["bounds"] for n in names if n in state.objects]
+        if before is None and any(held["op"] != "CREATE_OBJECT" for held in patch.operations):
+            # Where it was is not known, and it may have been in the view.
+            return list(cameras)
+        floor = min((entry["bounds"][0][2] for entry in patch.state.objects.values()), default=0.0)
+        shadow = _shadow(self.environment)
+        out = []
+        for camera in cameras:
+            planes = _planes(camera)
+            for low, high in boxes:
+                corners = [
+                    (x, y, z)
+                    for x in (low[0], high[0])
+                    for y in (low[1], high[1])
+                    for z in (low[2], high[2])
+                ]
+                if shadow is not None:
+                    fall = max(0.0, high[2] - floor)
+                    corners += [
+                        (x + shadow[0] * fall, y + shadow[1] * fall, z - fall)
+                        for x, y, z in corners
+                    ]
+                if not any(all(plane(corner) < 0.0 for corner in corners) for plane in planes):
+                    out.append(camera)
+                    break
+        return out
+
+
+def _existing(file):
+    file = os.path.abspath(os.fspath(file))
+    if not os.path.isfile(file):
+        raise FileNotFoundError(file)
+    return file
+
+
+def _touches(bounds, region):
+    low, high = bounds
+    west, south, east, north = region
+    return low[0] <= east and high[0] >= west and low[1] <= north and high[1] >= south
+
+
+def _under(overlay, kind, elements, bounds):
+    """Whether an overlay is on a mesh of that class and those elements, somewhere."""
+    if overlay["elements"] is not None:
+        if not set(overlay["elements"]).intersection(elements):
+            return False
+    elif kind not in (overlay["classes"] or _GROUND):
+        return False
+    x, y = overlay["position"][:2]
+    turn, (width, height) = overlay["heading"], overlay["size"]
+    # The top of the picture is towards the heading, so its width is across it.
+    across = abs(math.sin(turn)) * width / 2 + abs(math.cos(turn)) * height / 2
+    along = abs(math.cos(turn)) * width / 2 + abs(math.sin(turn)) * height / 2
+    if not _touches(bounds, (x - across, y - along, x + across, y + along)):
+        return False
+    if len(overlay["position"]) == 3:
+        z, reach = overlay["position"][2], overlay["reach"]
+        return bounds[0][2] <= z + reach and bounds[1][2] >= z - reach
+    return True
+
+
+def _shadow(environment):
+    """How far a shadow goes, east and north, for each metre it falls; `None` without a
+    sun over the horizon."""
+    if not environment.sun or environment.sun_elevation_deg <= 0.0:
+        return None
+    x, y, z = environment.sun_direction()
+    # No farther than a sun three degrees up casts one.
+    fall = max(z, 0.05)
+    return (-x / fall, -y / fall)
+
+
+def _planes(camera):
+    """The camera's four sides, its near plane and its far one, each as a function that
+    is negative outside."""
+    back = camera.pose.inverse()
+    rows, at = back.rotation(), back.position
+
+    def seen(point):
+        return [sum(a * b for a, b in zip(row, point)) + o for row, o in zip(rows, at)]
+
+    left = (-0.5 - camera.cx) / camera.fx
+    right = (camera.width - 0.5 - camera.cx) / camera.fx
+    top = (-0.5 - camera.cy) / camera.fy
+    bottom = (camera.height - 0.5 - camera.cy) / camera.fy
+
+    def of(function):
+        return lambda point: function(*seen(point))
+
+    return [
+        of(lambda x, y, z: x - left * z),
+        of(lambda x, y, z: right * z - x),
+        of(lambda x, y, z: y - top * z),
+        of(lambda x, y, z: bottom * z - y),
+        of(lambda x, y, z: z - camera.near),
+        of(lambda x, y, z: camera.far - z),
+    ]

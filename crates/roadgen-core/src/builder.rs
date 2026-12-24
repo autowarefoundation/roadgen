@@ -8,13 +8,17 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::arena::Arena;
+use crate::asset::{Asset, Evidence, MarkingStyle, Note};
+use crate::buildings::{Building, BuildingPart, Frontage, Solid};
 use crate::error::{BuildError, GeometryError};
 use crate::geometry::{
     Arc3, Bezier3, Curve3, LaneHeight, Point3, Poly3Piece, Poly3Profile, Polyline3, SamplingConfig,
     Taper, UnitVector3, Vector3, VerticalProfile, WidthProfile,
 };
 use crate::id::{
-    ConnectionId, InterchangeId, JunctionId, LaneId, ObjectId, RoadId, SurfaceFeatureId,
+    AssetId, BuildingId, BuildingPartId, ConnectionId, InterchangeId, JunctionId, LaneId, ObjectId,
+    RoadId, SurfaceFeatureId,
 };
 use crate::layout::{self, RoadGeometry, SectionLayout};
 use crate::map::{CrossSection, Lane, Map, MapMetadata, Road};
@@ -30,8 +34,12 @@ use crate::topology::{
     Direction, Junction, LaneConnection, LaneEnd, LaneEndpoint, LateralSide, RoadEnd, RoadEndpoint,
     RoadLink, RoadLinkTarget,
 };
+use crate::trace::IrRef;
 use crate::units::{PositiveWidth, SpeedLimit};
 use crate::validation::UnvalidatedMap;
+
+mod edit;
+pub use edit::ObjectEdit;
 
 /// How far a crossing reaches onto the pavement each side of the carriageway, so
 /// that it meets the walkways rather than stopping short of them.
@@ -299,6 +307,16 @@ enum ConnectOp {
     },
 }
 
+impl ConnectOp {
+    /// The lanes it joins.
+    fn ends(&self) -> [&LaneRef; 2] {
+        match self {
+            ConnectOp::Direct { from, to } | ConnectOp::ViaJunction { from, to, .. } => [from, to],
+            ConnectOp::Walkway { from, to, .. } => [&from.0, &to.0],
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum ObjectSpec {
     /// A line across a lane at one of its ends, raised by `height` metres, or
@@ -341,6 +359,35 @@ enum RuleSpec {
     },
 }
 
+impl RuleSpec {
+    /// The lanes it is about, by what it says of them.
+    fn lanes(&self) -> Vec<&Vec<LaneRef>> {
+        match self {
+            RuleSpec::TrafficLight { lanes, .. } | RuleSpec::SpeedLimit { lanes, .. } => {
+                vec![lanes]
+            }
+            RuleSpec::RightOfWay {
+                right_of_way,
+                yielding,
+                ..
+            } => vec![right_of_way, yielding],
+        }
+    }
+
+    fn lanes_mut(&mut self) -> Vec<&mut Vec<LaneRef>> {
+        match self {
+            RuleSpec::TrafficLight { lanes, .. } | RuleSpec::SpeedLimit { lanes, .. } => {
+                vec![lanes]
+            }
+            RuleSpec::RightOfWay {
+                right_of_way,
+                yielding,
+                ..
+            } => vec![right_of_way, yielding],
+        }
+    }
+}
+
 /// Collects roads, movements and semantics, then generates the map.
 #[derive(Debug, Clone)]
 pub struct MapBuilder {
@@ -356,6 +403,10 @@ pub struct MapBuilder {
     structures: Vec<(Vec<RoadSpan>, StructureSpec)>,
     interchanges: Vec<InterchangeSpec>,
     surface_features: Vec<SurfaceFeature>,
+    buildings: Vec<(Building, Vec<BuildingPart>)>,
+    assets: Arena<AssetId, Asset>,
+    evidence: Vec<Evidence>,
+    marking_styles: Vec<MarkingStyle>,
     auto_road: usize,
     auto_junction: usize,
     auto_object: usize,
@@ -382,6 +433,10 @@ impl MapBuilder {
             structures: Vec::new(),
             interchanges: Vec::new(),
             surface_features: Vec::new(),
+            buildings: Vec::new(),
+            assets: Arena::new(),
+            evidence: Vec::new(),
+            marking_styles: Vec::new(),
             auto_road: 0,
             auto_junction: 0,
             auto_object: 0,
@@ -1009,6 +1064,52 @@ impl MapBuilder {
         Ok(())
     }
 
+    /// Stands a building where one was seen, rather than where a grammar puts one:
+    /// a single part over `footprint`, up to `solid`'s roof.
+    pub fn add_building(
+        &mut self,
+        name: &str,
+        kind: impl Into<String>,
+        solid: Solid,
+        levels: u32,
+        frontage: Option<Frontage>,
+    ) -> Result<BuildingId, BuildError> {
+        let id = BuildingId::new(name);
+        if self.buildings.iter().any(|(held, _)| held.id == id) {
+            return Err(BuildError::DuplicateId(id.to_string()));
+        }
+        let part = BuildingPart {
+            id: BuildingPartId::new(format!("{name}/0")),
+            building: id.clone(),
+            solid,
+            kind: None,
+            levels: levels.max(1),
+        };
+        let building = Building {
+            id: id.clone(),
+            parts: vec![part.id.clone()],
+            kind: kind.into(),
+            frontage,
+        };
+        self.buildings.push((building, vec![part]));
+        Ok(id)
+    }
+
+    /// Takes a note of an asset, of evidence or of a line's paint. What it names is
+    /// checked when the map is validated, since a building may not have been generated
+    /// yet.
+    pub fn note(&mut self, note: Note) {
+        note.put(
+            &mut self.assets,
+            &mut self.evidence,
+            &mut self.marking_styles,
+        );
+    }
+
+    pub fn assets(&self) -> &Arena<AssetId, Asset> {
+        &self.assets
+    }
+
     fn push_object(&mut self, key: String, spec: ObjectSpec) -> Result<ObjectId, BuildError> {
         let id = ObjectId::new(key);
         if self.object_index.contains_key(&id) {
@@ -1189,6 +1290,21 @@ impl Generator {
                 .insert(feature.id.clone(), feature)
                 .map_err(|duplicate| BuildError::DuplicateId(duplicate.0.to_string()))?;
         }
+        for (building, parts) in std::mem::take(&mut self.builder.buildings) {
+            for part in parts {
+                self.map
+                    .building_parts
+                    .insert(part.id.clone(), part)
+                    .map_err(|duplicate| BuildError::DuplicateId(duplicate.0.to_string()))?;
+            }
+            self.map
+                .buildings
+                .insert(building.id.clone(), building)
+                .map_err(|duplicate| BuildError::DuplicateId(duplicate.0.to_string()))?;
+        }
+        self.map.assets = std::mem::take(&mut self.builder.assets);
+        self.map.evidence = std::mem::take(&mut self.builder.evidence);
+        self.map.marking_styles = std::mem::take(&mut self.builder.marking_styles);
         Ok(UnvalidatedMap::from_map(self.map))
     }
 
@@ -2167,9 +2283,7 @@ impl Generator {
         // own terms: a road's start is left against its direction and entered
         // along it. The sign says whether the new road runs with the lane's
         // reference line there (`+1`) or against it.
-        let start = from_lane.endpoint(from_end.as_lane_end());
         let start_tangent = horizontal(into_joint(&from_lane.centerline, from_end)?)?;
-        let end = to_lane.endpoint(to_end.as_lane_end());
         let end_tangent = horizontal(into_joint(&to_lane.centerline, to_end)?)?.reversed();
         let sign = |end: RoadEnd| match end {
             RoadEnd::End => 1.0,
@@ -2178,6 +2292,31 @@ impl Generator {
         let (start_sign, end_sign) = (sign(from_end), -sign(to_end));
         let start_width = from_lane.width_at_end(from_end.as_lane_end());
         let end_width = to_lane.width_at_end(to_end.as_lane_end());
+
+        // It carries the heights of the lanes it joins across, edge for edge, so that a
+        // raised pavement turning a corner stays raised and meets both ends without a
+        // step. Which edge of the lane at each end is the connector's left depends on
+        // which way it leaves or enters that lane's reference line.
+        let travel = |lane: &Lane, end: RoadEnd, along: bool| {
+            let (left, right) = lane.reference_edge_heights(lane.station_at_end(end.as_lane_end()));
+            if along {
+                (left, right)
+            } else {
+                (right, left)
+            }
+        };
+        let start_lift = travel(from_lane, from_end, from_end == RoadEnd::End);
+        let end_lift = travel(to_lane, to_end, to_end == RoadEnd::Start);
+        // The lanes' centrelines are lifted already, by the middle of the lift across
+        // each. The connector's reference line is the road's surface, as any road's is,
+        // so that is taken off again, along the tilt it was put on along.
+        let start_up = self.geometry[&from_lane.road].banked_up_at(from_end)?;
+        let end_up = self.geometry[&to_lane.road].banked_up_at(to_end)?;
+        let surface = |lane: &Lane, end: RoadEnd, up: Vector3, (left, right): (f64, f64)| {
+            lane.endpoint(end.as_lane_end()) - up * ((left + right) / 2.0)
+        };
+        let start = surface(from_lane, from_end, start_up, start_lift);
+        let end = surface(to_lane, to_end, end_up, end_lift);
 
         // The connector is realised at the map's resolution, which is fixed into the
         // curve: a Bézier's length is its vertices walked end to end, so the
@@ -2211,8 +2350,8 @@ impl Generator {
         // And the normal each lane there is lifted along, for the same reason: a
         // lift that slopes across the lane lands on the approach's edges only along
         // the approach's tilt.
-        geometry.ups[0] = Some(self.geometry[&from_lane.road].banked_up_at(from_end)?);
-        geometry.ups[last] = Some(self.geometry[&to_lane.road].banked_up_at(to_end)?);
+        geometry.ups[0] = Some(start_up);
+        geometry.ups[last] = Some(end_up);
         self.geometry.insert(road_id.clone(), geometry);
 
         // The connector carries the source lane's width into the target's. Where the
@@ -2234,36 +2373,16 @@ impl Generator {
         // is centred on the reference line, and follows the taper.
         let side = self.map.metadata.handedness.side_for(Direction::Forward);
 
-        // And it carries the heights of the lanes it joins across, edge for edge, so
-        // that a raised pavement turning a corner stays raised and meets both ends
-        // without a step. Which edge of the lane at each end is the connector's left
-        // depends on which way it leaves or enters that lane's reference line.
-        let travel = |lane: &Lane, end: RoadEnd, along: bool| {
-            let (left, right) = lane.reference_edge_heights(lane.station_at_end(end.as_lane_end()));
-            if along {
-                (left, right)
-            } else {
-                (right, left)
-            }
-        };
-        let (start_left, start_right) = travel(from_lane, from_end, from_end == RoadEnd::End);
-        let (end_left, end_right) = travel(to_lane, to_end, to_end == RoadEnd::Start);
-        // The connector's reference line runs through the ends of the lanes'
-        // centrelines, which are lifted already — by the middle of the lift across
-        // each lane — so its edges are lifted by what is left: each edge's lift less
-        // the middle's. A kerb the same height all across is then no lift at all.
-        let inner_outer = |left: f64, right: f64| {
-            let middle = (left + right) / 2.0;
-            match side {
-                LateralSide::Left => (right - middle, left - middle),
-                LateralSide::Right => (left - middle, right - middle),
-            }
+        // The lane is lifted off it as the lanes it joins are off their roads.
+        let inner_outer = |(left, right): (f64, f64)| match side {
+            LateralSide::Left => (right, left),
+            LateralSide::Right => (left, right),
         };
         let height = LaneHeight::tapered(
             0.0,
             reference_line.horizontal_length()?,
-            inner_outer(start_left, start_right),
-            inner_outer(end_left, end_right),
+            inner_outer(start_lift),
+            inner_outer(end_lift),
         )?;
         let half_width = width.to_poly3(0.0).scaled(0.5);
         let lane_offset = match side {
