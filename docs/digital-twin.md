@@ -612,6 +612,51 @@ file it needs before it touches anything. It loses what was not kept: `checkpoin
 `python examples/edit_loop.py out/` goes round that loop with numbers and no Blender. `python
 examples/blender_session.py out/` does with one that stays open, against pictures.
 
+## Into CARLA
+
+`export_carla` writes the map's package with the models on it, and the package's script puts
+them in the level. A model is there as its file has it:
+
+- **What it is made of.** The script makes a material of Unreal's own of each of a model's:
+  colour, roughness, metal, light, opacity and normals, with their pictures. FBX itself has a
+  colour and a shininess and no more.
+- **What is run into.** A `collision` model made of convex solids, up to 255 corners each, is
+  what vehicles run into. Any other, and a model without one, collides as it is drawn. A LiDAR
+  meets what is drawn in every case, since CARLA traces its rays against the triangles.
+- **From farther off.** The files an asset has as its `levels` are the mesh's levels of
+  detail; with `export_carla(levels=True)` those are made for the models that have none.
+- **What it is.** The class is the folder it is imported to, which is what CARLA segments by.
+  Each actor has the asset and its elements as tags, `roadgen.asset=asset/kiosk` and
+  `roadgen.element=object/12`, for `actor.tags` in Unreal.
+- **Lights.** A traffic light that a model replaces is still the signal's: the materials whose
+  names hold `lamp` and a colour are the lamps CARLA switches, and the lanes, the group and
+  the timing are the map's as before.
+
+What the scene wears and stands under is no part of the map, so it is the manager that has it:
+
+```python
+report = manager.export_carla("Import/")        # as Map.export_carla, with the scene's own
+```
+
+- **Looks** are materials the script makes and puts on the slots of the meshes in the level,
+  over CARLA's own. A class's, a material's, an asset's, and an element's that is drawn in a
+  mesh of its own; one that shares its mesh with others is in the notices.
+- **Overlays** are thin meshes: the triangles that the picture is on, cut to its outline, 4 mm
+  over them and in a translucent material. Vehicles and rays do not meet them, and nothing
+  that drives over one is painted. One without a colour or a light of its own is not carried.
+- **The environment**, with `sky=True` or when it is not the "clear" one a manager starts
+  with, is a `sky.manifest` that `carla_sky` reads: the sun's place, strength
+  and colour, the sky's light, the fog, the exposure, and an `.hdr` as the sky and its light.
+  CARLA's weather then moves none of it. A drawn sky is Unreal's atmosphere instead.
+
+`carla_notices()` lists what of a map the package does not carry, as `code`, `severity`, the
+asset or element it is `about`, and `message`; `carla_warnings()` is the messages alone. The
+report of a manager's export has them as `notices`, with those of the looks, the overlays
+and the sky.
+
+**None of this has been run in Unreal or CARLA.** The files are tested as files, and the
+script against a stand-in for Unreal's Python that records what it is asked for.
+
 ## Installing
 
 `pip install roadgen numpy bpy` is all of it, on a Python that `bpy` has a wheel for. With
@@ -651,8 +696,9 @@ give points, pictures and poses.
   the model's own nodes. What joins an asset to the ground is the original's at every level.
 - The `memory` of a `Detail` is not read from a GPU: it is what the caller says there is, and
   what is counted against it is an estimate.
-- An asset's `collision` model is kept with the map and is not written to CARLA's package,
-  which says so: CARLA makes its own.
+- A model that is bent to the ground or replaces one `component` has no solids and no levels
+  in CARLA's package, and `carla_notices` says so. How far off each level is drawn from there
+  is what Unreal works out, and not a `Detail`'s distances.
 - Photographs are undistorted beforehand, and their poses are taken as they are: nothing
   is registered to the map, so a pose that is 5 cm off paints 5 cm off. No real drive was
   tried; the tests photograph scenes whose colours are known.
@@ -660,7 +706,9 @@ give points, pictures and poses.
   the ground have the colours of its edge. An asset's UVs have to be unwrapped, each part
   in a place of its own. Shadows and glare stay in the colour unless `prepare` takes them
   out.
-- Looks, overlays and the sky are Blender's alone.
+- How strong the sun, the fog and the exposure of an environment are in Unreal is worked out
+  and not measured there. An overlay on a model that was put on the map is not in CARLA's
+  package: it is on what the map generates.
 - Fog is worked out from the depth after rendering, so it dims nothing's light.
-- The imports into Unreal were not run with joins and components; the package's files are
-  tested.
+- Nothing of the package was run in Unreal with models on the map: its files are tested, and
+  its script against a stand-in for Unreal's Python.

@@ -103,21 +103,177 @@ def lamp_materials():
     return instances
 
 
-def dress(mesh, lamps):
-    """Puts the lamp materials on the mesh's lamp slots, found by the names the
-    package gave them."""
-    wanted = {slot_name: lamp for lamp, slot_name in manifest["lamps"].items()}
+def picture(entry, channel, kind):
+    """A picture of the package as a texture: `kind` is `color`, `normal` or `numbers`,
+    which one file may be more than one of."""
+    path = os.path.join(os.path.dirname(MANIFEST), entry[channel].split("#")[0])
+    name = "T_%s_%s" % (os.path.splitext(os.path.basename(path))[0], kind)
+    if name not in textures:
+        task = unreal.AssetImportTask()
+        for setting, value in {
+            "filename": path,
+            "destination_path": MATERIALS,
+            "destination_name": name,
+            "automated": True,
+            "replace_existing": True,
+            "save": False,
+        }.items():
+            task.set_editor_property(setting, value)
+        unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
+        texture = assets.load_asset("%s/%s" % (MATERIALS, name))
+        if texture is None:
+            say("could not import %s" % path)
+        else:
+            texture.set_editor_property("srgb", kind == "color")
+            if kind == "normal":
+                texture.set_editor_property(
+                    "compression_settings", unreal.TextureCompressionSettings.TC_NORMALMAP
+                )
+                # glTF's normals have green up the picture, Unreal's down it.
+                texture.set_editor_property("flip_green_channel", True)
+            assets.save_loaded_asset(texture)
+        textures[name] = texture
+    return textures[name]
+
+
+def make_material(entry):
+    """One of the models' surfaces as a material of Unreal's own.
+
+    FBX has a colour and a shininess for a surface and no more; the package says all
+    that the model's file does, and this makes it of that: each number a constant, and
+    each picture a sample multiplied by it, as glTF has them.
+    """
+    library = unreal.MaterialEditingLibrary
+    path = "%s/%s" % (MATERIALS, entry["name"])
+    if assets.does_asset_exist(path):
+        material = assets.load_asset(path)
+        library.delete_all_material_expressions(material)
+    else:
+        material = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
+            entry["name"], MATERIALS, unreal.Material, unreal.MaterialFactoryNew()
+        )
+    if material is None:
+        say("could not create %s" % path)
+        return None
+    modes = {"opaque": "BLEND_OPAQUE", "mask": "BLEND_MASKED", "blend": "BLEND_TRANSLUCENT"}
+    modes["add"] = "BLEND_ADDITIVE"
+    blend = getattr(unreal.BlendMode, modes[entry["blend"]])
+    material.set_editor_property("blend_mode", blend)
+    material.set_editor_property("opacity_mask_clip_value", entry["cutoff"])
+    if entry["blend"] in ("blend", "add"):
+        # Lit as what it is on is, and not as smoke.
+        material.set_editor_property(
+            "translucency_lighting_mode",
+            unreal.TranslucencyLightingMode.TLM_SURFACE_PER_PIXEL_LIGHTING,
+        )
+    material.set_editor_property("two_sided", entry["two_sided"])
+
+    def node(cls, **settings):
+        made = library.create_material_expression(material, cls)
+        for name, value in settings.items():
+            made.set_editor_property(name, value)
+        return made
+
+    def sample(channel, kind, sampler):
+        texture = picture(entry, channel, kind) if channel in entry else None
+        if texture is None:
+            return None
+        made = node(
+            unreal.MaterialExpressionTextureSample,
+            texture=texture,
+            sampler_type=getattr(unreal.MaterialSamplerType, sampler),
+        )
+        if place is not None:
+            library.connect_material_expressions(place, "", made, "UVs")
+        return made
+
+    def scaled(value, texture, output):
+        """A number or a colour, times what a picture says; the node and its output."""
+        if isinstance(value, list):
+            color = unreal.LinearColor(value[0], value[1], value[2], 1.0)
+            held = node(unreal.MaterialExpressionConstant3Vector, constant=color)
+        else:
+            held = node(unreal.MaterialExpressionConstant, r=value)
+        if texture is None:
+            return held
+        product = node(unreal.MaterialExpressionMultiply)
+        library.connect_material_expressions(texture, output, product, "A")
+        library.connect_material_expressions(held, "", product, "B")
+        return product
+
+    place = None
+    if entry["tiling"] != 1.0:
+        tiling = {"u_tiling": entry["tiling"], "v_tiling": entry["tiling"]}
+        place = node(unreal.MaterialExpressionTextureCoordinate, **tiling)
+
+    def alone(channel):
+        """The picture of one number by itself, and which of its colours it is in."""
+        output = entry.get(channel, "").rpartition("#")[2].upper()
+        held = sample(channel, "numbers", "SAMPLERTYPE_LINEAR_COLOR")
+        return held, output if output in ("G", "B", "A") else "R"
+
+    base = sample("base", "color", "SAMPLERTYPE_COLOR")
+    surface = sample("surface", "numbers", "SAMPLERTYPE_LINEAR_COLOR")
+    rough, metal = (surface, "G"), (surface, "B")
+    if surface is None:
+        rough, metal = alone("rough"), alone("metal")
+    light = sample("light", "color", "SAMPLERTYPE_COLOR")
+    normal = sample("normal", "normal", "SAMPLERTYPE_NORMAL")
+    wanted = [
+        ("MP_BASE_COLOR", entry["color"], base, "RGB"),
+        ("MP_ROUGHNESS", entry["roughness"], *rough),
+        ("MP_METALLIC", entry["metallic"], *metal),
+    ]
+    if any(entry["emission"]):
+        wanted.append(("MP_EMISSIVE_COLOR", entry["emission"], light, "RGB"))
+    if entry["blend"] == "mask":
+        wanted.append(("MP_OPACITY_MASK", entry["opacity"], base, "A"))
+    elif entry["blend"] in ("blend", "add"):
+        wanted.append(("MP_OPACITY", entry["opacity"], base, "A"))
+    for kind, value, texture, output in wanted:
+        held = scaled(value, texture, output)
+        if kind.startswith("MP_OPACITY") and "cover" in entry:
+            cover, output = alone("cover")
+            if cover is not None:
+                product = node(unreal.MaterialExpressionMultiply)
+                library.connect_material_expressions(held, "", product, "A")
+                library.connect_material_expressions(cover, output, product, "B")
+                held = product
+        library.connect_material_property(held, "", getattr(unreal.MaterialProperty, kind))
+    if normal is not None:
+        library.connect_material_property(normal, "RGB", unreal.MaterialProperty.MP_NORMAL)
+    library.recompile_material(material)
+    assets.save_loaded_asset(material)
+    return material
+
+
+def dress(mesh, wanted, component=None):
+    """Puts materials on the mesh's slots, found by the names the package gave them; or
+    on those of one `component` that is of the mesh, and no other's."""
     changed = False
     for index, slot in enumerate(mesh.get_editor_property("static_materials")):
-        names = {
-            str(slot.get_editor_property("material_slot_name")),
-            str(slot.get_editor_property("imported_material_slot_name")),
-        }
-        for slot_name, lamp in wanted.items():
-            if slot_name in names and lamp in lamps:
-                mesh.set_material(index, lamps[lamp])
+        for name in ("material_slot_name", "imported_material_slot_name"):
+            material = wanted.get(str(slot.get_editor_property(name)))
+            if material is not None:
+                (component or mesh).set_material(index, material)
                 changed = True
+                break
     return changed
+
+
+def put_levels(mesh, paths):
+    """Has the mesh be drawn as others from farther off, at the distances Unreal works
+    out. Its own is still what a LiDAR meets."""
+    editor = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
+    for index, path in enumerate(paths, 1):
+        level = assets.load_asset(path) if assets.does_asset_exist(path) else None
+        if level is None:
+            say("no mesh at %s" % path)
+            return
+        dress(level, paints)
+        if editor.set_lod_from_static_mesh(mesh, index, level, 0, True) < 0:
+            say("could not put %s on %s" % (path, mesh.get_name()))
+            return
 
 
 def collide_by_triangles(mesh):
@@ -143,16 +299,29 @@ def collide_by_triangles(mesh):
             return False
 
 
-def prepare(asset, kind, lamps):
-    """Loads a prop's mesh and readies it: triangle collision, and lamp materials
-    on a light's lamps. Returns the mesh or None."""
+def collide_as_solids(mesh):
+    """What drives runs into the solids that came with the mesh, and what is measured
+    meets its triangles."""
+    body = mesh.get_editor_property("body_setup")
+    flag = unreal.CollisionTraceFlag.CTF_USE_SIMPLE_AND_COMPLEX
+    body.set_editor_property("collision_trace_flag", flag)
+    return True
+
+
+def prepare(asset, slots, entry=None):
+    """Loads a prop's mesh and readies it: what it collides as, what it is drawn as from
+    farther off, and the materials of its slots. Returns the mesh or None."""
+    entry = entry or {}
     mesh = assets.load_asset(asset) if assets.does_asset_exist(asset) else None
     if mesh is None:
         say("no mesh at %s" % asset)
         return None
-    prepared = collide_by_triangles(mesh)
-    if kind == "lamps":
-        prepared = dress(mesh, lamps) or prepared
+    collide = collide_as_solids if entry.get("solids") else collide_by_triangles
+    prepared = not entry.get("picture") and collide(mesh)
+    prepared = dress(mesh, {**slots, **looks.get(entry.get("name"), {})}) or prepared
+    if entry.get("levels"):
+        put_levels(mesh, entry["levels"])
+        prepared = True
     if prepared:
         assets.save_loaded_asset(mesh)
     return mesh
@@ -177,7 +346,7 @@ def add_component(actor, cls):
     return library.get_object(library.get_data(handle))
 
 
-def stand(mesh, label, position, heading, lift=0.0):
+def stand(mesh, label, position, heading, lift=0.0, about=(), picture=False):
     """Spawns an actor holding `mesh` with its foot at `position`, facing `heading`.
 
     Not a StaticMeshActor. CARLA's `ApplyLaneIdsFromMapLogic` rebuilds the actor it
@@ -191,6 +360,11 @@ def stand(mesh, label, position, heading, lift=0.0):
     `lift` moves the *actor* down by that much and the mesh back up, leaving the
     geometry where it was: a post lifted a metre is outside the fifty centimetres
     CARLA searches around a signal, so the lamps beside it are what it finds.
+
+    A `picture` is one laid on something, which is all there is to run into.
+
+    `about` is what the actor is of the IR, `(kind, id)` of each, which it carries as tags:
+    `roadgen.asset=…` and `roadgen.element=…`.
     """
     location, rotation = to_unreal(position, heading)
     location.z -= lift * 100.0
@@ -209,7 +383,12 @@ def stand(mesh, label, position, heading, lift=0.0):
     component.set_relative_location(unreal.Vector(0.0, 0.0, lift * 100.0), False, False)
     component.set_relative_rotation(unreal.Rotator(0.0, 0.0, 0.0), False, False)
     component.set_mobility(unreal.ComponentMobility.STATIC)
-    actor.set_editor_property("tags", [unreal.Name(TAG)])
+    if picture:
+        # On the road and not of it: nothing meets it, and it casts nothing.
+        component.set_collision_enabled(unreal.CollisionEnabled.NO_COLLISION)
+        component.set_editor_property("cast_shadow", False)
+    words = [TAG] + ["roadgen.%s=%s" % held for held in about]
+    actor.set_editor_property("tags", [unreal.Name(word) for word in words])
     return actor
 
 
@@ -218,20 +397,21 @@ def place(entry, kind, lamps):
     if not entry["asset"]:
         # Part of a model that stands as another entry's: several signs, one post.
         return None
-    mesh = prepare(entry["asset"], kind, lamps)
+    mesh = prepare(entry["asset"], paints, entry)
     if mesh is None:
         return None
-    if kind == "light" and "lamps_asset" not in entry:
-        # A light somebody modelled without lamps: it stands, and does not switch.
-        return stand(mesh, entry["name"], entry["position"], entry["heading"], lift=1.0)
-    if kind == "light":
-        lamp_mesh = prepare(entry.get("lamps_asset", ""), "lamps", lamps)
+    about = [("element", entry["object"])]
+    if "model" in entry:
+        about.append(("asset", entry["model"]))
+    where = entry["position"], entry["heading"]
+    # A light somebody modelled without lamps stands, and does not switch.
+    if kind == "light" and "lamps_asset" in entry:
+        lamp_mesh = prepare(entry["lamps_asset"], lamps)
         if lamp_mesh is None:
             return None
-        if stand(lamp_mesh, entry["name"] + "_Lamps", entry["position"], entry["heading"]) is None:
+        if stand(lamp_mesh, entry["name"] + "_Lamps", *where, about=about) is None:
             return None
-        return stand(mesh, entry["name"], entry["position"], entry["heading"], lift=1.0)
-    return stand(mesh, entry["name"], entry["position"], entry["heading"])
+    return stand(mesh, entry["name"], *where, lift=1.0 if kind == "light" else 0.0, about=about)
 
 
 def mark(entry):
@@ -262,7 +442,18 @@ def mark(entry):
     return True
 
 
+#: Where the materials of the models' surfaces and their pictures are made.
+MATERIALS = "/Game/%s/Static/Materials/%s" % (PACKAGE, MAP)
+textures = {}
+paints = {entry["name"]: make_material(entry) for entry in manifest.get("materials", [])}
+paints = {name: material for name, material in paints.items() if material is not None}
+#: What the meshes that are to look otherwise wear in their slots, by the mesh's name.
+looks = {
+    name: {slot: paints[paint] for slot, paint in slots.items() if paint in paints}
+    for name, slots in manifest.get("looks", {}).items()
+}
 lamps = lamp_materials() if manifest.get("lights") else {}
+lamps = {manifest["lamps"][lamp]: material for lamp, material in lamps.items()}
 lights = 0
 for entry in manifest.get("lights", []):
     if place(entry, "light", lamps) is not None:
@@ -280,18 +471,43 @@ for entry in manifest.get("signs", []):
 # so each stands at the origin. Tagged Buildings by the folder it was imported to.
 buildings = 0
 for entry in manifest.get("buildings", []):
-    mesh = prepare(entry["asset"], "building", lamps)
+    mesh = prepare(entry["asset"], {}, entry)
     if mesh is not None and stand(mesh, entry["name"], [0.0, 0.0, 0.0], 0.0) is not None:
         buildings += 1
 
 # The models put on the map, each already turned the way it stands.
 models = 0
 for entry in manifest.get("assets", []):
-    mesh = prepare(entry["asset"], "model", lamps)
-    if mesh is not None and stand(mesh, entry["name"], entry["position"], 0.0) is not None:
+    mesh = prepare(entry["asset"], paints, entry)
+    if entry.get("picture"):
+        stand(mesh, entry["name"], entry["position"], 0.0, picture=True)
+        continue
+    # What is made where a model meets the ground is the model's.
+    about = [("asset", entry["id"].split("join/", 1)[-1])]
+    about += [("element", held) for held in entry.get("elements", [])]
+    if mesh is None:
+        continue
+    if stand(mesh, entry["name"], entry["position"], 0.0, about=about) is not None:
         models += 1
 if models:
     say("stood %d models" % models)
+
+# The map's own surfaces that are to look otherwise. The importer named each mesh after the
+# file and itself; and the material is put on what stands in the level, where CARLA's own
+# is, which goes before the mesh's.
+dressed = 0
+for actor in actors.get_all_level_actors() if looks else ():
+    for component in actor.get_components_by_class(unreal.StaticMeshComponent):
+        mesh = component.get_editor_property("static_mesh")
+        if mesh is None:
+            continue
+        name = mesh.get_name()
+        its = looks.get(name) or looks.get(name[len(MAP) + 1 :])
+        if not its:
+            continue
+        dressed += dress(mesh, its, component)
+if looks:
+    say("dressed %d meshes" % dressed)
 
 # The lamps of the lit tunnels: lights, not meshes, hung under the ceiling.
 hung = 0

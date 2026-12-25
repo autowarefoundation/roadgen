@@ -78,6 +78,7 @@ pub mod barriers;
 mod blocks;
 pub mod brief;
 pub mod crosswalks;
+pub mod dressing;
 pub mod environment;
 pub mod error;
 pub mod facades;
@@ -95,6 +96,7 @@ pub mod obj;
 pub mod package;
 pub mod parts;
 pub mod pointcloud;
+pub mod props;
 pub mod raster;
 pub mod scene;
 pub mod script;
@@ -106,13 +108,14 @@ pub mod tags;
 pub mod terrain;
 pub mod water;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use roadgen_core::geometry::Point3;
-use roadgen_core::semantics::MapObjectKind;
-use roadgen_core::trace::{Relation, Trace};
+use roadgen_core::id::AssetId;
+use roadgen_core::semantics::{MapObjectKind, SemanticClass};
+use roadgen_core::trace::{IrRef, Relation, Trace};
 use roadgen_core::ValidatedMap;
 
 use integration::Outcome;
@@ -193,6 +196,11 @@ pub struct PackageConfig {
     /// Where the files of the map's assets are kept, which their `uri`s are
     /// relative to.
     pub assets: PathBuf,
+    /// Whether a model with no levels of its own is given some, to be drawn as from
+    /// farther off.
+    pub levels: bool,
+    /// What the scene wears that the map does not say.
+    pub dressing: dressing::Dressing,
 }
 
 impl Default for PackageConfig {
@@ -217,6 +225,8 @@ impl PackageConfig {
             sun_azimuth: -50.0,
             water: package::WaterMaterials::default(),
             assets: PathBuf::new(),
+            levels: false,
+            dressing: dressing::Dressing::default(),
         }
     }
 
@@ -389,6 +399,7 @@ pub fn write_traced(
     }
     // Before anything is written: a model that cannot be read is found out now.
     let models = scene::models(map, config)?;
+    let others = props::others(&models, config)?;
     let root = directory.as_ref();
     let folder = root.join(&config.map);
     let textures = folder.join(materials::TEXTURE_DIRECTORY);
@@ -410,7 +421,7 @@ pub fn write_traced(
     // A light or a sign somebody modelled stands where its model does and is drawn
     // by it; everything else the package says of it stays.
     let mut palette = assets::Palette::default();
-    let standing = assets::dress(&mut furniture, &models, &mut palette);
+    let standing = assets::dress(&mut furniture, &models, &others, &mut palette);
     // CARLA's GNSS sensor takes the map's geographic origin from `+lat_0`/`+lon_0`
     // in the header and reads nothing else of the string, so the header is written
     // with the origin in those two places whatever the map's projection.
@@ -463,22 +474,48 @@ pub fn write_traced(
     // any other furniture to stand.
     let lit = !structures::tunnel_lamps(map).is_empty();
     let mut assets_fbx = Vec::new();
+    let dressed = config.dressing != dressing::Dressing::default();
     let joined = models.iter().any(|entry| entry.join.is_some());
-    let placing =
-        !furniture.is_empty() || !town.is_empty() || lit || !standing.is_empty() || joined;
+    let placing = !furniture.is_empty()
+        || !town.is_empty()
+        || lit
+        || !standing.is_empty()
+        || joined
+        || dressed;
     if placing {
+        let looks = dressing::looks(
+            &config.dressing,
+            &models,
+            |asset| {
+                // By the name of the mesh it is drawn as: a light's or a sign's, or its own.
+                let worn = furniture.iter().filter(|p| p.asset.as_ref() == Some(asset));
+                let own = format!("{}_{}", config.map, tags::sanitize(asset.as_str()));
+                worn.map(|p| p.mesh.name.clone()).chain([own]).collect()
+            },
+            &mut palette,
+        )?;
+        let mut laid = Vec::new();
+        for (which, class, mut mesh) in dressing::lay(map, &meshes, &config.dressing.overlays) {
+            let overlay = &config.dressing.overlays[which];
+            let word = class.as_str();
+            mesh.name = format!("{}_Overlay_{which}_{word}", config.map);
+            mesh.materials = vec![palette.look(&overlay.id, &overlay.look, overlay.under())?];
+            laid.push((overlay, class, mesh));
+        }
         let (paths, stood) = write_assets(
             &folder,
             config,
             &standing,
             &models,
+            &others,
+            laid,
             &mut palette,
             &mut props,
             &mut trace,
         )?;
         assets_fbx = paths;
         let written = write_furniture(
-            map, &folder, config, &furniture, &town, &palette, stood, &mut props, &mut trace,
+            map, &folder, config, &furniture, &town, &palette, stood, looks, &mut props, &mut trace,
         )?;
         lights_fbx = written.lights_fbx;
         signs_fbx = written.signs_fbx;
@@ -614,38 +651,50 @@ struct WrittenFurniture {
 
 /// Writes the models that are no light's and no sign's as props, a file for each
 /// class, since a file has one tag; and the pictures of every model, those included.
+#[allow(clippy::too_many_arguments)]
 fn write_assets(
     folder: &Path,
     config: &PackageConfig,
     standing: &[&SceneAsset],
     models: &[SceneAsset],
+    others: &HashMap<AssetId, props::Others>,
+    laid: Vec<(&dressing::Overlay, SemanticClass, Mesh)>,
     palette: &mut assets::Palette,
     props: &mut Vec<PropEntry>,
     trace: &mut Trace,
 ) -> Result<(Vec<PathBuf>, Vec<package::StoodAsset>), ExportError> {
-    let mut files: BTreeMap<&str, Vec<Mesh>> = BTreeMap::new();
+    let mut files: BTreeMap<(String, &str), Vec<Mesh>> = BTreeMap::new();
     let mut stood = Vec::new();
     let name_of = |entry: &SceneAsset| {
         let id = tags::sanitize(entry.asset.id.as_str());
         format!("{}_{id}", config.map)
     };
-    let mut stand = |entry: &SceneAsset, name: String, id: String, mesh: Mesh| {
-        let tag = assets::folder_of(entry.asset.class);
-        let prop = format!("{}_Assets_{tag}", config.map);
-        let position = entry.asset.placement.position;
-        files.entry(tag).or_default().push(mesh);
-        stood.push(package::StoodAsset {
-            asset: package::prop_asset_path(&config.package, tag, &prop, &name),
-            name,
-            id,
-            position: [position.x, position.y, position.z],
-        });
-    };
+    let mut stand =
+        |entry: &SceneAsset, id: String, of: &[IrRef], mesh: Mesh, besides: props::Besides| {
+            let name = mesh.name.clone();
+            let tag = assets::folder_of(entry.asset.class);
+            let prop = format!("{}_Assets_{tag}", config.map);
+            let position = entry.asset.placement.position;
+            let path = |name: &str| package::prop_asset_path(&config.package, tag, &prop, name);
+            stood.push(package::StoodAsset {
+                asset: path(&name),
+                name,
+                id,
+                position: [position.x, position.y, position.z],
+                elements: of.iter().map(|held| held.to_string()).collect(),
+                besides: besides_entry(&besides, path),
+                picture: false,
+            });
+            let file = files.entry((prop.clone(), tag)).or_default();
+            file.push(mesh);
+            file.extend(besides.solids.into_iter().chain(besides.levels));
+        };
     // What a model stands on is placed whether the model is, or a light wears it.
     for entry in models {
         let name = format!("{}_Join", name_of(entry));
-        if let Some(mesh) = assets::local_join(entry, name.clone(), palette) {
-            stand(entry, name, format!("join/{}", entry.asset.id), mesh);
+        if let Some(mesh) = assets::local_join(entry, name, palette) {
+            let id = format!("join/{}", entry.asset.id);
+            stand(entry, id, &[], mesh, props::Besides::default());
         }
     }
     for entry in standing {
@@ -657,7 +706,28 @@ fn write_assets(
             format!("actor:{name}"),
             Relation::Exact,
         );
-        stand(entry, name, entry.asset.id.to_string(), mesh);
+        let others = &others[&entry.asset.id];
+        let besides = props::besides(&entry.asset, others, position, 0.0, &name, palette);
+        let id = entry.asset.id.to_string();
+        stand(entry, id, &entry.asset.elements, mesh, besides);
+    }
+    for (overlay, class, mut mesh) in laid {
+        // About the middle of the overlay, as every prop is about its own.
+        let (x, y, z) = overlay.position;
+        let middle = Point3::new(x, y, z.unwrap_or(0.0));
+        mesh = assets::seen_from(mesh, middle, 0.0);
+        let tag = assets::folder_of(class);
+        let prop = format!("{}_Overlays_{tag}", config.map);
+        stood.push(package::StoodAsset {
+            asset: package::prop_asset_path(&config.package, tag, &prop, &mesh.name),
+            name: mesh.name.clone(),
+            id: format!("overlay/{}", overlay.id),
+            position: [middle.x, middle.y, middle.z],
+            elements: Vec::new(),
+            besides: package::BesidesEntry::default(),
+            picture: true,
+        });
+        files.entry((prop, tag)).or_default().push(mesh);
     }
     for (path, bytes) in palette.pictures() {
         let path = folder.join(path);
@@ -665,8 +735,7 @@ fn write_assets(
             .map_err(|error| ExportError::Io(format!("{}: {error}", path.display())))?;
     }
     let mut paths = Vec::new();
-    for (tag, meshes) in files {
-        let prop = format!("{}_Assets_{tag}", config.map);
+    for ((prop, tag), meshes) in files {
         let file = format!("{prop}.fbx");
         let path = folder.join(&file);
         write_text(
@@ -696,6 +765,7 @@ fn write_furniture(
     town: &[Mesh],
     palette: &assets::Palette,
     stood: Vec<package::StoodAsset>,
+    looks: BTreeMap<String, BTreeMap<String, String>>,
     props: &mut Vec<PropEntry>,
     trace: &mut Trace,
 ) -> Result<WrittenFurniture, ExportError> {
@@ -717,7 +787,11 @@ fn write_furniture(
         let file = format!("{prop}.fbx");
         let meshes: Vec<Mesh> = placed
             .iter()
-            .flat_map(|placed| std::iter::once(&placed.mesh).chain(placed.lamps.as_ref()))
+            .flat_map(|placed| {
+                std::iter::once(&placed.mesh)
+                    .chain(placed.lamps.as_ref())
+                    .chain(placed.besides.meshes())
+            })
             // One model of several signs is in the file once, as the first's.
             .filter(|mesh| !mesh.is_empty())
             .cloned()
@@ -734,6 +808,8 @@ fn write_furniture(
             tag: tag.as_str().to_owned(),
         });
         for placed in placed {
+            let path =
+                |name: &str| package::prop_asset_path(&config.package, tag.as_str(), &prop, name);
             // The manifest's name is the one the script labels the actor with.
             trace.link(
                 placed.object.clone(),
@@ -744,16 +820,9 @@ fn write_furniture(
                 name: placed.mesh.name.clone(),
                 asset: match placed.mesh.is_empty() {
                     true => String::new(),
-                    false => package::prop_asset_path(
-                        &config.package,
-                        tag.as_str(),
-                        &prop,
-                        &placed.mesh.name,
-                    ),
+                    false => path(&placed.mesh.name),
                 },
-                lamps_asset: placed.lamps.as_ref().map(|lamps| {
-                    package::prop_asset_path(&config.package, tag.as_str(), &prop, &lamps.name)
-                }),
+                lamps_asset: placed.lamps.as_ref().map(|lamps| path(&lamps.name)),
                 object: placed.object.to_string(),
                 signal: roadgen_opendrive::signal_id(map, &placed.object).unwrap_or_default(),
                 position: [placed.position.x, placed.position.y, placed.position.z],
@@ -763,6 +832,8 @@ fn write_furniture(
                     _ => None,
                 },
                 arm_length: placed.arm_length,
+                model: placed.asset.as_ref().map(|id| id.to_string()),
+                besides: besides_entry(&placed.besides, path),
             });
         }
         paths[index] = Some(path);
@@ -793,6 +864,10 @@ fn write_furniture(
             })
             .collect(),
         assets: stood,
+        materials: (palette.paints().iter())
+            .filter_map(|paint| paint.whole.clone())
+            .collect(),
+        looks,
         tunnel_lamps: structures::tunnel_lamps(map)
             .into_iter()
             .map(|lamp| package::TunnelLampEntry {
@@ -866,6 +941,15 @@ fn write_furniture(
     })
 }
 
+/// What a prop has besides its mesh, as the manifest has it, `path` saying where a mesh
+/// of its file is once it is imported.
+fn besides_entry(held: &props::Besides, path: impl Fn(&str) -> String) -> package::BesidesEntry {
+    package::BesidesEntry {
+        solids: !held.solids.is_empty(),
+        levels: held.levels.iter().map(|mesh| path(&mesh.name)).collect(),
+    }
+}
+
 fn creator() -> &'static str {
     concat!("roadgen ", env!("CARGO_PKG_VERSION"))
 }
@@ -896,6 +980,49 @@ fn write_text(path: &Path, text: &str) -> Result<(), ExportError> {
     fs::write(path, text).map_err(|error| ExportError::Io(format!("{}: {error}", path.display())))
 }
 
+/// One thing a package does not carry, or the import will get wrong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    /// What kind it is, for a program: the same from one version to the next.
+    pub code: &'static str,
+    /// Whether the package cannot be used at all, or only is not all that the map says.
+    pub error: bool,
+    /// The IR's element or asset it is about, if it is one's.
+    pub about: Option<String>,
+    pub message: String,
+}
+
+impl Notice {
+    fn warning(code: &'static str, message: String) -> Notice {
+        Notice {
+            code,
+            error: false,
+            about: None,
+            message,
+        }
+    }
+
+    fn error(code: &'static str, message: String) -> Notice {
+        Notice {
+            error: true,
+            ..Notice::warning(code, message)
+        }
+    }
+
+    fn about(self, id: impl ToString) -> Notice {
+        Notice {
+            about: Some(id.to_string()),
+            ..self
+        }
+    }
+}
+
+/// [`notices`], for a person to read.
+pub fn check(map: &ValidatedMap, config: &PackageConfig) -> Vec<String> {
+    let said = notices(map, config).into_iter();
+    said.map(|notice| notice.message).collect()
+}
+
 /// What a CARLA package cannot carry, and what it will get wrong quietly.
 ///
 /// Every other exporter's `check` lists what its format drops. This one lists that
@@ -903,26 +1030,30 @@ fn write_text(path: &Path, text: &str) -> Result<(), ExportError> {
 /// the ways that goes wrong are silent by construction. A map whose pavements come
 /// back labelled as ground renders correctly, drives correctly, and is only wrong in
 /// the one output anybody wanted semantic classes for.
-pub fn check(map: &ValidatedMap, config: &PackageConfig) -> Vec<String> {
-    let mut warnings = Vec::new();
+pub fn notices(map: &ValidatedMap, config: &PackageConfig) -> Vec<Notice> {
+    let mut notices = Vec::new();
 
     if let Some(token) = tags::is_safe_map_name(&config.map) {
-        warnings.push(format!(
-            "the map is called `{}`, which holds `{token}`: every mesh in the FBX is \
+        notices.push(Notice::warning(
+            "map-name",
+            format!(
+                "the map is called `{}`, which holds `{token}`: every mesh in the FBX is \
              named after the map and CARLA classifies a mesh by looking for that word \
              in its name, so the whole map would be tagged as though it were one \
              thing. Rename the map",
-            config.map
+                config.map
+            ),
         ));
     }
 
     let meshes = to_meshes(map, config);
     if meshes.is_empty() {
-        warnings.push(
+        notices.push(Notice::error(
+            "no-surface",
             "the map produced no surface at all: a CARLA package needs a mesh, and \
              an .xodr on its own imports as an empty level"
                 .into(),
-        );
+        ));
     }
 
     let mut rejected = 0;
@@ -937,87 +1068,112 @@ pub fn check(map: &ValidatedMap, config: &PackageConfig) -> Vec<String> {
         }
     }
     if rejected > 0 {
-        warnings.push(format!(
-            "{rejected} mesh names hold `light` or `sign`; CARLA's ValidateStaticMesh \
+        notices.push(Notice::warning(
+            "dropped-by-import",
+            format!(
+                "{rejected} mesh names hold `light` or `sign`; CARLA's ValidateStaticMesh \
              drops any mesh whose name or material holds either word, before it is \
              placed, without logging it. Those meshes will not be in the map"
+            ),
         ));
     }
     for ((role, landed), count) in mistagged {
         if role == Role::Building {
             continue; // Said properly, with its remedy, below.
         }
-        warnings.push(format!(
-            "{count} {} meshes will be tagged `{landed}` ({}) rather than `{}`",
-            role.as_str(),
-            landed.stencil(),
-            role.intended_folder().label()
+        notices.push(Notice::warning(
+            "mistagged",
+            format!(
+                "{count} {} meshes will be tagged `{landed}` ({}) rather than `{}`",
+                role.as_str(),
+                landed.stencil(),
+                role.intended_folder().label()
+            ),
         ));
     }
 
     let buildings = map.buildings.len();
     if buildings > 0 {
         match config.buildings {
-            BuildingPlacement::InMap => warnings.push(format!(
-                "{buildings} buildings are in the map's FBX, so they will stand in the \
+            BuildingPlacement::InMap => notices.push(Notice::warning(
+                "buildings-in-map",
+                format!(
+                    "{buildings} buildings are in the map's FBX, so they will stand in the \
                  level — and CARLA will tag every one of them `Terrain` ({}) rather \
                  than `Buildings` ({}). Its MoveAssets commandlet knows six mesh names, \
                  none of them a building, and sorts everything else into Terrain. \
                  Export them as props to be tagged correctly and stood in the level \
                  by the package's script instead",
-                Label::Terrain.stencil(),
-                Label::Buildings.stencil()
+                    Label::Terrain.stencil(),
+                    Label::Buildings.stencil()
+                ),
             )),
-            BuildingPlacement::Props => warnings.push(format!(
-                "{buildings} buildings are props, tagged `Buildings` ({}) and stood in \
+            BuildingPlacement::Props => notices.push(Notice::warning(
+                "buildings-as-props",
+                format!(
+                    "{buildings} buildings are props, tagged `Buildings` ({}) and stood in \
                  the level by the package's script rather than by CARLA's importer, \
                  which places what it finds in a map's four semantic folders and \
                  nothing else: until `{}.py` has run `roadgen.carla_furniture`, the \
                  town waits in the content browser",
-                Label::Buildings.stencil(),
-                config.package
+                    Label::Buildings.stencil(),
+                    config.package
+                ),
             )),
-            BuildingPlacement::Omitted => warnings.push(format!(
-                "{buildings} buildings were not written: the package has roads and no \
+            BuildingPlacement::Omitted => notices.push(Notice::warning(
+                "buildings-omitted",
+                format!(
+                    "{buildings} buildings were not written: the package has roads and no \
                  town"
+                ),
             )),
         }
     }
 
     if !map.tin_surfaces.is_empty() {
         let nodes: usize = map.tin_surfaces.iter().map(|s| s.tin.nodes().len()).sum();
-        warnings.push(format!(
-            "the land is the map's own terrain — {} TIN surfaces, {nodes} nodes, \
+        notices.push(Notice::warning(
+            "land-is-terrain",
+            format!(
+                "the land is the map's own terrain — {} TIN surfaces, {nodes} nodes, \
              their breaklines kept as edges — re-triangulated round the roads as this \
              exporter samples them, with at most a {:.0} m seam; it stops where the \
              terrain does, and it is tagged `Terrain` ({}) throughout",
-            map.tin_surfaces.len(),
-            config.surfaces.verge_width.min(ground::STATED_VERGE),
-            Label::Terrain.stencil()
+                map.tin_surfaces.len(),
+                config.surfaces.verge_width.min(ground::STATED_VERGE),
+                Label::Terrain.stencil()
+            ),
         ));
     } else if config.surfaces.ground_extent > 0.0 {
-        warnings.push(format!(
-            "the land past the {:.0} m verge is at the roads' own heights, out to \
+        notices.push(Notice::warning(
+            "land-extended",
+            format!(
+                "the land past the {:.0} m verge is at the roads' own heights, out to \
              {:.0} m beyond the network: flat where the roads are flat and sloping \
              between roads at different heights, because a road network says nothing \
              more about the land it runs through. Hills are CARLA's editor's to add",
-            config.surfaces.verge_width, config.surfaces.ground_extent
+                config.surfaces.verge_width, config.surfaces.ground_extent
+            ),
         ));
     } else if config.surfaces.verge_width > 0.0 {
-        warnings.push(format!(
-            "the land is a {:.0} m verge either side of each road and nothing \
+        notices.push(Notice::warning(
+            "land-is-verge",
+            format!(
+                "the land is a {:.0} m verge either side of each road and nothing \
              further: a road network says nothing about the shape of the land it runs \
              through, so there is no landscape here to invent one from. CARLA's \
              editor is where a map gets terrain",
-            config.surfaces.verge_width
+                config.surfaces.verge_width
+            ),
         ));
     } else {
-        warnings.push(
+        notices.push(Notice::warning(
+            "no-land",
             "there is no ground at all past the roads: the verge and the ground are \
              both switched off, so the land stops at the network's outermost edges \
              and a vehicle that leaves a road there drives off the map"
                 .into(),
-        );
+        ));
     }
 
     let resurfaced = map
@@ -1031,11 +1187,14 @@ pub fn check(map: &ValidatedMap, config: &PackageConfig) -> Vec<String> {
         })
         .count();
     if resurfaced > 0 && config.use_carla_materials {
-        warnings.push(format!(
-            "{resurfaced} roads are surfaced in something other than asphalt — gravel, \
+        notices.push(Notice::warning(
+            "road-surfaces-repainted",
+            format!(
+                "{resurfaced} roads are surfaced in something other than asphalt — gravel, \
              concrete, dirt — and drawn so here, but CARLA's own materials are on and \
              will repaint every road surface as its asphalt; turn them off to keep \
              what the map says"
+            ),
         ));
     }
     let berms = map
@@ -1052,20 +1211,26 @@ pub fn check(map: &ValidatedMap, config: &PackageConfig) -> Vec<String> {
         })
         .count();
     if berms > 0 {
-        warnings.push(format!(
-            "{berms} barriers are ridges in the map's FBX, tagged `Terrain` ({}): CARLA \
+        notices.push(Notice::warning(
+            "barriers-as-terrain",
+            format!(
+                "{berms} barriers are ridges in the map's FBX, tagged `Terrain` ({}): CARLA \
              has no class for a berm",
-            Label::Terrain.stencil()
+                Label::Terrain.stencil()
+            ),
         ));
     }
 
     let connectors = map.roads.iter().filter(|road| road.is_connector()).count();
     if connectors > 0 {
-        warnings.push(format!(
-            "{connectors} junction connectors each carry their own surface, so the \
+        notices.push(Notice::warning(
+            "junctions-overlap",
+            format!(
+                "{connectors} junction connectors each carry their own surface, so the \
              carriageway inside a junction is written once per movement through it. \
              The overlap is coplanar and will z-fight; CARLA's own maps have a single \
              junction surface, which a road network has no way to describe"
+            ),
         ));
     }
 
@@ -1080,34 +1245,43 @@ pub fn check(map: &ValidatedMap, config: &PackageConfig) -> Vec<String> {
         .filter(|object| matches!(object.kind, MapObjectKind::TrafficSign { .. }))
         .count();
     match &config.furniture {
-        None if lights + signs > 0 => warnings.push(format!(
-            "{lights} traffic lights and {signs} signs are in the .xodr and not in the \
+        None if lights + signs > 0 => notices.push(Notice::warning(
+            "furniture-is-carlas",
+            format!(
+                "{lights} traffic lights and {signs} signs are in the .xodr and not in the \
              FBX, so CARLA spawns its own: a BP_TLOpenDrive at every light's signal \
              and a blueprint at every stop, yield and speed-limit sign's, each standing \
              where the signal is — over the middle of the lane, for a signal written \
              where the IR put it. Export the furniture to put poles on the pavement \
              instead"
+            ),
         )),
         Some(settings) if lights + signs > 0 => {
             let built = furniture::build(map, &config.map, &config.surfaces, settings);
             if built.lights.len() + built.signs.len() < lights + signs {
-                warnings.push(format!(
-                    "{} of the {} lights and signs could not be placed — each governs \
+                notices.push(Notice::warning(
+                    "furniture-unplaced",
+                    format!(
+                        "{} of the {} lights and signs could not be placed — each governs \
                      no lane of a road with a carriageway to stand beside — and stay \
                      as signals CARLA spawns its own furniture for",
-                    lights + signs - built.lights.len() - built.signs.len(),
-                    lights + signs
+                        lights + signs - built.lights.len() - built.signs.len(),
+                        lights + signs
+                    ),
                 ));
             }
             if !built.is_empty() {
-                warnings.push(format!(
-                    "{} lights and {} signs are props, placed by the package's script \
+                notices.push(Notice::warning(
+                    "furniture-by-script",
+                    format!(
+                        "{} lights and {} signs are props, placed by the package's script \
                      rather than by CARLA's importer: until `{}.py` has run \
                      `roadgen.carla_furniture`, the level has their signals and none \
                      of their meshes",
-                    built.lights.len(),
-                    built.signs.len(),
-                    config.package
+                        built.lights.len(),
+                        built.signs.len(),
+                        config.package
+                    ),
                 ));
             }
             let groups = roadgen_opendrive::signal_groups(map);
@@ -1117,10 +1291,13 @@ pub fn check(map: &ValidatedMap, config: &PackageConfig) -> Vec<String> {
                 .map(|group| group.lights.len())
                 .sum::<usize>();
             if loose > 0 {
-                warnings.push(format!(
-                    "{loose} lights govern lanes that lead into no junction, so their \
+                notices.push(Notice::warning(
+                    "lights-of-no-junction",
+                    format!(
+                        "{loose} lights govern lanes that lead into no junction, so their \
                      controllers belong to none: CARLA runs each on its own and logs an \
                      error for the timing in map_logic.json it cannot apply"
+                    ),
                 ));
             }
             let unknown = built
@@ -1129,11 +1306,14 @@ pub fn check(map: &ValidatedMap, config: &PackageConfig) -> Vec<String> {
                 .filter(|placed| placed.kind == SignKind::Other)
                 .count();
             if unknown > 0 {
-                warnings.push(format!(
-                    "{unknown} signs have codes CARLA has no meaning for and are written \
+                notices.push(Notice::warning(
+                    "signs-unknown",
+                    format!(
+                        "{unknown} signs have codes CARLA has no meaning for and are written \
                      with them verbatim: they stand, segment as signs, and govern \
                      nothing. CARLA knows stop, yield and a speed limit — `stop`, \
                      `de205`, `de274-50`, `speed_limit_50`"
+                    ),
                 ));
             }
             let doubled = built
@@ -1142,10 +1322,13 @@ pub fn check(map: &ValidatedMap, config: &PackageConfig) -> Vec<String> {
                 .filter(|placed| placed.kind.doubled_by_carla())
                 .count();
             if doubled > 0 {
-                warnings.push(format!(
-                    "{doubled} 110 km/h signs will get CARLA's own plate spawned beside \
+                notices.push(Notice::warning(
+                    "signs-doubled",
+                    format!(
+                        "{doubled} 110 km/h signs will get CARLA's own plate spawned beside \
                      them: it has a model for that limit and no sign state to match a \
                      placed one against"
+                    ),
                 ));
             }
             let long = built
@@ -1154,31 +1337,59 @@ pub fn check(map: &ValidatedMap, config: &PackageConfig) -> Vec<String> {
                 .filter(|placed| placed.arm_length > 12.0)
                 .count();
             if long > 0 {
-                warnings.push(format!(
-                    "{long} lights have mast arms longer than 12 m, because the lane they \
+                notices.push(Notice::warning(
+                    "arms-long",
+                    format!(
+                        "{long} lights have mast arms longer than 12 m, because the lane they \
                      govern is that far from the nearest pavement; a real one would be \
                      hung from a gantry or a second pole"
+                    ),
                 ));
             }
         }
         _ => {}
     }
 
-    match scene::models(map, config) {
-        Err(error) => warnings.push(format!("the package cannot be written: {error}")),
-        Ok(models) if !models.is_empty() => {
-            warnings.push(format!(
-                "{} models are props, placed by the package's script rather than by \
+    let read = scene::models(map, config).and_then(|models| {
+        let others = props::others(&models, config)?;
+        Ok((models, others))
+    });
+    match read {
+        Err(error) => notices.push(Notice::error(
+            "assets-unreadable",
+            format!("the package cannot be written: {error}"),
+        )),
+        Ok((models, others)) if !models.is_empty() => {
+            notices.push(Notice::warning(
+                "assets-by-script",
+                format!(
+                    "{} models are props, placed by the package's script rather than by \
                  CARLA's importer, like the lights and signs",
-                models.len()
+                    models.len()
+                ),
             ));
             for entry in &models {
-                if entry.asset.collision.is_some() {
-                    warnings.push(format!(
-                        "{} has a model to collide with, which the package does not carry: \
-                         CARLA collides with the one that is drawn",
-                        entry.asset.id
+                let held = &others[&entry.asset.id];
+                let mut left = held.left.clone();
+                let every = std::iter::once(&entry.model).chain(&held.levels);
+                let webp = |model: &std::sync::Arc<assets::Model>| {
+                    (model.images.iter()).any(|image| image.mime() == "image/webp")
+                };
+                if every.clone().any(webp) {
+                    let said = "it has WebP pictures, which Unreal does not import".to_owned();
+                    left.push(("picture-format", said));
+                }
+                if entry.asset.elements.len() > 1 && !entry.asset.parts.is_empty() {
+                    left.push((
+                        "parts-in-one-actor",
+                        "it is one actor of all its elements: CARLA tells no part of an \
+                         actor from another"
+                            .to_owned(),
                     ));
+                }
+                for (code, why) in left {
+                    let said = format!("{}: {why}", entry.asset.id);
+                    notices.push(Notice::warning(code, said).about(&entry.asset.id));
                 }
                 for site in &entry.contact.sites {
                     let wrong = match site.outcome {
@@ -1187,11 +1398,17 @@ pub fn check(map: &ValidatedMap, config: &PackageConfig) -> Vec<String> {
                         Outcome::NoTarget => "the map has no such thing",
                         Outcome::NoSurface => "there is none there",
                     };
-                    warnings.push(format!(
-                        "{} is to be joined to {} and {wrong}",
-                        entry.asset.id,
-                        site.target.as_str()
-                    ));
+                    notices.push(
+                        Notice::warning(
+                            "join-unmet",
+                            format!(
+                                "{} is to be joined to {} and {wrong}",
+                                entry.asset.id,
+                                site.target.as_str()
+                            ),
+                        )
+                        .about(&entry.asset.id),
+                    );
                 }
             }
             let mut furniture = config
@@ -1199,19 +1416,30 @@ pub fn check(map: &ValidatedMap, config: &PackageConfig) -> Vec<String> {
                 .as_ref()
                 .map(|settings| furniture::build(map, &config.map, &config.surfaces, settings))
                 .unwrap_or_default();
-            assets::dress(&mut furniture, &models, &mut assets::Palette::default());
+            assets::dress(
+                &mut furniture,
+                &models,
+                &others,
+                &mut assets::Palette::default(),
+            );
             for light in furniture
                 .lights
                 .iter()
                 .filter(|light| light.lamps.is_none())
             {
-                warnings.push(format!(
-                    "the model of {} has no lamps CARLA can switch, so CARLA stands a light \
+                notices.push(
+                    Notice::warning(
+                        "light-without-lamps",
+                        format!(
+                        "the model of {} has no lamps CARLA can switch, so CARLA stands a light \
                      of its own at the signal beside it: give the model a mesh for each \
                      lamp with a material whose name holds `lamp` and `red`, `amber` or \
                      `green`",
-                    light.object
-                ));
+                        light.object
+                    ),
+                    )
+                    .about(&light.object),
+                );
             }
         }
         Ok(_) => {}
@@ -1221,15 +1449,16 @@ pub fn check(map: &ValidatedMap, config: &PackageConfig) -> Vec<String> {
         .iter()
         .any(|entry| entry.map == "Rough")
     {
-        warnings.push(
+        notices.push(Notice::warning(
+            "roughness-unwired",
             "roughness maps are fetched into the package but not wired into the FBX: \
              the format's material model is Phong, which has a shininess exponent and \
              no roughness map. They are there for a material rebuilt in the editor"
                 .into(),
-        );
+        ));
     }
 
-    warnings
+    notices
 }
 
 #[cfg(test)]

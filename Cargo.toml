@@ -103,7 +103,11 @@ sha2 = "0.10"
 # programs that drive them agree on. Without its `import` feature, which would bring
 # image decoders: the pictures are only ever copied. base64 is for the buffers a
 # `.gltf` carries inside itself.
-gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
+gltf = { version = "1.4", default-features = false, features = [
+    "utils",
+    "names",
+    "KHR_materials_emissive_strength",
+] }
 base64 = "0.22"
 
 # symbios-shape: a derivation engine for CGA shape grammars, the CityEngine

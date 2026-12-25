@@ -181,7 +181,10 @@ def main(argv=None):
 
     if not args.no_sky:
         print("adding a sky to %s" % MAP)
-        roadgen.carla_sky(str(carla), PACKAGE, MAP, engine=str(engine), sun_altitude=SUN_ALTITUDE, sun_azimuth=SUN_AZIMUTH)
+        # The scene's own, when the package came with one.
+        sky = import_dir / MAP / "sky.manifest"
+        environment = str(sky) if sky.exists() else None
+        roadgen.carla_sky(str(carla), PACKAGE, MAP, engine=str(engine), sun_altitude=SUN_ALTITUDE, sun_azimuth=SUN_AZIMUTH, environment=environment)
 
     # The lights and signs: props Import.py brought in and did not place, and the
     # map_logic.json beside the .xodr that makes CARLA adopt them as its own.

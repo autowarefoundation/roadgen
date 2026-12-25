@@ -46,6 +46,18 @@ pub fn made(path: &Path, parts: bool) -> Result<Vec<(Level, Vec<u8>)>, ExportErr
         .collect()
 }
 
+/// A model at every level, without its nodes; `whole` keeps the farthest from being its
+/// box, which would be round what is lit in it too.
+pub(crate) fn coarser(model: &Model, whole: bool) -> Vec<Model> {
+    let mut last = model.clone();
+    last.mesh.owners.fill(None);
+    let level = |level| {
+        last.mesh = fewer(&last, level, whole);
+        last.clone()
+    };
+    Level::ALL.into_iter().map(level).collect()
+}
+
 fn fewer(model: &Model, level: Level, parts: bool) -> Mesh {
     let [low, high] = model.bounds;
     let size = [0, 1, 2].map(|axis| high[axis] - low[axis]);
