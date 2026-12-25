@@ -373,17 +373,7 @@ fn check_terrain(map: &Map, config: ValidationConfig, issues: &mut Vec<Validatio
                 detail: "no triangles; a surface is what its triangles cover".into(),
             });
         }
-        // Anticlockwise triangles that do not overlap use each directed edge once.
-        let mut directed: HashSet<(u32, u32)> = HashSet::new();
-        let mut folds = 0usize;
-        for &[a, b, c] in surface.tin.triangles() {
-            for edge in [(a, b), (b, c), (c, a)] {
-                if !directed.insert(edge) {
-                    folds += 1;
-                }
-            }
-        }
-        let overlaps = overlapping_triangles(&surface.tin);
+        let (folds, overlaps) = surface.tin.flaws();
         if overlaps > 0 {
             issues.push(ValidationIssue::ImplausibleFeature {
                 feature: feature.clone(),
@@ -412,14 +402,7 @@ fn check_terrain(map: &Map, config: ValidationConfig, issues: &mut Vec<Validatio
             );
         }
 
-        let nodes: std::collections::HashMap<(u64, u64), u32> = surface
-            .tin
-            .nodes()
-            .iter()
-            .enumerate()
-            .map(|(index, node)| ((node.x.to_bits(), node.y.to_bits()), index as u32))
-            .collect();
-        let edges = surface.tin.edges();
+        let index = surface.tin.index();
         for id in &surface.breaklines {
             let Some(breakline) = map.tin_breaklines.get(id) else {
                 issues.push(ValidationIssue::DanglingFeatureReference {
@@ -438,31 +421,25 @@ fn check_terrain(map: &Map, config: ValidationConfig, issues: &mut Vec<Validatio
                 });
                 continue;
             }
-            let mut indices = Vec::with_capacity(breakline.line.len());
-            for point in breakline.line.points() {
-                match nodes.get(&(point.x.to_bits(), point.y.to_bits())) {
-                    Some(&index)
-                        if (surface.tin.nodes()[index as usize].z - point.z).abs()
-                            <= config.position_tolerance =>
-                    {
-                        indices.push(index)
-                    }
-                    _ => {
-                        issues.push(ValidationIssue::ImplausibleFeature {
-                            feature: id.to_string(),
-                            detail: format!(
-                                "vertex ({:.3}, {:.3}, {:.3}) is not a node of {feature}",
-                                point.x, point.y, point.z
-                            ),
-                        });
-                        indices.clear();
-                        break;
-                    }
-                }
+            let points = breakline.line.points();
+            let off = |point: &&Point3| {
+                index
+                    .node_at(**point)
+                    .is_none_or(|node| (node.z - point.z).abs() > config.position_tolerance)
+            };
+            if let Some(point) = points.iter().find(off) {
+                issues.push(ValidationIssue::ImplausibleFeature {
+                    feature: id.to_string(),
+                    detail: format!(
+                        "vertex ({:.3}, {:.3}, {:.3}) is not a node of {feature}",
+                        point.x, point.y, point.z
+                    ),
+                });
+                continue;
             }
-            let crossings = indices
+            let crossings = points
                 .windows(2)
-                .filter(|pair| !edges.contains(&(pair[0].min(pair[1]), pair[0].max(pair[1]))))
+                .filter(|pair| !index.has_edge(pair[0], pair[1]))
                 .count();
             if crossings > 0 {
                 issues.push(ValidationIssue::ImplausibleFeature {
@@ -495,13 +472,23 @@ fn check_terrain(map: &Map, config: ValidationConfig, issues: &mut Vec<Validatio
     }
 }
 
+/// How many edges two triangles share from the same side: anticlockwise triangles that do
+/// not overlap use each directed edge once.
+pub(crate) fn folds(triangles: &[[u32; 3]]) -> usize {
+    let mut directed: HashSet<(u32, u32)> = HashSet::new();
+    triangles
+        .iter()
+        .flat_map(|&[a, b, c]| [(a, b), (b, c), (c, a)])
+        .filter(|&edge| !directed.insert(edge))
+        .count()
+}
+
 /// How many triangles of a TIN overlap another in plan without sharing the edge
 /// between them: an edge of one crossing an edge of the other, or one lying inside
 /// the other. A fold over a shared edge is counted where folds are.
-fn overlapping_triangles(tin: &crate::terrain::Tin) -> usize {
+pub(crate) fn overlapping_triangles(nodes: &[Point3], triangles: &[[u32; 3]]) -> usize {
     use crate::geometry::Grid;
 
-    let nodes = tin.nodes();
     let plan = |index: u32| {
         let p = nodes[index as usize];
         [p.x, p.y]
@@ -509,8 +496,7 @@ fn overlapping_triangles(tin: &crate::terrain::Tin) -> usize {
     let cross = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
         (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
     };
-    let edges: Vec<(u32, u32)> = tin.edges().into_iter().collect();
-    let triangles = tin.triangles();
+    let edges: Vec<(u32, u32)> = crate::terrain::edges_of(triangles).into_iter().collect();
     let reach = |points: &[[f64; 2]]| {
         points.iter().fold(
             ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]),
@@ -523,10 +509,10 @@ fn overlapping_triangles(tin: &crate::terrain::Tin) -> usize {
         )
     };
     // Cells about a triangle across, so each is filed under a few.
-    let cell = tin
-        .bounds()
-        .map(|b| (((b[2] - b[0]) * (b[3] - b[1])) / triangles.len().max(1) as f64).sqrt())
-        .unwrap_or(1.0)
+    let all: Vec<[f64; 2]> = nodes.iter().map(|p| [p.x, p.y]).collect();
+    let (lo, hi) = reach(&all);
+    let cell = ((hi[0] - lo[0]) * (hi[1] - lo[1]) / triangles.len().max(1) as f64)
+        .sqrt()
         .max(1.0);
 
     let mut bad = std::collections::HashSet::new();

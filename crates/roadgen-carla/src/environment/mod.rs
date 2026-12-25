@@ -316,6 +316,15 @@ fn corridor_junctions(map: &roadgen_core::map::Map, places: &Places) -> Vec<(Str
 /// 6. one land round all of it;
 /// 7. what each part's land is, and the sites.
 pub fn generate(map: &mut UnvalidatedMap, places: &Places) -> Result<Report, Error> {
+    generate_with(map, places, &crate::Kept::default())
+}
+
+/// [`generate`], with what came of generating a map before.
+pub fn generate_with(
+    map: &mut UnvalidatedMap,
+    places: &Places,
+    kept: &crate::Kept,
+) -> Result<Report, Error> {
     let mut ground = places.ground.clone().unwrap_or_default();
     ground.fixed |= places.fixed_ground;
     ground.check().map_err(Error::Spec)?;
@@ -566,7 +575,7 @@ pub fn generate(map: &mut UnvalidatedMap, places: &Places) -> Result<Report, Err
             ground,
             seed: places.seed,
         };
-        let (surface, built) = land::generate(map, &land, forms)?;
+        let (surface, built) = kept.time("land", || land::generate(map, &land, forms, kept))?;
         report.land = Some(built);
         Some(surface)
     };
@@ -611,7 +620,8 @@ pub fn generate(map: &mut UnvalidatedMap, places: &Places) -> Result<Report, Err
     // Every building stands on the land: where it falls away under one, the
     // building gets a foundation down to it.
     if let Some(surface) = &surface {
-        report.foundations = foundation::lay(map.as_map_mut(), surface)?;
+        report.foundations =
+            kept.time("foundations", || foundation::lay(map.as_map_mut(), surface))?;
     }
 
     // What each part's land is, and which site it belongs to.

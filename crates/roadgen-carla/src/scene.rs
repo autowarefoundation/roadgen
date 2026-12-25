@@ -34,11 +34,13 @@ use roadgen_core::semantics::{MapObjectKind, SemanticClass};
 use roadgen_core::{Map, ValidatedMap};
 
 use crate::assets::{self, Model};
+use crate::blocks::{Key, Keyed};
 use crate::error::ExportError;
-use crate::integration::{self, Contact, Ground, Join, Joined};
+use crate::integration::{self, Contact, Ground, Join, Joined, Squares};
 use crate::mesh::Mesh;
 use crate::tags::Role;
-use crate::{furniture, surfaces, PackageConfig};
+use crate::terrain::Patchwork;
+use crate::{furniture, surfaces, Kept, PackageConfig};
 
 /// One mesh of the scene, in the IR's frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -55,6 +57,7 @@ pub struct SceneMesh {
     pub digest: [u8; 32],
     /// The corners of the box round it.
     pub bounds: [[f64; 3]; 2],
+    pub(crate) squares: Squares,
 }
 
 impl SceneMesh {
@@ -65,6 +68,7 @@ impl SceneMesh {
             tile: None,
             digest: digest_of(&mesh),
             bounds: bounds_of(mesh.positions.iter().copied()),
+            squares: Squares::default(),
             mesh,
         }
     }
@@ -211,10 +215,22 @@ impl Surface {
     /// to the square its middle is in, so nothing is drawn twice, no edge is added and
     /// a line's dashes and a road's texture run on from one square into the next.
     pub fn build(map: &ValidatedMap, config: &PackageConfig, tile: Option<f64>) -> Surface {
+        Surface::build_with(map, config, tile, &Kept::default())
+    }
+
+    /// [`Surface::build`], with what came of building one before.
+    pub fn build_with(
+        map: &ValidatedMap,
+        config: &PackageConfig,
+        tile: Option<f64>,
+        kept: &Kept,
+    ) -> Surface {
         let mut bare = map.as_map().clone();
         bare.assets.clear();
         let map = &bare;
-        let mut meshes = surfaces::build(map, &config.map, &config.surfaces);
+        let (mut meshes, land) = kept.time("surfaces", || {
+            surfaces::build_with(map, &config.map, &config.surfaces, kept)
+        });
         if config.buildings != crate::BuildingPlacement::Omitted {
             let mut ordinals = surfaces::Ordinals::default();
             meshes.extend(surfaces::buildings(map, &config.map, &mut ordinals));
@@ -227,34 +243,9 @@ impl Surface {
                 }
             }
         }
-        let mut taken: HashMap<String, usize> = HashMap::new();
-        let mut out = Vec::new();
-        for mesh in meshes {
-            let class = class_of(map, &mesh);
-            let base = match mesh.elements.first() {
-                Some(element) => format!("{}/{element}", class.as_str()),
-                None => class.as_str().to_owned(),
-            };
-            let count = taken.entry(base.clone()).or_default();
-            *count += 1;
-            let id = match count {
-                1 => base,
-                _ => format!("{base}#{count}"),
-            };
-            match tile {
-                Some(size) => {
-                    for (at, part) in tiles(&mesh, size, class == SemanticClass::Terrain) {
-                        let id = format!("{id}@{}_{}", at[0], at[1]);
-                        let mut entry = SceneMesh::new(part, class, id);
-                        entry.tile = Some(at);
-                        out.push(Arc::new(entry));
-                    }
-                }
-                None => out.push(Arc::new(SceneMesh::new(mesh, class, id))),
-            }
-        }
+        let meshes = kept.time("scene", || entries(map, meshes, land, tile, kept));
         Surface {
-            meshes: out,
+            meshes,
             ground: OnceLock::new(),
         }
     }
@@ -464,6 +455,78 @@ fn tiles(mesh: &Mesh, size: f64, settle: bool) -> Vec<([i32; 2], Mesh)> {
             (at, mesh.of_triangles(&triangles))
         })
         .collect()
+}
+
+/// Those meshes as entries of the scene, each by what it is and draws, and cut into tiles.
+fn entries(
+    map: &Map,
+    meshes: Vec<Mesh>,
+    land: Option<(usize, Patchwork)>,
+    tile: Option<f64>,
+    kept: &Kept,
+) -> Vec<Arc<SceneMesh>> {
+    let mut taken: HashMap<String, usize> = HashMap::new();
+    let named: Vec<(Mesh, SemanticClass, String)> = meshes
+        .into_iter()
+        .map(|mesh| {
+            let class = class_of(map, &mesh);
+            let base = match mesh.elements.first() {
+                Some(element) => format!("{}/{element}", class.as_str()),
+                None => class.as_str().to_owned(),
+            };
+            let count = taken.entry(base.clone()).or_default();
+            *count += 1;
+            let id = match count {
+                1 => base,
+                _ => format!("{base}#{count}"),
+            };
+            (mesh, class, id)
+        })
+        .collect();
+    let in_blocks = |index: usize| {
+        let land = land.as_ref().filter(|&&(at, _)| at == index);
+        land.map(|(_, land)| land)
+    };
+    let every: Vec<usize> = (0..named.len()).collect();
+    let wanted: Vec<(String, Key)> = crate::blocks::each(&every, |&index| {
+        let (mesh, class, id) = &named[index];
+        let mut key = Keyed::new();
+        key.value(tile.unwrap_or(0.0)).text(class.as_str());
+        mesh.read(&mut key);
+        if let Some(land) = in_blocks(index) {
+            land.read(&mut key);
+        }
+        (id.clone(), key.done())
+    });
+    let made = kept.meshes.renew(&wanted, |index| {
+        let (mesh, class, id) = &named[index];
+        let Some(size) = tile else {
+            let mut mesh = mesh.clone();
+            if let Some(land) = in_blocks(index) {
+                land.fill(&mut mesh);
+            }
+            return vec![Arc::new(SceneMesh::new(mesh, *class, id.clone()))];
+        };
+        let parts = tiles(mesh, size, *class == SemanticClass::Terrain).into_iter();
+        parts
+            .map(|(at, part)| {
+                let id = format!("{id}@{}_{}", at[0], at[1]);
+                let mut entry = SceneMesh::new(part, *class, id);
+                entry.tile = Some(at);
+                Arc::new(entry)
+            })
+            .collect()
+    });
+    let mut out = Vec::new();
+    for (index, ((mesh, _, id), made)) in named.iter().zip(made).enumerate() {
+        match (in_blocks(index), tile) {
+            (Some(land), Some(size)) => {
+                out.extend(land.tiles(mesh, id, size, &kept.squares));
+            }
+            _ => out.extend(made.iter().cloned()),
+        }
+    }
+    out
 }
 
 /// Every generated mesh of the map's scene as it is drawn: without what an asset

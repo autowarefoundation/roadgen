@@ -105,11 +105,21 @@ pub fn within_bounds(b: &[f64; 4], p: PlanPoint, margin: f64) -> bool {
     p[0] >= b[0] - margin && p[0] <= b[2] + margin && p[1] >= b[1] - margin && p[1] <= b[3] + margin
 }
 
+/// A box with a margin all round it.
+pub fn grown([west, south, east, north]: [f64; 4], by: f64) -> [f64; 4] {
+    [west - by, south - by, east + by, north + by]
+}
+
+/// Whether two boxes have anything in common, an edge too.
+pub fn overlap(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
+}
+
 /// Many segments, filed on a [`Grid`], for asking how near the nearest of them is
 /// without measuring against all of them.
 #[derive(Debug, Clone)]
 pub struct Segments {
-    grid: Grid<(PlanPoint, PlanPoint)>,
+    grid: Grid<[PlanPoint; 2]>,
 }
 
 impl Segments {
@@ -125,7 +135,7 @@ impl Segments {
         self.grid.insert(
             [a[0].min(b[0]), a[1].min(b[1])],
             [a[0].max(b[0]), a[1].max(b[1])],
-            (a, b),
+            [a, b],
         );
     }
 
@@ -144,15 +154,32 @@ impl Segments {
         }
     }
 
+    /// The segments in the buckets a box touches: every one in the box, others beside it,
+    /// and a long one more than once.
+    pub fn around(&self, [x0, y0, x1, y1]: [f64; 4]) -> impl Iterator<Item = &[PlanPoint; 2]> {
+        self.grid.covering([x0, y0], [x1, y1])
+    }
+
     /// The distance to the nearest segment, when one is within `reach` of `p`.
     pub fn within(&self, p: PlanPoint, reach: f64) -> Option<f64> {
-        self.grid
-            .covering([p[0] - reach, p[1] - reach], [p[0] + reach, p[1] + reach])
-            .map(|&(a, b)| segment_distance(p, a, b))
-            .fold(None, |best: Option<f64>, d| {
-                Some(best.map_or(d, |b| b.min(d)))
-            })
-            .filter(|&d| d <= reach)
+        // Outwards: whatever is found nearer than was looked is the nearest there is.
+        let mut looked = self.grid.cell().min(reach);
+        loop {
+            let (x, y) = (
+                [p[0] - looked, p[0] + looked],
+                [p[1] - looked, p[1] + looked],
+            );
+            let found = (self.grid.covering([x[0], y[0]], [x[1], y[1]]))
+                .map(|&[a, b]| segment_distance(p, a, b))
+                .fold(f64::INFINITY, f64::min);
+            if found <= looked {
+                return Some(found);
+            }
+            if looked >= reach {
+                return None;
+            }
+            looked = (looked * 2.0).min(reach);
+        }
     }
 }
 

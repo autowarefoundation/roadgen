@@ -588,8 +588,12 @@ pub struct PyMap {
     scene: Option<Arc<scene::KeptScene>>,
     /// The assets' models, read.
     shelf: roadgen_carla::Shelf,
+    /// What was generated last, of this map or the one it was made of.
+    kept: Arc<roadgen_carla::Kept>,
     /// A number for what the scene is generated from as it is: no two states of any map
     /// have one, and one that is restored has the one it had.
+    surface_revision: u64,
+    /// The same for all there is of the map, its assets and what is said of them too.
     revision: u64,
 }
 
@@ -635,6 +639,8 @@ impl PyMap {
             asset_root: PathBuf::new(),
             scene: None,
             shelf: roadgen_carla::Shelf::default(),
+            kept: Arc::default(),
+            surface_revision: next_revision(),
             revision: next_revision(),
         }
     }
@@ -3305,7 +3311,8 @@ impl PyMap {
     /// What the scene is generated from has changed, whether the map has or not.
     fn redraw(&mut self) {
         self.scene = None;
-        self.revision = next_revision();
+        self.surface_revision = next_revision();
+        self.revision = self.surface_revision;
     }
 
     /// The builder, for a method that would add to the map — which a map read from
@@ -3362,7 +3369,10 @@ impl PyMap {
     /// The map built and generated, and what generating it came to.
     fn generate(&self) -> PyResult<(UnvalidatedMap, Vec<String>)> {
         let mut map = match &self.source {
-            Source::Built(builder) => (**builder).clone().finish().map_err(value_error)?,
+            Source::Built(builder) => self
+                .kept
+                .time("roads", || (**builder).clone().finish())
+                .map_err(value_error)?,
             Source::Read { map, .. } => (**map).clone(),
         };
         // After the roads and before validation, which is the only moment buildings
@@ -3380,7 +3390,10 @@ impl PyMap {
                 fixed_ground: self.surface.ground_fixed,
                 ..places
             };
-            notes = environment::generate(&mut map, &places)
+            let generate = || environment::generate_with(&mut map, &places, &self.kept);
+            notes = self
+                .kept
+                .time("places", generate)
                 .map_err(value_error)?
                 .notes;
         }
@@ -3404,7 +3417,8 @@ impl PyMap {
         if self.built.is_none() {
             let (map, notes) = self.generate()?;
             self.notes = notes;
-            self.built = Some(Arc::new(map.validate().map_err(value_error)?));
+            let valid = self.kept.time("validation", || map.validate());
+            self.built = Some(Arc::new(valid.map_err(value_error)?));
         }
         Ok(())
     }

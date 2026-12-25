@@ -103,6 +103,15 @@ def _copy(source, target):
     return hashed.hexdigest()
 
 
+def _written(file):
+    """When a file was written and how long it is, or `None` where there is none."""
+    try:
+        held = os.stat(file)
+    except OSError:
+        return None
+    return held.st_mtime_ns, held.st_size
+
+
 def _file_digest(file):
     with open(file, "rb") as source:
         return hashlib.sha256(source.read()).hexdigest()
@@ -499,6 +508,9 @@ class SceneManager:
         self._joined = {}
         # What the generated meshes were given, for the ones that are as they were.
         self._given = (None, {})
+        # What the last look was at, what was seen, and the files that were read for it.
+        self._seen = (None, None)
+        self._read = {}
 
     def settings(self):
         """Everything it was told, as plain values: `from_settings` has it again."""
@@ -652,7 +664,24 @@ class SceneManager:
         return patch
 
     def look(self):
-        """The scene as the map has it now, as a `SceneState`."""
+        """The scene as the map has it now, as a `SceneState`. While nothing it is made
+        from is different, neither the map's part nor a file's, it is the last one."""
+        # Before looking: what is written meanwhile is looked at again.
+        told = (
+            id(self.map),
+            self.map.revision,
+            json.dumps(self.settings(), sort_keys=True),
+            self._textures(),
+        )
+        seen, state = self._seen
+        if seen != told or any(_written(file) != was for file, was in self._read.items()):
+            # Nothing was, should this one not come to an end.
+            self._seen, self._read = (None, None), {}
+            state = self._look()
+            self._seen = told, state
+        return state
+
+    def _look(self):
         from ._roadgen import mesh_materials, semantic_classes
 
         road_map = self.map
@@ -815,8 +844,7 @@ class SceneManager:
 
     def _hash(self, file):
         """The file's digest: read again only when it was written since."""
-        state = os.stat(file)
-        stamp = (state.st_mtime_ns, state.st_size)
+        stamp = self._read[file] = _written(file)
         held = self._files.get(file)
         if held is None or held[0] != stamp:
             held = (stamp, _file_digest(file))

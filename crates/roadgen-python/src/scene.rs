@@ -358,7 +358,8 @@ impl PyMap {
             return;
         }
         let map = self.built.as_ref().expect("built before its scene is");
-        let surface = py.detach(|| Surface::build(map, config, tile));
+        let kept = &self.kept;
+        let surface = py.detach(|| Surface::build_with(map, config, tile, kept));
         self.scene = Some(Arc::new(KeptScene { key, surface }));
     }
 }
@@ -477,6 +478,13 @@ impl PyMap {
     /// its surface settings are, and not when nothing but assets is.
     #[getter]
     fn surface_revision(&self) -> u64 {
+        self.surface_revision
+    }
+
+    /// A number that changes whenever anything of the map does, its assets too: while it
+    /// is the same, so is all there is to say of the map but what its assets' files hold.
+    #[getter]
+    fn revision(&self) -> u64 {
         self.revision
     }
 

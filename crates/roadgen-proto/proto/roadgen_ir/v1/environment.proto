@@ -81,6 +81,12 @@ message Tin {
   // Three indices into `nodes` per triangle, each triangle anticlockwise seen from
   // above.
   repeated uint32 triangles = 2;
+  // Where the surface is put together, when it is of patches: every x and every y of a
+  // seam, ascending, the outermost edges too. No triangle crosses one. The surface is the
+  // same without them; the land is then triangulated for drawing as one piece and not in
+  // these.
+  repeated double seams_x = 3;
+  repeated double seams_y = 4;
 }
 
 // The land over some extent, as one feature.

@@ -75,6 +75,7 @@
 
 pub mod assets;
 pub mod barriers;
+mod blocks;
 pub mod brief;
 pub mod crosswalks;
 pub mod environment;
@@ -84,6 +85,7 @@ pub mod fbx;
 pub mod furniture;
 pub mod ground;
 pub mod integration;
+mod kept;
 pub mod materials;
 pub mod measure;
 pub mod mesh;
@@ -111,6 +113,7 @@ pub use brief::{brief, Brief};
 pub use environment::{HeapSpec, PadSpec, PitSpec, Places, RampSpec};
 pub use error::ExportError;
 pub use furniture::{FurnitureConfig, SignKind};
+pub use kept::Kept;
 pub use materials::Material;
 pub use mesh::Mesh;
 pub use package::{Descriptor, MapEntry, PropEntry, TextureManifest, WaterMaterials};

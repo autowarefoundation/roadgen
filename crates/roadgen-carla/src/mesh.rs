@@ -223,6 +223,27 @@ impl Mesh {
         mesh
     }
 
+    /// Adds up everything there is of it.
+    pub(crate) fn read(&self, key: &mut crate::blocks::Keyed) {
+        key.text(&self.name).number(self.role as u64);
+        key.points(&self.positions).plan(&self.uvs);
+        for (index, [a, b, c]) in self.triangles.iter().enumerate() {
+            let owner = self.owners[index].map_or(u32::MAX, |at| at as u32);
+            key.number(u64::from(*a) << 32 | u64::from(*b));
+            key.number(u64::from(*c) << 32 | u64::from(owner));
+            key.number(self.slots[index] as u64);
+        }
+        for run in self.parts.chunk_by(|a, b| a == b) {
+            key.number(run.len() as u64).text(run[0]);
+        }
+        for &material in &self.materials {
+            key.number(material as u64);
+        }
+        for element in &self.elements {
+            key.text(element);
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.triangles.is_empty()
     }

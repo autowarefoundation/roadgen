@@ -800,6 +800,7 @@ fn building_part(part: &BuildingPart) -> v1::BuildingPart {
 }
 
 fn tin_surface(surface: &TinSurface) -> v1::TinSurface {
+    let [seams_x, seams_y] = surface.tin.seams().unwrap_or_default();
     v1::TinSurface {
         id: surface.id.to_string(),
         site: surface.site.as_ref().map(ToString::to_string),
@@ -807,6 +808,8 @@ fn tin_surface(surface: &TinSurface) -> v1::TinSurface {
         tin: Some(v1::Tin {
             nodes: points(surface.tin.nodes()),
             triangles: surface.tin.triangles().iter().flatten().copied().collect(),
+            seams_x,
+            seams_y,
         }),
     }
 }
