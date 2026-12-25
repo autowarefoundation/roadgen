@@ -5,28 +5,93 @@
 //! block that has the same of all of those as the last time is the one that was made
 //! then. [`crate::blocks`] is how they come to be one surface.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use roadgen_core::geometry::plan::{bounds as box_of, grown, PlanPoint};
-use roadgen_core::geometry::Point3;
+use roadgen_core::geometry::{Point3, Vector3};
 use roadgen_core::semantics::SemanticClass;
 
 use super::{knit, sheets, toes, Edges, Index, Land, Lines, Polygon, Section, Sheet};
-use crate::blocks::{each, place, rim, Block, Held, Key, Keyed, Place, Seams, Within};
+use crate::blocks::{
+    each, place, rim, square_of, squares_of, Block, Held, Key, Keyed, Place, Seams, Wanted, Within,
+};
 use crate::ground::Ground;
-use crate::mesh::Mesh;
+use crate::mesh::{upright, Mesh};
 use crate::scene::SceneMesh;
 
 /// The land, in pieces that lie beside one another.
 pub(crate) struct Patchwork {
+    seams: Seams,
     pieces: Vec<Piece>,
+    /// The squares of the plan it is wanted in, when that is not everywhere: there it is
+    /// whole.
+    squares: Option<HashSet<[i32; 2]>>,
 }
 
 struct Piece {
+    block: Block,
     bounds: [f64; 4],
     key: Key,
-    sheets: Arc<Vec<Sheet>>,
+    made: Arc<Made>,
+}
+
+/// What a block comes to, and once somebody has asked which way it leans.
+#[derive(Debug)]
+pub(crate) struct Made {
+    sheets: Vec<Sheet>,
+    lean: OnceLock<Lean>,
+}
+
+/// Which way the triangles of a piece face round each of its points: the sum of their
+/// normals, each as long as twice the triangle's area.
+#[derive(Debug)]
+struct Lean {
+    /// By the sheet and the point's place in it.
+    sums: Vec<Vec<Vector3>>,
+    /// Of the points on the piece's edge, by the material and the point.
+    rim: HashMap<(usize, [u64; 3]), Vector3>,
+}
+
+impl Piece {
+    fn on_rim(&self, p: &Point3) -> bool {
+        let [west, south, east, north] = self.bounds;
+        p.x <= west || p.x >= east || p.y <= south || p.y >= north
+    }
+
+    fn lean(&self) -> &Lean {
+        self.made.lean.get_or_init(|| {
+            let mut rim = HashMap::new();
+            let sums = self
+                .made
+                .sheets
+                .iter()
+                .map(|(material, points, triangles)| {
+                    let mut sums = vec![Vector3::ZERO; points.len()];
+                    for triangle in triangles {
+                        let [a, b, c] = triangle.map(|corner| points[corner as usize]);
+                        let facing = (b - a).cross(c - a);
+                        for corner in triangle {
+                            let sum = &mut sums[*corner as usize];
+                            *sum = *sum + facing;
+                        }
+                    }
+                    for (point, sum) in points.iter().zip(&sums) {
+                        if self.on_rim(point) {
+                            let held = rim.entry((*material, bits(point))).or_insert(Vector3::ZERO);
+                            *held = *held + *sum;
+                        }
+                    }
+                    sums
+                });
+            let sums = sums.collect();
+            Lean { sums, rim }
+        })
+    }
+}
+
+fn bits(p: &Point3) -> [u64; 3] {
+    p.as_array().map(f64::to_bits)
 }
 
 /// One of the land's lines, with the box round what it reaches and a digest of it.
@@ -93,12 +158,14 @@ impl<'a> Filed<'a> {
 
 impl Patchwork {
     /// `land` over `ground`, or `None` where it is not built in blocks: where the ground's
-    /// own points move with whatever is on the map, or a structure is over or under it.
+    /// own points move with whatever is on the map, or a structure is over or under it. With
+    /// `wanted`, no more of it than those squares take.
     pub(crate) fn of(
         land: &Land,
         ground: &Ground,
         verge: f64,
-        kept: &Held<Place, Vec<Sheet>>,
+        wanted: Option<&Wanted>,
+        kept: &Held<Place, Made>,
     ) -> Option<Patchwork> {
         if land.sections.is_empty() || !(land.bores.is_empty() && land.decks.is_empty()) {
             return None;
@@ -118,7 +185,24 @@ impl Patchwork {
         let near = |of: &HashMap<Block, Vec<usize>>, block: Block| -> Vec<usize> {
             of.get(&block).cloned().unwrap_or_default()
         };
-        let blocks: Vec<Block> = seams.blocks().collect();
+        let mut blocks: Vec<Block> = seams.blocks().collect();
+        let mut squares = None;
+        if let Some(wanted) = wanted {
+            // Any square a block there has a part in may have a triangle that reaches there.
+            // It takes all the blocks it is over, and for their edges those round them.
+            let there = blocks.iter().map(|&block| seams.bounds(block));
+            let there = there.filter(|&bounds| wanted.touched(bounds));
+            let taken: HashSet<[i32; 2]> = there
+                .flat_map(|bounds| squares_of(bounds, wanted.tile))
+                .collect();
+            let mut over = blocks.clone();
+            over.retain(|&block| {
+                squares_of(seams.bounds(block), wanted.tile).any(|square| taken.contains(&square))
+            });
+            let round: HashSet<Block> = over.iter().flat_map(|&block| seams.round(block)).collect();
+            blocks.retain(|block| round.contains(block));
+            squares = Some(taken);
+        }
         let wanted: Vec<(Place, Key)> = each(&blocks, |&block| {
             let bounds = seams.bounds(block);
             let mut key = Keyed::new();
@@ -139,17 +223,22 @@ impl Patchwork {
             let roads: Vec<_> = roads.map(|at| (&land.sections[at], &rings[at])).collect();
             let breaks = near(&lines_of, block).into_iter();
             let breaks: Vec<_> = breaks.map(|at| &lines[at]).collect();
-            piece(&seams, block, &roads, &breaks, ground, verge)
+            Made {
+                sheets: piece(&seams, block, &roads, &breaks, ground, verge),
+                lean: OnceLock::new(),
+            }
         });
         let pieces = wanted.iter().zip(blocks).zip(made);
+        let pieces = pieces.map(|((&(_, key), block), made)| Piece {
+            block,
+            bounds: seams.bounds(block),
+            key,
+            made,
+        });
         Some(Patchwork {
-            pieces: pieces
-                .map(|((&(_, key), block), sheets)| Piece {
-                    bounds: seams.bounds(block),
-                    key,
-                    sheets,
-                })
-                .collect(),
+            pieces: pieces.collect(),
+            seams,
+            squares,
         })
     }
 
@@ -162,7 +251,7 @@ impl Patchwork {
 
     /// Adds the whole of it to `mesh`, as one surface: a point on a seam is one point.
     pub(crate) fn fill(&self, mesh: &mut Mesh) {
-        gather(self.pieces.iter(), mesh, |_| true);
+        gather(self.pieces.iter(), mesh, |_| true, |_, _, _| None);
     }
 
     /// It in squares of the plan `size` metres across, each a mesh as `named` is, which is
@@ -174,13 +263,11 @@ impl Patchwork {
         size: f64,
         kept: &Held<Place, Option<Arc<SceneMesh>>>,
     ) -> Vec<Arc<SceneMesh>> {
-        let square = |value: f64| (value / size).floor() as i32;
         let mut squares: BTreeMap<[i32; 2], Vec<usize>> = Default::default();
         for (index, piece) in self.pieces.iter().enumerate() {
-            let [west, south, east, north] = piece.bounds.map(square);
-            for x in west..=east {
-                for y in south..=north {
-                    squares.entry([x, y]).or_default().push(index);
+            for at in squares_of(piece.bounds, size) {
+                if self.squares.as_ref().is_none_or(|held| held.contains(&at)) {
+                    squares.entry(at).or_default().push(index);
                 }
             }
         }
@@ -191,12 +278,33 @@ impl Patchwork {
         });
         let same = same.done();
         let squares: Vec<([i32; 2], Vec<usize>)> = squares.into_iter().collect();
+        let places = self.pieces.iter().enumerate();
+        let places: HashMap<Block, usize> = places.map(|(at, piece)| (piece.block, at)).collect();
+        // A piece and those round it, in order.
+        let round = |index: usize| {
+            let blocks = self.seams.round(self.pieces[index].block);
+            blocks.filter_map(|block| places.get(&block).copied())
+        };
+        // A point's normal is the whole land's: what is over a square's edge has a say in how
+        // the land is lit along it.
+        let normal = |piece: &Piece, sheet: usize, corner: u32| {
+            let (material, points, _) = &piece.made.sheets[sheet];
+            let point = &points[corner as usize];
+            if !piece.on_rim(point) {
+                return Some(upright(piece.lean().sums[sheet][corner as usize]));
+            }
+            let at = (*material, bits(point));
+            let sums = round(places[&piece.block])
+                .filter_map(|index| self.pieces[index].lean().rim.get(&at));
+            Some(upright(sums.fold(Vector3::ZERO, |a, b| a + *b)))
+        };
         let wanted: Vec<(Place, Key)> = squares
             .iter()
             .map(|(at, pieces)| {
                 let mut key = Keyed::new();
                 key.key(same);
-                pieces.iter().for_each(|&index| {
+                let used: BTreeSet<usize> = pieces.iter().flat_map(|&index| round(index)).collect();
+                used.into_iter().for_each(|index| {
                     key.key(self.pieces[index].key);
                 });
                 let [x, y] = at.map(|n| f64::from(n) * size);
@@ -207,10 +315,12 @@ impl Patchwork {
             let (at, pieces) = &squares[index];
             let mut mesh = named.clone();
             let pieces = pieces.iter().map(|&index| &self.pieces[index]);
-            gather(pieces, &mut mesh, |corners| {
-                let middle = |of: fn(&Point3) -> f64| corners.iter().map(of).sum::<f64>() / 3.0;
-                [square(middle(|p| p.x)), square(middle(|p| p.y))] == *at
-            });
+            gather(
+                pieces,
+                &mut mesh,
+                |corners| square_of(corners, size) == *at,
+                normal,
+            );
             if mesh.is_empty() {
                 return None;
             }
@@ -223,29 +333,34 @@ impl Patchwork {
     }
 }
 
-/// Adds those triangles of `pieces` that are `wanted` to `mesh`, a sheet to a material.
+/// Adds those triangles of `pieces` that are `wanted` to `mesh`, a sheet to a material, with
+/// the `normal` of each point where one is said, by its piece, its sheet and its place there.
 fn gather<'p>(
     pieces: impl Iterator<Item = &'p Piece>,
     mesh: &mut Mesh,
     wanted: impl Fn([Point3; 3]) -> bool,
+    normal: impl Fn(&Piece, usize, u32) -> Option<Vector3>,
 ) {
     #[derive(Default)]
     struct Gathered {
         points: Vec<Point3>,
+        normals: Vec<Vector3>,
         triangles: Vec<[u32; 3]>,
         placed: HashMap<[u64; 3], u32>,
     }
     let mut sheets: BTreeMap<usize, Gathered> = BTreeMap::new();
-    for (material, positions, triangles) in pieces.flat_map(|piece| piece.sheets.iter()) {
+    let every = pieces.flat_map(|piece| (0..piece.made.sheets.len()).map(move |at| (piece, at)));
+    for (piece, at) in every {
+        let (material, positions, triangles) = &piece.made.sheets[at];
         for triangle in triangles {
-            let corners = triangle.map(|corner| positions[corner as usize]);
-            if wanted(corners) {
+            if wanted(triangle.map(|corner| positions[corner as usize])) {
                 let sheet = sheets.entry(*material).or_default();
-                let corners = corners.map(|p| {
+                let corners = triangle.map(|corner| {
+                    let p = positions[corner as usize];
                     let next = sheet.points.len() as u32;
-                    let place = p.as_array().map(f64::to_bits);
-                    *sheet.placed.entry(place).or_insert_with(|| {
+                    *sheet.placed.entry(bits(&p)).or_insert_with(|| {
                         sheet.points.push(p);
+                        sheet.normals.extend(normal(piece, at, corner));
                         next
                     })
                 });
@@ -259,6 +374,7 @@ fn gather<'p>(
     for (material, sheet) in &sheets {
         let slot = mesh.slot_for(*material);
         mesh.sheet(&sheet.points, &sheet.triangles, slot);
+        mesh.shading.extend(&sheet.normals);
     }
 }
 

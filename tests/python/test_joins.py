@@ -564,3 +564,76 @@ def find(held, key):
             if found is not None:
                 return found
     return None
+
+
+def test_an_asset_on_a_bridge_stands_on_its_deck_and_not_on_what_is_under_it(tmp_path):
+    m = roadgen.Map(name="bridge")
+    m.asset_root = tmp_path
+    lanes = [roadgen.Lane(3.5, "forward"), roadgen.Lane(3.5, "backward")]
+    m.add_road(start=(100, -80, 0), end=(100, 80, 0), lanes=lanes, name="under")
+    over = m.add_road(start=(0, 0, 9), end=(200, 0, 9), lanes=lanes, name="over")
+    m.add_bridge([(over.id, 60, 140)], pier_spacing=80.0)
+    for name, z, modes in (
+        ("post", 9.6, "snap_to_surface"),
+        ("block", 9.5, "foundation"),
+        ("below", 0.4, "snap_to_surface"),
+    ):
+        attach(
+            m,
+            name,
+            box(0.4),
+            position=({"post": 80, "block": 90, "below": 100}[name], 1.5, z),
+            attachment=roadgen.Attachment(modes, target="road"),
+        )
+    contacts = m.contacts()
+    assert {held["anchors"][0]["outcome"] for held in contacts.values()} == {"met"}
+    assert contacts["asset/post"]["position"][2] == pytest.approx(9.0, abs=1e-6)
+    assert contacts["asset/below"]["position"][2] == pytest.approx(0.0, abs=1e-6)
+    [_, join] = m.asset_meshes(["block"])
+    # From the foot down into the deck, and not to the road nine metres under it.
+    assert join.bounds[1][2] == pytest.approx(9.5) and 8.0 < join.bounds[0][2] < 9.0
+    kinds = {(held["asset"], held["kind"]) for held in m.inspect_joins()}
+    assert not {kind for _, kind in kinds} & {"floating", "gap", "penetration", "unmet"}, kinds
+
+
+def test_two_assets_that_stand_in_one_another_are_told(town):
+    def put(name, x, model=None, z=ground(40), **settings):
+        attach(
+            town, name, model or box(), position=(x, 40, z), semantic_class="building", **settings
+        )
+
+    def faults():
+        found = town.inspect_joins(sunk=9.0, floating=9.0)
+        return {h["asset"]: h for h in found if h["kind"] == "overlap"}
+
+    put("a", 50)
+    put("b", 52.01)
+    assert not faults()
+    # 30 cm of the one in the other, which each of them is told of.
+    town.update_asset("b", position=(51.7, 40, ground(40)))
+    found = faults()
+    assert found.keys() == {"asset/a", "asset/b"}
+    assert found["asset/a"]["with"] == "asset/b" and found["asset/b"]["with"] == "asset/a"
+    for held in found.values():
+        assert held["value"] == pytest.approx(0.3, abs=0.01) and held["limit"] == 0.05
+        assert 50.7 < held["position"][0] < 51.0
+    assert not [h for h in town.inspect_joins(overlap=0.5) if h["kind"] == "overlap"]
+    # One where the other is: no face of either is inside the other.
+    town.update_asset("b", position=(50, 40, ground(40)))
+    assert faults()["asset/a"]["value"] == pytest.approx(2.0, abs=0.1)
+    # One that is let into what it is joined to is meant to be.
+    town.update_asset(
+        "b",
+        position=(51.7, 40, ground(40)),
+        attachment=roadgen.Attachment("snap_to_surface", target="asset/a", toward=(-1, 0, 0)),
+    )
+    assert not faults()
+
+
+def test_a_sheet_has_nothing_inside_it(town):
+    sheet = Model("sheet")
+    roof = sheet.material("Roof", "#909090")
+    sheet.add([(-3, -3, 1), (3, -3, 1), (3, 3, 1), (-3, 3, 1)], [(0, 1, 2), (0, 2, 3)], roof)
+    for name, model in (("roof", sheet), ("under", box())):
+        attach(town, name, model, position=(50, 40, ground(40)), semantic_class="building")
+    assert "overlap" not in {held["kind"] for held in town.inspect_joins()}

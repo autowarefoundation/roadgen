@@ -110,6 +110,21 @@ pub fn grown([west, south, east, north]: [f64; 4], by: f64) -> [f64; 4] {
     [west - by, south - by, east + by, north + by]
 }
 
+/// The box round two.
+pub fn around(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+/// Whether all of the second box is in the first.
+pub fn holds(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] <= b[0] && a[1] <= b[1] && a[2] >= b[2] && a[3] >= b[3]
+}
+
 /// Whether two boxes have anything in common, an edge too.
 pub fn overlap(a: [f64; 4], b: [f64; 4]) -> bool {
     a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]

@@ -25,7 +25,7 @@ use roadgen_core::semantics::SemanticClass;
 use roadgen_core::trace::IrRef;
 use roadgen_core::Map;
 
-use crate::scene::PyMesh;
+use crate::scene::{touches, Box4, PyMesh};
 use crate::{parse_side, point, value_error, PyMap, Source};
 
 /// A scale: one number for all three axes, or one each.
@@ -263,25 +263,28 @@ impl PyMap {
         }
     }
 
-    /// The assets, read and joined to the ground.
+    /// The assets, read and joined to the ground: all, or those that touch a region.
     fn standing(
         &mut self,
         py: Python<'_>,
         measure: bool,
+        region: Option<Box4>,
     ) -> PyResult<Vec<roadgen_carla::SceneAsset>> {
         let config = self.carla_config(None, None, None, None, None, None, None, None)?;
         let map = self.built.as_ref().expect("just built");
         let joined = map.assets.iter().any(|asset| !asset.attachments.is_empty());
         let none = roadgen_carla::Surface::default();
-        if (joined || measure) && self.scene.is_none() {
-            self.ensure_surface(py, &config, None);
-        }
-        // The one that is kept, tiled or not: the ground is the same.
+        let reaches = match joined || measure {
+            true => self.ensure_ground(py, &config, region),
+            false => Vec::new(),
+        };
         let surface = self.scene.as_ref().map_or(&none, |kept| &kept.surface);
         let map = self.built.as_ref().expect("just built");
-        surface
-            .stand(map, &config, &mut self.shelf, measure)
-            .map_err(value_error)
+        let mut standing = surface
+            .stand(map, &config, &mut self.shelf, measure, &reaches)
+            .map_err(value_error)?;
+        standing.retain(|entry| touches(entry.bounds(), region));
+        Ok(standing)
     }
 
     /// `asset` with what `change` says of it, its file looked at again when it is
@@ -832,14 +835,16 @@ impl PyMap {
 
     /// The assets' own meshes, read from their files and standing where they are
     /// placed, each followed by the one that joins it to the ground if one does, in the
-    /// map's frame like `meshes`' — whose list they complete.
-    #[pyo3(signature = (assets = None))]
+    /// map's frame like `meshes`' — whose list they complete. Only those of `assets`, if
+    /// asked, and of the ones that touch `region`.
+    #[pyo3(signature = (assets = None, region = None))]
     fn asset_meshes(
         &mut self,
         py: Python<'_>,
         assets: Option<Vec<String>>,
+        region: Option<Box4>,
     ) -> PyResult<Vec<PyMesh>> {
-        let standing = self.standing(py, false)?;
+        let standing = self.standing(py, false, region)?;
         Ok(standing
             .into_iter()
             .filter(|entry| wanted(&assets, &entry.asset))
@@ -853,9 +858,15 @@ impl PyMap {
     /// `orientation` and `scale` once joined to the ground; `component` and
     /// `collision`; and `join` and `draped`, the digests of the mesh made where it
     /// meets the ground and of its own bent to it or trimmed, with the `grounds` they depend on;
-    /// and `bounds`, a box it is within.
-    fn asset_states<'py>(&mut self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
-        let standing = self.standing(py, false)?;
+    /// and `bounds`, a box it is within. Of the ones that touch `region`, if asked, for
+    /// which no more of the ground is generated than they need.
+    #[pyo3(signature = (region = None))]
+    fn asset_states<'py>(
+        &mut self,
+        py: Python<'py>,
+        region: Option<Box4>,
+    ) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        let standing = self.standing(py, false, region)?;
         let root = self.asset_root.clone();
         let hex = |mesh: &roadgen_carla::mesh::Mesh, colors: &[[f64; 3]]| {
             models::hex(&roadgen_carla::scene::digest_of(mesh)) + &format!("{colors:?}")
@@ -895,7 +906,7 @@ impl PyMap {
     /// (there is none of it there). `gap` is the first attachment's, and `mode` too.
     fn contacts<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let out = PyDict::new(py);
-        for entry in self.standing(py, true)? {
+        for entry in self.standing(py, true, None)? {
             let held = PyDict::new(py);
             let at = entry.asset.placement.position;
             held.set_item("gap", entry.contact.gap)?;
@@ -940,6 +951,9 @@ impl PyMap {
     ///   of a generated face that looks the same way.
     /// - `road_intrusion`: how high the lowest of it over a carriageway is, when that is
     ///   less than `clearance`. Not asked of paint and of road.
+    /// - `overlap`: how thick what it has in common with another asset is, from `overlap`
+    ///   on; `with` is that asset, the worst of them. Not asked of two that are joined to
+    ///   one another or drawn for one element, and only of what has an inside.
     #[pyo3(signature = (
         assets = None,
         floating = 0.05,
@@ -948,6 +962,7 @@ impl PyMap {
         fold = 45.0,
         flicker = 0.002,
         clearance = 4.5,
+        overlap = 0.05,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn inspect_joins<'py>(
@@ -960,6 +975,7 @@ impl PyMap {
         fold: f64,
         flicker: f64,
         clearance: f64,
+        overlap: f64,
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
         let limits = Limits {
             floating,
@@ -968,8 +984,9 @@ impl PyMap {
             fold,
             flicker,
             clearance,
+            overlap,
         };
-        let standing = self.standing(py, true)?;
+        let standing = self.standing(py, true, None)?;
         let map = self.built.as_ref().expect("just built");
         let Some(kept) = &self.scene else {
             return Ok(Vec::new());

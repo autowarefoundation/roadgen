@@ -38,7 +38,7 @@ use crate::tags::Role;
 const CELL: f64 = 8.0;
 
 /// How far off in a direction that is not down something is looked for, metres.
-const REACH: f64 = 50.0;
+pub(crate) const REACH: f64 = 50.0;
 
 /// The surfaces a model can be joined to, to be asked how high they are.
 #[derive(Debug)]
@@ -175,7 +175,10 @@ impl Ground {
             .map(|&index| &self.meshes[index as usize]);
         let triangles = over
             .filter(|entry| target.takes(entry.class))
-            .flat_map(|entry| entry.under(at).map(move |corners| (entry, corners)));
+            .flat_map(|entry| {
+                let under = entry.squares.under(&entry.mesh, at);
+                under.map(move |corners| (entry, corners))
+            });
         for (entry, corners) in triangles {
             let Some(height) = height_in(corners, at) else {
                 continue;
@@ -203,14 +206,14 @@ impl PartialEq for Squares {
     }
 }
 
-impl SceneMesh {
-    /// The triangles by where they are, but for those that stand on edge: a kerb's face is
-    /// no place to stand.
-    fn squares(&self) -> &Grid<u32> {
-        self.squares.0.get_or_init(|| {
+impl Squares {
+    /// The triangles of the mesh it is of by where they are, but for those that stand on
+    /// edge: a kerb's face is no place to stand.
+    fn of(&self, mesh: &Mesh) -> &Grid<u32> {
+        self.0.get_or_init(|| {
             let mut squares = Grid::new(CELL);
-            for index in 0..self.mesh.triangles.len() as u32 {
-                let corners = self.mesh.corners(index as usize).map(plan);
+            for index in 0..mesh.triangles.len() as u32 {
+                let corners = mesh.corners(index as usize).map(plan);
                 if area(corners).abs() >= 1e-12 {
                     let [west, south, east, north] = bounds(&corners);
                     squares.insert([west, south], [east, north], index);
@@ -220,19 +223,26 @@ impl SceneMesh {
         })
     }
 
-    /// The triangles that may be over a place in plan.
-    fn under(&self, at: [f64; 2]) -> impl Iterator<Item = [Point3; 3]> + '_ {
-        let found = self.squares().at(at[0], at[1]);
-        found.map(|&index| self.mesh.corners(index as usize))
+    /// The triangles of the mesh that may be over a place in plan.
+    pub fn under<'a>(
+        &'a self,
+        mesh: &'a Mesh,
+        at: [f64; 2],
+    ) -> impl Iterator<Item = [Point3; 3]> + 'a {
+        let found = self.of(mesh).at(at[0], at[1]);
+        found.map(|&index| mesh.corners(index as usize))
     }
+}
 
+impl SceneMesh {
     /// The triangles that may be in a box, once each.
     pub(crate) fn across(
         &self,
         low: [f64; 2],
         high: [f64; 2],
     ) -> impl Iterator<Item = [Point3; 3]> + '_ {
-        let mut found: Vec<u32> = self.squares().covering(low, high).copied().collect();
+        let squares = self.squares.of(&self.mesh);
+        let mut found: Vec<u32> = squares.covering(low, high).copied().collect();
         found.sort_unstable();
         found.dedup();
         found

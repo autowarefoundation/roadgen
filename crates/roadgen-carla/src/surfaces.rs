@@ -71,6 +71,7 @@ use roadgen_core::semantics::{LaneType, MarkingColor, RoadMarking};
 use roadgen_core::surface::Relief;
 use roadgen_core::topology::LateralSide;
 
+use crate::blocks::Wanted;
 use crate::facades;
 use crate::materials;
 use crate::mesh::Mesh;
@@ -151,7 +152,7 @@ impl Default for SurfaceConfig {
 /// renamed by Unreal on import, and a renamed mesh is one the classifier no longer
 /// agrees with this crate about.
 pub fn build(map: &Map, map_name: &str, config: &SurfaceConfig) -> Vec<Mesh> {
-    let (mut meshes, land) = build_with(map, map_name, config, &crate::Kept::default());
+    let (mut meshes, land) = build_with(map, map_name, config, None, &crate::Kept::default());
     if let Some((at, land)) = land {
         land.fill(&mut meshes[at]);
     }
@@ -159,11 +160,14 @@ pub fn build(map: &Map, map_name: &str, config: &SurfaceConfig) -> Vec<Mesh> {
 }
 
 /// [`build`], with what came of building before. Where the land is in blocks they come by
-/// themselves, with the place among the others of the land's mesh, which has nothing in it.
+/// themselves, with the place among the others of the land's mesh, which has nothing in it;
+/// and no more of them than `wanted` takes. Everything else is made whole, since the roads
+/// everywhere have a say in how high the ground is.
 pub(crate) fn build_with(
     map: &Map,
     map_name: &str,
     config: &SurfaceConfig,
+    wanted: Option<&Wanted>,
     kept: &crate::Kept,
 ) -> (Vec<Mesh>, Option<(usize, Patchwork)>) {
     let mut meshes = Vec::new();
@@ -261,7 +265,7 @@ pub(crate) fn build_with(
     land.decks(crate::structures::decks(map));
     let in_blocks = ground
         .as_ref()
-        .and_then(|ground| Patchwork::of(&land, ground, verge, &kept.pieces));
+        .and_then(|ground| Patchwork::of(&land, ground, verge, wanted, &kept.pieces));
     let whole = match in_blocks {
         Some(_) => Some(crate::terrain::named(map_name, &mut ordinal)),
         None => land.mesh(ground.as_ref(), verge, map_name, &mut ordinal),

@@ -76,6 +76,10 @@ pub struct Mesh {
     /// by the names [`roadgen_core::asset::components_of`] has, and `""` for one
     /// that is no part in particular. Parallel to `triangles`.
     pub parts: Vec<&'static str>,
+    /// The normals of the first so many vertices where they are known, and not to be had
+    /// from the triangles here: those of a surface this is a tile of, whose triangles over
+    /// the tile's edge have a say in them. See [`Mesh::normals`].
+    pub(crate) shading: Vec<Vector3>,
     /// The element the next triangles pushed belong to.
     owner: Option<usize>,
     /// And the part of it.
@@ -120,6 +124,7 @@ impl Mesh {
             elements: Vec::new(),
             owners: Vec::new(),
             parts: Vec::new(),
+            shading: Vec::new(),
             owner: None,
             part: "",
         }
@@ -172,13 +177,19 @@ impl Mesh {
             elements: self.elements.clone(),
             owners: Vec::with_capacity(triangles.len()),
             parts: Vec::with_capacity(triangles.len()),
+            shading: Vec::new(),
             owner: self.owner,
             part: self.part,
         };
         let mut moved = std::collections::HashMap::with_capacity(triangles.len());
+        // All that are known, or none: a vertex added since is on a cut, and has its own.
+        let shading = (!self.shading.is_empty()).then(|| self.normals());
         for &index in triangles {
             mesh.triangles.push(self.triangles[index].map(|corner| {
                 *moved.entry(corner).or_insert_with(|| {
+                    if let Some(shading) = &shading {
+                        mesh.shading.push(shading[corner as usize]);
+                    }
                     mesh.positions.push(self.positions[corner as usize]);
                     mesh.uvs.push(self.uvs[corner as usize]);
                     mesh.positions.len() as u32 - 1
@@ -259,6 +270,7 @@ impl Mesh {
     pub fn placed(&self, position: Point3, heading: f64) -> Mesh {
         let (sin, cos) = heading.sin_cos();
         let mut mesh = self.clone();
+        mesh.shading.clear();
         for point in &mut mesh.positions {
             *point = Point3::new(
                 position.x + point.x * cos - point.y * sin,
@@ -523,9 +535,20 @@ impl Mesh {
     /// used by no triangle with area — the tip of a taper — keeps a normal pointing
     /// up rather than nothing, since a zero normal is what makes a renderer draw a
     /// black wedge.
+    ///
+    /// Of a tile they are the whole surface's, so that no light breaks at its edge.
     pub fn normals(&self) -> Vec<Vector3> {
+        if self.shading.len() == self.positions.len() {
+            return self.shading.clone();
+        }
+        self.normals_of(0..self.triangles.len())
+    }
+
+    /// The same, with the triangles added up in the order given.
+    pub(crate) fn normals_of(&self, order: impl Iterator<Item = usize>) -> Vec<Vector3> {
         let mut normals = vec![Vector3::ZERO; self.positions.len()];
-        for triangle in &self.triangles {
+        for index in order {
+            let triangle = &self.triangles[index];
             let [a, b, c] = triangle.map(|index| self.positions[index as usize]);
             // The cross product's length is twice the triangle's area, so using it
             // unnormalised *is* the area weighting.
@@ -535,19 +558,20 @@ impl Mesh {
                 *normal = *normal + weighted;
             }
         }
-        normals
-            .into_iter()
-            .map(|normal| match normal.normalize() {
-                Ok(unit) => unit.get(),
-                Err(_) => Vector3::UP,
-            })
-            .collect()
+        let known = self.shading.iter().copied();
+        let rest = normals.into_iter().skip(self.shading.len());
+        known.chain(rest.map(upright)).collect()
     }
 
     /// How many triangles, for a report.
     pub fn triangle_count(&self) -> usize {
         self.triangles.len()
     }
+}
+
+/// The direction of a sum of normals, and up where there is none.
+pub(crate) fn upright(normal: Vector3) -> Vector3 {
+    normal.normalize().map_or(Vector3::UP, |unit| unit.get())
 }
 
 fn midpoint(a: Point3, b: Point3) -> Point3 {
