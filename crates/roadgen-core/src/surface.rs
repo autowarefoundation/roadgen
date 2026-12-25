@@ -68,6 +68,7 @@ use crate::id::{LaneId, RoadId, SurfaceFeatureId};
 /// A departure of one road's surface from its design, over a footprint in the
 /// road's own coordinates. See the [module documentation](self).
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SurfaceFeature {
     pub id: SurfaceFeatureId,
     /// The road whose `(s, t)` the footprint is in.
@@ -86,6 +87,7 @@ pub struct SurfaceFeature {
 
 /// What a surface feature is.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SurfaceFeatureKind {
     /// Wheel-path rutting: two troughs, `track` apart centre to centre, each
     /// `trough` wide and `depth` deep at its deepest, running the footprint's
@@ -141,6 +143,7 @@ pub enum SurfaceFeatureKind {
 /// the map, like a rut's footprint, and kept so that the rut's displacement needs
 /// no map; two paths are equal when their lane and knots are.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LanePath {
     pub lane: LaneId,
     knots: Vec<(f64, f64)>,
@@ -269,6 +272,7 @@ impl LanePath {
 /// A path laid out on its road: where its middle is, metres to the left of the
 /// reference line, and how fast that changes, sampled along it.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct PathCentre {
     start: f64,
     step: f64,
@@ -337,6 +341,7 @@ impl PathCentre {
 /// What a raised feature is, in OpenStreetMap's `traffic_calming` words where it
 /// was built on purpose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BumpKind {
     /// A short, sharp bump, under a metre long, for car parks and private roads.
     SpeedBump,
@@ -397,6 +402,7 @@ impl BumpKind {
 /// The longitudinal shape of a raised feature, from where it leaves the design
 /// surface to where it meets it again.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BumpProfile {
     /// An arc of a circle through both ends and the crest: the "Watts" profile.
     Circular,
@@ -457,6 +463,7 @@ impl BumpProfile {
 /// ISO 8608's road classes, by the displacement PSD at the reference spatial
 /// frequency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RoughnessClass {
     A,
     B,

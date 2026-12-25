@@ -49,6 +49,7 @@ use crate::trace::IrRef;
 /// Whether an asset stands in for what the generator makes of its elements, or
 /// beside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AssetMode {
     Replace,
     Add,
@@ -91,6 +92,7 @@ impl Generation {
 
 /// Whether something was seen or worked out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EvidenceKind {
     /// A sensor saw it.
     Observed,
@@ -118,6 +120,7 @@ impl EvidenceKind {
 /// What is known of how an element or an asset came to be on the map. An element
 /// with none is one nobody said anything about, which is not the same as inferred.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Evidence {
     /// The element, or an asset.
     pub element: IrRef,
@@ -131,6 +134,7 @@ pub struct Evidence {
 
 /// Where an asset's own frame stands in the map's: scale, then turn, then move.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Placement {
     /// Where the asset's origin goes, in the map's frame.
     pub position: Point3,
@@ -224,6 +228,7 @@ impl Placement {
 
 /// A 3D model from outside, put on the map.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Asset {
     pub id: AssetId,
     /// The file, relative to wherever the map's assets are kept, with `/` between
@@ -251,6 +256,7 @@ pub struct Asset {
 
 /// What is done where an asset meets the ground.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum JoinMode {
     /// The asset is moved up or down until its anchor is on the ground: a tree.
     Snap,
@@ -295,6 +301,7 @@ impl JoinMode {
 
 /// Which of the generated surfaces an asset is joined to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum JoinTarget {
     /// Whichever is there: the land, a pavement, a carriageway.
     Ground,
@@ -343,6 +350,7 @@ impl JoinTarget {
 /// None of it moves a road or the land, or anything else the IR states. What is made
 /// is a mesh of the join's own, and with `cut` a hole in the drawn ground under it.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Attachment {
     pub mode: JoinMode,
     pub target: JoinTarget,
@@ -425,6 +433,7 @@ pub fn components_of(kind: &MapObjectKind) -> &'static [&'static str] {
 /// is about the paint, which a road crew laid beside the edge, wider or narrower and
 /// with a dash of its own.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MarkingStyle {
     pub lane: LaneId,
     /// Which of its boundaries: `Left` and `Right` along the reference line, as

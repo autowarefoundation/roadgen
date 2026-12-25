@@ -2,6 +2,7 @@
 //! element beside what it is.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use pyo3::exceptions::{PyFileNotFoundError, PyValueError};
 use pyo3::prelude::*;
@@ -196,18 +197,17 @@ impl PyMap {
     pub(crate) fn note(&mut self, note: Note) {
         self.fingerprint = None;
         if matches!(note, Note::MarkingStyle(_)) {
-            self.scene = None;
-            self.revision += 1;
+            self.redraw();
         }
         if let Some(built) = &mut self.built {
-            if built.note(note.clone()).is_err() {
+            if Arc::make_mut(built).note(note.clone()).is_err() {
                 // Refused when the map is next asked for, as anything else wrong is.
                 self.built = None;
             }
         }
         match &mut self.source {
-            Source::Built(builder) => builder.note(note),
-            Source::Read { map, .. } => map.as_map_mut().note(note),
+            Source::Built(builder) => Arc::make_mut(builder).note(note),
+            Source::Read { map, .. } => Arc::make_mut(map).as_map_mut().note(note),
         }
     }
 

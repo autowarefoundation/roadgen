@@ -9,6 +9,7 @@ use crate::id::{ConnectionId, InterchangeId, JunctionId, LaneId, RoadId};
 
 /// Which way traffic runs along a lane, relative to its road's reference line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Direction {
     /// Along the reference line, from its start towards its end.
     Forward,
@@ -85,6 +86,7 @@ impl Turn {
 
 /// Which side of the reference line a lane sits on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum LateralSide {
     Left,
     Right,
@@ -120,6 +122,7 @@ impl LateralSide {
 /// Deliberately *not* "entry" and "exit": which one traffic uses depends on the
 /// lane's [`Direction`], and conflating the two is how connectivity gets reversed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum LaneEnd {
     Start,
     End,
@@ -151,6 +154,7 @@ impl LaneEnd {
 
 /// One of the two ends of a road's reference line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RoadEnd {
     Start,
     End,
@@ -194,6 +198,7 @@ impl LaneEndpoint {
 
 /// A road, and which of its ends is meant.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RoadEndpoint {
     pub road: RoadId,
     pub end: RoadEnd,
@@ -207,6 +212,7 @@ impl RoadEndpoint {
 
 /// What a road continues into.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RoadLinkTarget {
     Road(RoadEndpoint),
     Junction(JunctionId),
@@ -214,6 +220,7 @@ pub enum RoadLinkTarget {
 
 /// A road's neighbours along its reference line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RoadLink {
     /// What lies before the reference line's start.
     pub predecessor: Option<RoadLinkTarget>,
@@ -261,6 +268,7 @@ pub struct LaneConnection {
 
 /// A place where roads meet and movements have to be enumerated.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Junction {
     pub id: JunctionId,
     pub name: Option<String>,

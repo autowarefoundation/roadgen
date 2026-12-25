@@ -1599,6 +1599,7 @@ name = "roadgen-buildings"
 version = "0.47.2"
 dependencies = [
  "roadgen-core",
+ "serde",
  "symbios-shape",
 ]
 
@@ -1648,6 +1649,9 @@ dependencies = [
 [[package]]
 name = "roadgen-core"
 version = "0.47.2"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "roadgen-gpudrive"
@@ -1760,6 +1764,8 @@ dependencies = [
  "roadgen-trace",
  "roadgen-viewer",
  "roadgen-womd",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

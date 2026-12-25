@@ -123,3 +123,5 @@ jobs:
         run: python -m pytest tests/python -q -k "blender or scene or project or evaluate or joins"
       - name: A place rebuilt, start to end
         run: python examples/digital_twin.py /tmp/twin
+      - name: A place improved, edit by edit
+        run: python examples/edit_loop.py /tmp/loop

@@ -103,9 +103,7 @@ impl MapBuilder {
             .get(road)
             .ok_or_else(|| BuildError::UnknownRoad(road.clone()))?;
         self.roads.remove(at);
-        self.road_index = (self.roads.iter().enumerate())
-            .map(|(index, draft)| (draft.id.clone(), index))
-            .collect();
+        self.road_index = super::index_of(self.roads.iter().map(|draft| &draft.id))?;
         self.operations
             .retain(|operation| operation.ends().iter().all(|lane| lane.road != *road));
         for draft in &mut self.roads {
@@ -197,9 +195,8 @@ impl MapBuilder {
         if self.objects.len() == before {
             return false;
         }
-        self.object_index = (self.objects.iter().enumerate())
-            .map(|(index, (id, _))| (id.clone(), index))
-            .collect();
+        self.object_index = super::index_of(self.objects.iter().map(|(id, _)| id))
+            .expect("no two objects had one identifier before");
         for rule in &mut self.rules {
             let stop_line = match rule {
                 RuleSpec::TrafficLight {

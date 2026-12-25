@@ -169,6 +169,7 @@ pub fn preset(name: &str) -> Option<&'static str> {
 /// second is the first with the text edited, because [`Rules::source`] hands the
 /// preset's own text back.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Rules {
     source: String,
     seed: u64,

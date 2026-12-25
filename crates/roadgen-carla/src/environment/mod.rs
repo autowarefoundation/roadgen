@@ -71,6 +71,7 @@ use land::{plan_of, Base, Land, Landforms};
 
 /// Everything generated onto a map once its roads are built.
 #[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Places {
     pub pits: Vec<PitSpec>,
     pub heaps: Vec<HeapSpec>,

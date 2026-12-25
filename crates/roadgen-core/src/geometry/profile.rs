@@ -10,6 +10,7 @@ use crate::error::GeometryError;
 /// One piece of a profile: `a + b·ds + c·ds² + d·ds³`, where `ds` is measured from
 /// `station`.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Poly3Piece {
     /// Horizontal station where this piece takes over, metres.
     pub station: f64,
@@ -59,9 +60,16 @@ impl Poly3Piece {
 /// Pieces are kept sorted by station, and the first one governs everything before it
 /// as well — a profile is total, so evaluating it never fails and never has a hole.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(remote = "Self")
+)]
 pub struct Poly3Profile {
     pieces: Vec<Poly3Piece>,
 }
+
+crate::serial::checked!(Poly3Profile, |it| Self::new(it.pieces));
 
 impl Poly3Profile {
     /// The profile that is `value` everywhere.

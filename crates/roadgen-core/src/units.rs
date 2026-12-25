@@ -7,7 +7,14 @@ use crate::error::QuantityError;
 
 /// A lane width in metres, guaranteed greater than zero.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(remote = "Self")
+)]
 pub struct PositiveWidth(f64);
+
+crate::serial::checked!(PositiveWidth, |it| Self::new(it.0));
 
 impl PositiveWidth {
     pub fn new(metres: f64) -> Result<Self, QuantityError> {
@@ -31,7 +38,14 @@ impl PositiveWidth {
 /// Stored in metres per second: OpenDRIVE writes a unit alongside the number and
 /// Lanelet2 writes km/h, so neither format's unit is privileged in the IR.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(remote = "Self")
+)]
 pub struct SpeedLimit(f64);
+
+crate::serial::checked!(SpeedLimit, |it| Self::from_mps(it.0));
 
 impl SpeedLimit {
     pub fn from_mps(value: f64) -> Result<Self, QuantityError> {
@@ -61,11 +75,22 @@ impl SpeedLimit {
 
 /// A geodetic anchor for the map's metric coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(remote = "Self")
+)]
 pub struct GeoOrigin {
     latitude: f64,
     longitude: f64,
     altitude: f64,
 }
+
+crate::serial::checked!(GeoOrigin, |it| Self::new(
+    it.latitude,
+    it.longitude,
+    it.altitude
+));
 
 impl GeoOrigin {
     pub fn new(latitude: f64, longitude: f64, altitude: f64) -> Result<Self, QuantityError> {

@@ -2367,6 +2367,11 @@ the OpenDRIVE are of the same roads the picture is. Blender is optional and the 
 knows nothing of it. [`docs/digital-twin.md`](docs/digital-twin.md) is the guide, and
 [`examples/digital_twin.py`](examples/digital_twin.py) does all of it once.
 
+`roadgen.project.Project` keeps such a place as a folder whose roads can be edited after it is
+opened again. Edits that go together are made together or not at all, and any state it was
+kept at can be gone back to; [`examples/edit_loop.py`](examples/edit_loop.py) improves a
+street that way.
+
 ## ClipGT
 
 ClipGT is the scene format NVIDIA's Cosmos world-scenario tooling reads: a directory

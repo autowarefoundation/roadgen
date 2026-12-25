@@ -169,7 +169,7 @@ impl SceneAsset {
 
 /// Models already read, by the file and what it was the last time it was looked at.
 /// However many assets are of one file, it is read and held once.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Shelf {
     held: HashMap<PathBuf, (SystemTime, u64, Arc<Model>)>,
 }

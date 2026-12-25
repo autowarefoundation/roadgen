@@ -78,6 +78,7 @@ use crate::tags::{mesh_name, Role};
 
 /// How a road network is turned into a surface. Every distance is in metres.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SurfaceConfig {
     /// How far a pavement stands above the road beside it. The face between them is
     /// the kerb.

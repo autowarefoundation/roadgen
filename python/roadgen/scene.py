@@ -24,6 +24,7 @@ on the ground at a place on the map — dirt, a crack, tyre marks, an orthophoto
 moves a vertex, so neither makes a mesh anew.
 """
 
+import copy
 import hashlib
 import json
 import math
@@ -78,6 +79,28 @@ _PICTURES = {"image": "color", "normal_image": "normal", "roughness_image": "rou
 def _digest(value):
     text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _write_json(path, value):
+    text = json.dumps(value, indent=1, ensure_ascii=False) + "\n"
+    _write(path, text.encode("utf-8"))
+
+
+def _read_json(path):
+    with open(path, encoding="utf-8") as file:
+        return json.load(file)
+
+
+def _copy(source, target):
+    """Copies a file, and returns the digest of what was copied. `target` is not there
+    until it is whole."""
+    partial, hashed = "%s.%d.part" % (target, os.getpid()), hashlib.sha256()
+    with open(source, "rb") as read, open(partial, "wb") as write:
+        for block in iter(lambda: read.read(1 << 20), b""):
+            hashed.update(block)
+            write.write(block)
+    os.replace(partial, target)
+    return hashed.hexdigest()
 
 
 def _file_digest(file):
@@ -190,8 +213,7 @@ class SceneState:
         stale = set()
         if prune and os.path.exists(os.path.join(directory, "scene_manifest.json")):
             try:
-                with open(os.path.join(directory, "scene_manifest.json"), encoding="utf-8") as f:
-                    before = json.load(f)
+                before = _read_json(os.path.join(directory, "scene_manifest.json"))
                 stale = {entry.get("mesh") for entry in before["objects"].values()}
             except (ValueError, KeyError, AttributeError):
                 pass
@@ -228,8 +250,7 @@ class SceneState:
             ("scene_manifest.json", document),
             ("environment.json", environment),
         ):
-            text = json.dumps(value, indent=1, ensure_ascii=False) + "\n"
-            _write(os.path.join(directory, name), text.encode("utf-8"))
+            _write_json(os.path.join(directory, name), value)
         return written
 
     @classmethod
@@ -237,12 +258,10 @@ class SceneState:
         """The state `write` put in a folder."""
         directory = os.path.abspath(os.fspath(directory))
         path = os.path.join(directory, "scene_manifest.json")
-        with open(path, encoding="utf-8") as file:
-            document = json.load(file)
+        document = _read_json(path)
         if document.get("format") != FORMAT or document.get("version") != VERSION:
             raise ValueError("%s is no scene this version of roadgen reads" % path)
-        with open(os.path.join(directory, "environment.json"), encoding="utf-8") as file:
-            document["environment"] = json.load(file)
+        document["environment"] = _read_json(os.path.join(directory, "environment.json"))
         folder = os.path.join(directory, document.pop("cache"))
         document = _with_files(
             document, lambda file: os.path.normpath(os.path.join(directory, file))
@@ -490,8 +509,8 @@ class SceneManager:
             "buildings": self.buildings,
             "furniture": self.furniture,
             "region": self.region,
-            "looks": self.looks,
-            "overlays": self.overlays,
+            "looks": copy.deepcopy(self.looks),
+            "overlays": copy.deepcopy(self.overlays),
         }
 
     @classmethod
@@ -506,6 +525,13 @@ class SceneManager:
         manager.looks.update(looks)
         manager.overlays.update(overlays)
         return manager
+
+    def take_settings(self, settings):
+        """Has it told what `settings` gave, and nothing else: `state` stays the scene
+        last seen, so that the next `update` is from it."""
+        told = SceneManager.from_settings(self.map, settings)
+        for name in settings:
+            setattr(self, name, getattr(told, name))
 
     # What it looks like
 

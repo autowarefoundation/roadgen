@@ -91,7 +91,7 @@ tar = { version = "0.4", default-features = false }
 # serde and serde_json are MIT/Apache-2.0; serde_norway is the maintained fork of
 # serde_yaml, under the same licences.
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 serde_norway = "0.9"
 
 # sha2, for the digests a trace file keeps of the files it describes and of the IR

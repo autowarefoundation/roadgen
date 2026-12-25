@@ -10,9 +10,16 @@ use crate::geometry::vector::{Frame3, Point3, UnitVector3};
 /// the type the design notes call `NonEmptyPolyline`; there is no weaker polyline
 /// type to confuse it with.)
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(remote = "Self")
+)]
 pub struct Polyline3 {
     points: Vec<Point3>,
 }
+
+crate::serial::checked!(Polyline3, |it| Self::new(it.points));
 
 impl Polyline3 {
     /// Two consecutive vertices closer than this are the same vertex.

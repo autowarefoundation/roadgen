@@ -29,6 +29,7 @@ use crate::id::{
 /// A [`TrafficRule`](crate::semantics::TrafficRule) has no identifier of its own, so
 /// it is named by its position in [`Map::rules`](crate::map::Map::rules).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum IrRef {
     Road(RoadId),
     Lane(LaneId),
