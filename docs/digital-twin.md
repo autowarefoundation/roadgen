@@ -32,6 +32,7 @@ two, and what an agent needs to go round the loop of *look, change, look again*.
 | `roadgen.scene` | the scene as data, and what is different in it | nothing (numpy for `arrays`) |
 | `roadgen.blender` | that scene in Blender, and rendered | the `bpy` package, or a `blender` |
 | `roadgen.evaluate`, `roadgen.fitting` | numbers from observations, and back | numpy |
+| `roadgen.appearance` | photographs, laid on the scene | numpy, Pillow |
 | `roadgen.project` | all of it as a folder | nothing |
 
 ## Three ways to have a thing drawn
@@ -190,6 +191,63 @@ a picture with an alpha, laid on whatever ground is under it, across lanes and t
 dirt, a patch, a tyre mark, a crop of a photograph taken straight down. Neither changes a
 triangle, and both are `UPDATE_TEXTURE`. They are the scene's and not the map's: Blender
 draws them, and CARLA's package does not have them.
+
+Both take a `normal_image`, `roughness_image`, `metallic_image`, `emission_image` and
+`opacity_image` beside the `image`. An overlay with a `normal` is laid on what faces that
+way, a wall, and not on the ground.
+
+## What the photographs of a drive show
+
+```python
+from roadgen.appearance import Observation
+
+look = project.appearance                      # or Appearance(manager, folder)
+look.add_ground("crossing", position=(40, 0, 0), size=(20, 20), pixel=0.02)
+look.add_wall("shop", position=(30, 10, 3), size=(8, 6), normal=(0, -1, 0))
+look.add_asset("asset/kiosk", pixels=1024)     # in the model's own UVs
+for camera, file, mask in log:                 # undistorted, `roadgen.frames.Camera`
+    look.observe(Observation(camera, file, mask=mask))
+look.balance()                                 # one exposure, one white
+look.apply()                                   # overlays and looks of the scene
+look.report()["crossing"]["channels"]          # {"color": {"observed": 0.83, ...}}
+```
+
+A canvas is a picture whose every texel is a point of a mesh. A photograph is projected on
+it through the scene, so what is behind a wall is not painted with the wall. Nor is what a
+`mask` leaves out, the classes in `exclude` of a `labels` picture, or what a measured
+`depth` has something in front of. The best six views of each texel are kept, by how square
+on, how near and how far from the picture's edge they are, times the `quality` given:
+
+- They are put together by their `median`, which a car that nobody masked in one of five
+  photographs does not change, or by `mean` or `best`: `Appearance(how=)`.
+- Drives on other days are added to the same canvas. An observation of a name again is in
+  place of the first, and `forget(name)` takes it out.
+- `balance()` compares photographs where they show the same, and finds what each one's
+  light is to be multiplied by. Shadows it does not know of.
+- `follow()`, after an edit of the map, lets go of the texels that moved and of no others,
+  and says which observations to give again.
+- `apply()` writes the pictures of the canvases that changed.
+
+Texels nobody saw are transparent, and the map's own surface is seen there; an asset has
+what its model had. `Canvas.states` tells observed from completed from neither.
+
+What takes a model of its own is a function from outside:
+
+```python
+def without_cars(observation):                 # before it is laid on
+    observation.mask = segment(observation.picture("color"))
+    return observation
+
+def inpaint(canvas, maps, states):             # after they are put together
+    return {"color": fill(maps["color"], states["color"] == 1), "roughness": ...}
+
+look.prepare.append(without_cars)
+look.complete.append(inpaint)
+```
+
+What was observed stays as it was observed, whatever `complete` returns, and the rest is
+marked as completed. Other channels than colour come from there, or as `images=` of an
+observation: `normal` in the camera's frame, `roughness`, `metallic`, `emission`, `opacity`.
 
 ## A scene that is kept, and what is different in it
 
@@ -464,6 +522,13 @@ give points, pictures and poses.
 - There are no levels of detail; tiles and `region` are what keeps a large scene small.
 - An asset's `collision` model is kept with the map and is not written to CARLA's package,
   which says so: CARLA makes its own.
+- Photographs are undistorted beforehand, and their poses are taken as they are: nothing
+  is registered to the map, so a pose that is 5 cm off paints 5 cm off. No real drive was
+  tried; the tests photograph scenes whose colours are known.
+- A canvas is up to 8192 texels on a side. The upright sides of a kerb under a canvas on
+  the ground have the colours of its edge. An asset's UVs have to be unwrapped, each part
+  in a place of its own. Shadows and glare stay in the colour unless `prepare` takes them
+  out.
 - Looks, overlays and the sky are Blender's alone.
 - Fog is worked out from the depth after rendering, so it dims nothing's light.
 - The imports into Unreal were not run with joins and components; the package's files are

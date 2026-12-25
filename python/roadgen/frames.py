@@ -258,6 +258,20 @@ def from_unreal(point, centimetres=False):
     return (x * scale, -y * scale, z * scale)
 
 
+def frame_of(overlay):
+    """Which way an overlay's picture goes: its right, its up and out of it, on the map.
+    Up is the `heading` for one that is laid down, and up for one that stands."""
+    normal, turn = overlay.get("normal"), overlay["heading"]
+    ahead = (math.cos(turn), math.sin(turn), 0.0)
+    if normal is None:
+        return (ahead[1], -ahead[0], 0.0), ahead, (0.0, 0.0, 1.0)
+    normal = _unit(normal)
+    up = ahead if abs(normal[2]) > math.sqrt(0.5) else (0.0, 0.0, 1.0)
+    along = sum(a * b for a, b in zip(up, normal))
+    up = _unit([a - along * b for a, b in zip(up, normal)])
+    return _cross(up, normal), up, normal
+
+
 def _cross(a, b):
     return (
         a[1] * b[2] - a[2] * b[1],
