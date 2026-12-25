@@ -79,7 +79,7 @@ pub mod validation;
 
 pub use arena::Arena;
 pub use asset::{
-    Asset, AssetMode, Evidence, EvidenceKind, Generation, MarkingStyle, Note, Placement,
+    Asset, AssetMode, Evidence, EvidenceKind, Generation, MarkingStyle, Note, Placement, Provenance,
 };
 pub use builder::{CrossSectionSpec, LaneRef, LaneSpec, MapBuilder, RoadSpec};
 pub use buildings::{Building, BuildingPart, Face, Footprint, Frontage, Roof, RoofShape, Solid};

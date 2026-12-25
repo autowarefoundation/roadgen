@@ -98,6 +98,33 @@ def test_assets_of_one_file_are_one_mesh(town, tmp_path):
     assert len(meshes) == 1
 
 
+def test_a_scene_has_the_picture_of_a_model_as_it_is_now(town, tmp_path):
+    folder = tmp_path / "wall"
+    folder.mkdir()
+    (folder / "wall.obj").write_text(
+        "mtllib wall.mtl\nusemtl Wall\nv 0 0 0\nv 1 0 0\nv 1 0 1\n"
+        "vt 0 0\nvt 1 0\nvt 1 1\nf 1/1 2/2 3/3\n"
+    )
+    (folder / "wall.mtl").write_text("newmtl Wall\nKd 1 1 1\nmap_Kd wall.png\n")
+
+    def paint(color):
+        blender._write_png(folder / "wall.png", numpy.full((2, 2, 3), color) * 255)
+
+    def shown():
+        material = scene._parts("asset/wall")[0].material_slots[0].material
+        (image,) = [n.image for n in material.node_tree.nodes if n.type == "TEX_IMAGE"]
+        return tuple(round(value) for value in image.pixels[:3])
+
+    paint((1, 0, 0))
+    town.add_asset("wall", "wall/wall.obj", position=(5, 20, 0))
+    scene = blender.import_map(town, clear=True)
+    assert shown() == (1, 0, 0)
+    paint((0, 0, 1))
+    town.update_asset("wall", file="wall/wall.obj")
+    assert set(scene.update().ids()) == {"asset/wall"}
+    assert shown() == (0, 0, 1)
+
+
 def test_an_update_touches_what_changed_and_nothing_else(town, scene):
     mine = bpy.data.objects.new("mine", bpy.data.meshes.new("mine"))
     bpy.context.scene.collection.objects.link(mine)

@@ -32,6 +32,7 @@ use crate::fbx::{self, Paint};
 use crate::furniture::{Furniture, Placed};
 use crate::materials::{self, TEXTURE_DIRECTORY};
 use crate::mesh::Mesh;
+use crate::parts::{self, Files};
 use crate::scene::{bounds_of, SceneAsset};
 use crate::tags::{self, Role};
 
@@ -62,8 +63,8 @@ pub struct Model {
     pub mesh: Mesh,
     pub materials: Vec<ModelMaterial>,
     pub images: Vec<Image>,
-    /// The file's digest, as [`Asset::sha256`] holds it.
-    pub sha256: String,
+    /// The files it is in. The digest of the whole is what [`Asset::sha256`] holds.
+    pub files: Files,
     /// The corners of the box round it.
     pub bounds: [[f64; 3]; 2],
 }
@@ -116,21 +117,23 @@ pub fn load(path: &Path) -> Result<Model, ExportError> {
     let bytes = fs::read(path)
         .map_err(|error| wrong(path, format!("the model could not be read: {error}")))?;
     let mut model = read(path, &bytes)?;
-    model.sha256 = digest(&bytes);
+    model.files = Files::of(path, &bytes);
     model.bounds = bounds_of(model.mesh.positions.iter().copied());
     Ok(model)
 }
 
 /// Whether the file is the one the asset was put on the map with, if it says which.
 pub(crate) fn check(asset: &Asset, model: &Model, path: &Path) -> Result<(), ExportError> {
+    let Files { own, whole, .. } = &model.files;
     match &asset.sha256 {
-        Some(stated) if *stated != model.sha256 => Err(wrong(
+        // A map made before a model was all of its files has the digest of the one.
+        Some(stated) if stated != whole && stated != own => Err(wrong(
             path,
             format!(
-                "it is not the file {} was put on the map with: its SHA-256 is {}, and \
-                 {stated} was stated. Put the asset on the map again to take the file as \
-                 it is now",
-                asset.id, model.sha256
+                "it, or a file it names, is not the one {} was put on the map with: the \
+                 SHA-256 is {whole}, and {stated} was stated. Put the asset on the map \
+                 again to take the file as it is now",
+                asset.id
             ),
         )),
         _ => Ok(()),
@@ -162,13 +165,15 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// What a file's name says it is, in lower case, without the dot.
+pub(crate) fn extension_of(path: &Path) -> String {
+    let extension = path.extension().unwrap_or_default();
+    extension.to_string_lossy().to_ascii_lowercase()
+}
+
 /// Reads a model from a file's bytes, in the format its name says it is.
 pub fn read(path: &Path, bytes: &[u8]) -> Result<Model, ExportError> {
-    let extension = path
-        .extension()
-        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    let model = match extension.as_str() {
+    let model = match extension_of(path).as_str() {
         "glb" | "gltf" => gltf_model(path, bytes)?,
         "obj" => obj_model(path, bytes)?,
         _ => {
@@ -194,7 +199,7 @@ fn empty() -> Model {
         mesh: Mesh::new("", Role::Structure, 0),
         materials: Vec::new(),
         images: Vec::new(),
-        sha256: String::new(),
+        files: Files::default(),
         bounds: [[0.0; 3]; 2],
     }
 }
@@ -204,17 +209,17 @@ fn gltf_model(path: &Path, bytes: &[u8]) -> Result<Model, ExportError> {
     let document = gltf::Gltf::from_slice(bytes).map_err(|error| wrong(path, error))?;
     let folder = path.parent().unwrap_or(Path::new(""));
     let outside = |uri: &str| -> Result<Vec<u8>, ExportError> {
-        match uri.strip_prefix("data:") {
-            Some(data) => {
-                let (_, data) = data
+        match parts::outside(uri) {
+            None => {
+                let (_, data) = uri
                     .split_once(";base64,")
                     .ok_or_else(|| wrong(path, "a data URI in it is not base64"))?;
                 base64::engine::general_purpose::STANDARD
                     .decode(data)
                     .map_err(|error| wrong(path, error))
             }
-            None => {
-                let file = folder.join(uri.replace("%20", " "));
+            Some(name) => {
+                let file = folder.join(name);
                 fs::read(&file).map_err(|error| wrong(&file, error))
             }
         }
@@ -444,10 +449,12 @@ fn obj_model(path: &Path, bytes: &[u8]) -> Result<Model, ExportError> {
                 _ => return Err(malformed()),
             },
             "mtllib" => {
-                let file = folder.join(line[keyword.len()..].trim());
+                let file = folder.join(parts::picture(&line.trim_start()[keyword.len()..]));
                 // A library that is not there leaves its materials grey, as every
                 // reader of the format does.
-                if let Ok(text) = fs::read_to_string(&file) {
+                if let Ok(text) = fs::read(&file) {
+                    let text = String::from_utf8_lossy(&text);
+                    let folder = file.parent().unwrap_or(folder);
                     mtl(&text, folder, &mut model, &mut library);
                 }
             }
@@ -538,7 +545,7 @@ fn mtl(text: &str, folder: &Path, model: &mut Model, library: &mut HashMap<Strin
                 }
             }
             "map_Kd" => {
-                if let Ok(bytes) = fs::read(folder.join(rest)) {
+                if let Ok(bytes) = fs::read(folder.join(parts::picture(rest))) {
                     let jpeg = bytes.starts_with(&[0xff, 0xd8]);
                     model.materials[index].image = Some(model.images.len());
                     model.images.push(Image {

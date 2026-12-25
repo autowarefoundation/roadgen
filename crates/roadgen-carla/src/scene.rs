@@ -22,7 +22,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
@@ -37,6 +36,7 @@ use crate::blocks::{Key, Keyed};
 use crate::error::ExportError;
 use crate::integration::{self, Around, Contact, Ground, Hole, Join, Joined, Squares};
 use crate::mesh::Mesh;
+use crate::parts::{parts_written, written, Written};
 use crate::tags::Role;
 use crate::terrain::Patchwork;
 use crate::{furniture, surfaces, Kept, PackageConfig};
@@ -177,28 +177,24 @@ impl SceneAsset {
 /// However many assets are of one file, it is read and held once.
 #[derive(Debug, Default, Clone)]
 pub struct Shelf {
-    held: HashMap<PathBuf, (SystemTime, u64, Arc<Model>)>,
+    held: HashMap<PathBuf, (Written, Vec<Written>, Arc<Model>)>,
 }
 
 impl Shelf {
-    /// The model in a file: read again only when that has been written since.
+    /// The model in a file: read again only when that, or a file it names, has been
+    /// written since.
     fn load(&mut self, path: &Path) -> Result<Arc<Model>, ExportError> {
-        let state = std::fs::metadata(path)
-            .ok()
-            .and_then(|data| Some((data.modified().ok()?, data.len())));
-        let held = self.held.get(path);
-        let held = held.filter(|held| Some((held.0, held.1)) == state);
-        let model = match held {
-            Some((_, _, model)) => model.clone(),
-            None => {
-                let model = Arc::new(assets::load(path)?);
-                if let Some((when, long)) = state {
-                    self.held
-                        .insert(path.to_owned(), (when, long, model.clone()));
-                }
-                model
+        // As the file is before it is read: one written meanwhile is read again.
+        let own = written(path);
+        if let Some((was, parts, model)) = self.held.get(path) {
+            if own.is_some() && *was == own && *parts == parts_written(&model.files.parts) {
+                return Ok(model.clone());
             }
-        };
+        }
+        let model = Arc::new(assets::load(path)?);
+        let parts = parts_written(&model.files.parts);
+        self.held
+            .insert(path.to_owned(), (own, parts, model.clone()));
         Ok(model)
     }
 }

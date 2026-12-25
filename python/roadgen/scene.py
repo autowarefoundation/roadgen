@@ -1020,7 +1020,7 @@ class SceneManager:
                 "asset": {
                     "id": name,
                     "file": os.path.abspath(held["file"]),
-                    "sha256": held["sha256"] or self._hash(held["file"]),
+                    "sha256": held["sha256"],
                     "position": list(held["position"]),
                     "orientation": list(held["orientation"]),
                     "scale": list(held["scale"]),

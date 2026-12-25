@@ -611,13 +611,17 @@ class Map:
         component: Optional[str] = None,
         collision: Optional[str] = None,
         attachment: Optional[Union[Attachment, Sequence[Attachment]]] = None,
+        version: Optional[str] = None,
+        method: Optional[str] = None,
+        source: Optional[str] = None,
+        observations: Optional[Sequence[str]] = None,
     ) -> str:
         """Puts a 3D model on the map: a .glb, .gltf or .obj in metres, its foot at
         the origin, z up, +x the way it faces. `mode` is `replace` — nothing is
         generated for `elements` — or `add`. The pose of the model of one element
         is `brief`'s where it is left out. `component` is the part of it the model is
         of: `pole`, `arm`, `head` or `lamps` of a light, `pole` or `plate` of a sign.
-        `attachment` is how it meets the ground."""
+        `attachment` is how it meets the ground. The last four say where it came from."""
     def update_asset(
         self,
         asset_id: str,
@@ -632,10 +636,16 @@ class Map:
         component: Optional[str] = None,
         collision: Optional[str] = None,
         attachment: Optional[Union[Attachment, Sequence[Attachment]]] = None,
+        version: Optional[str] = None,
+        method: Optional[str] = None,
+        source: Optional[str] = None,
+        observations: Optional[Sequence[str]] = None,
     ) -> None: ...
     def remove_asset(self, asset_id: str) -> None: ...
     def assets(self) -> list[dict[str, Any]]: ...
     def asset(self, asset_id: str) -> dict[str, Any]: ...
+    def asset_model(self, asset_id: str) -> dict[str, Any]:
+        """What the asset's file has: `files`, `materials`, `triangles` and `bounds`."""
     def asset_meshes(self, assets: Optional[Sequence[str]] = None) -> list[Mesh]:
         """The assets' meshes, where they stand, each followed by the one that joins
         it to the ground if one does: what completes `meshes`."""
@@ -944,6 +954,13 @@ def seen(
 ) -> tuple[bytes, bytes]:
     """Which triangle is seen at each pixel of a picture, and how far away it is:
     what `roadgen.appearance` is made with."""
+
+def model_digest(file: str) -> str:
+    """The digest of a model, of all the files it is in: what `Map.add_asset` keeps."""
+
+def model_files(file: str) -> list[dict[str, Any]]:
+    """The files a model is in, `file` first and then those it names, each with its
+    `name`, `path` and whether it is `there`."""
 
 def building_presets() -> list[str]:
     """The names of the built-in building rule sets."""

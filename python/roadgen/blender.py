@@ -2148,6 +2148,20 @@ def _import(bpy, path):
         raise BlenderError("no model at %s" % path)
     before = set(bpy.data.objects)
     kind = os.path.splitext(path)[1].lower()
+    # An importer takes the picture that is there for one of the same path, whatever is in
+    # the file by now: so none has a path meanwhile.
+    pictures = {i: i.filepath_raw for i in bpy.data.images if i.filepath_raw and not i.library}
+    for image in pictures:
+        image.filepath_raw = ""
+    try:
+        _read_model(bpy, path, kind)
+    finally:
+        for image, held in pictures.items():
+            image.filepath_raw = held
+    return [thing for thing in bpy.data.objects if thing not in before and thing.users_collection]
+
+
+def _read_model(bpy, path, kind):
     if kind in (".glb", ".gltf"):
         # Its importer tells every step of its work otherwise.
         told, bpy.app.debug_value = bpy.app.debug_value, bpy.app.debug_value or 1
@@ -2174,7 +2188,6 @@ def _import(bpy, path):
                 bpy.context.scene.collection.objects.link(thing)
     else:
         raise BlenderError("no reader for %s" % path)
-    return [thing for thing in bpy.data.objects if thing not in before and thing.users_collection]
 
 
 def _export(bpy, path):

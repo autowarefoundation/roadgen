@@ -92,6 +92,7 @@ pub mod measure;
 pub mod mesh;
 pub mod obj;
 pub mod package;
+pub mod parts;
 pub mod pointcloud;
 pub mod raster;
 pub mod scene;
