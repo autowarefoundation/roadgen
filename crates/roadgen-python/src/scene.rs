@@ -359,7 +359,7 @@ impl PyMap {
         }
         let map = self.built.as_ref().expect("built before its scene is");
         let surface = py.detach(|| Surface::build(map, config, tile));
-        self.scene = Some(KeptScene { key, surface });
+        self.scene = Some(Arc::new(KeptScene { key, surface }));
     }
 }
 
@@ -521,8 +521,7 @@ impl PyMap {
         if moved {
             self.invalidate();
         } else {
-            self.revision += 1;
-            self.scene = None;
+            self.redraw();
         }
         Ok(())
     }

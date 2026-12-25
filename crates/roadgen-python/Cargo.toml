@@ -13,9 +13,9 @@ name = "_roadgen"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-roadgen-core.workspace = true
-roadgen-buildings.workspace = true
-roadgen-carla.workspace = true
+roadgen-core = { workspace = true, features = ["serde"] }
+roadgen-buildings = { workspace = true, features = ["serde"] }
+roadgen-carla = { workspace = true, features = ["serde"] }
 roadgen-opendrive.workspace = true
 roadgen-lanelet2.workspace = true
 roadgen-clipgt.workspace = true
@@ -28,4 +28,6 @@ roadgen-rdshq.workspace = true
 roadgen-sumo.workspace = true
 roadgen-trace.workspace = true
 roadgen-viewer.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 pyo3.workspace = true

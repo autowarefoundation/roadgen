@@ -67,6 +67,7 @@ pub mod land_cover;
 pub mod layout;
 pub mod map;
 pub mod semantics;
+mod serial;
 pub mod site;
 pub mod structure;
 pub mod surface;

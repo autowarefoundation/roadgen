@@ -15,10 +15,17 @@ use crate::geometry::vector::{Frame3, Point3, UnitVector3, Vector3};
 
 /// How finely a curved element is turned into vertices.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(remote = "Self")
+)]
 pub struct SamplingConfig {
     /// Upper bound on the horizontal length of one generated segment, metres.
     pub max_segment_length: f64,
 }
+
+crate::serial::checked!(SamplingConfig, |it| Self::new(it.max_segment_length));
 
 impl SamplingConfig {
     pub fn new(max_segment_length: f64) -> Result<Self, GeometryError> {
@@ -77,10 +84,17 @@ impl Sample {
 
 /// A straight segment in three dimensions.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(remote = "Self")
+)]
 pub struct Line3 {
     start: Point3,
     end: Point3,
 }
+
+crate::serial::checked!(Line3, |it| Self::new(it.start, it.end));
 
 impl Line3 {
     /// Fails when the two ends share a horizontal position: such a segment has no
@@ -104,6 +118,11 @@ impl Line3 {
 
 /// A constant-curvature arc in plan, with a constant grade.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(remote = "Self")
+)]
 pub struct Arc3 {
     start: Point3,
     heading: f64,
@@ -111,6 +130,14 @@ pub struct Arc3 {
     horizontal_length: f64,
     end_z: f64,
 }
+
+crate::serial::checked!(Arc3, |it| Self::new(
+    it.start,
+    it.heading,
+    it.curvature,
+    it.horizontal_length,
+    it.end_z
+));
 
 impl Arc3 {
     pub fn new(
@@ -190,6 +217,11 @@ impl Arc3 {
 ///
 /// Grade is constant along the piece, as it is for [`Arc3`].
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(remote = "Self")
+)]
 pub struct Clothoid3 {
     start: Point3,
     heading: f64,
@@ -198,6 +230,15 @@ pub struct Clothoid3 {
     horizontal_length: f64,
     end_z: f64,
 }
+
+crate::serial::checked!(Clothoid3, |it| Self::new(
+    it.start,
+    it.heading,
+    it.curvature_start,
+    it.curvature_end,
+    it.horizontal_length,
+    it.end_z
+));
 
 impl Clothoid3 {
     /// Integration step for the spiral, metres.
@@ -346,6 +387,11 @@ impl Clothoid3 {
 /// This is what a junction connector is made of: the two end tangents are pinned to
 /// the lanes it joins, so the connector leaves and arrives without a kink.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(remote = "Self")
+)]
 pub struct Bezier3 {
     control: [Point3; 4],
     /// How many straight segments this curve is realised as.
@@ -364,6 +410,8 @@ pub struct Bezier3 {
     /// lane it joins.
     segments: usize,
 }
+
+crate::serial::checked!(Bezier3, |it| Self::with_segments(it.control, it.segments));
 
 impl Bezier3 {
     /// The curve through these control points, realised at `config`'s resolution.
@@ -558,6 +606,11 @@ impl Bezier3 {
 ///
 /// Every road reference line and every lane boundary is one of these.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(remote = "Self")
+)]
 pub enum Curve3 {
     Line(Line3),
     Arc(Arc3),
@@ -572,6 +625,11 @@ pub enum Curve3 {
     /// actually meet.
     Composite(Vec<Curve3>),
 }
+
+crate::serial::checked!(Curve3, |it| match it {
+    Curve3::Composite(pieces) => Self::composite(pieces),
+    one => Ok(one),
+});
 
 impl Curve3 {
     pub fn line(start: Point3, end: Point3) -> Result<Self, GeometryError> {

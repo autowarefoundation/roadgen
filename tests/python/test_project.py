@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+from pathlib import Path
 
 import pytest
 
@@ -93,3 +94,347 @@ def test_the_maps_and_the_evaluation_are_written(project):
     assert done["hd_map"]["ok"], done["hd_map"]["problems"]
     with open(project.path("evaluation", "evaluation.json"), encoding="utf-8") as file:
         assert json.load(file)["revision"] == project.manager.state.revision
+
+
+# What it was asked to be
+
+
+def read(project, *name):
+    with open(project.path(*name), encoding="utf-8") as file:
+        return file.read()
+
+
+def rebuilt(project):
+    """The same project from its folder alone."""
+    return Project.open(project.directory)
+
+
+def test_an_opened_project_is_edited_as_the_one_that_was_saved(project):
+    project.map.update_road("road/main", elevation=[(0, 0.0), (60, 1.0), (100, 0.5)])
+    project.save()
+    again = rebuilt(project)
+    assert again.map.editable
+    assert again.map.element_digests() == project.map.element_digests()
+    for held in (project, again):
+        held.map.update_lane("lane/main/0", width=[(0, 3.5), (100, 4.0)])
+        held.map.update_road("road/main", superelevation=[(0, 0.02)])
+        held.map.add_road(
+            start=(0, 200, 0), end=(100, 200, 0), lanes=[roadgen.Lane(3.0)], name="new"
+        )
+        held.map.update_asset("shed", position=(35, 12, 1))
+    assert again.map.element_digests() == project.map.element_digests()
+    assert again.manager.update().after == project.manager.update().after
+    # And saved, it is taken up again.
+    again.save()
+    assert rebuilt(again).manager.update().after == project.manager.state.revision
+
+
+def test_what_was_put_on_a_map_is_had_from_it_again(project):
+    m = project.map
+    m.add_junction("cross")
+    project.save()
+    again = rebuilt(project).map
+    assert [road.id for road in again.roads()] == ["road/main"]
+    assert [junction.id for junction in again.junctions()] == ["junction/cross"]
+    lanes = [roadgen.Lane(3.5, "forward"), roadgen.Lane(3.5, "backward")]
+    side = again.add_road(start=(150, 0, 0), end=(250, 0, 0), lanes=lanes, name="side")
+    again.connect(again.road("road/main"), side, again.junction("junction/cross"))
+    again.add_stop_line(again.road("road/main").lane(0))
+    again.validate()
+    for ask in (again.road, again.junction):
+        with pytest.raises(KeyError):
+            ask("road/none")
+
+
+def test_a_map_that_is_not_its_constructions_is_read_and_says_so(project):
+    project.save()
+    text = read(project, "construction.json")
+    for damage in (
+        lambda file: file.write(text + " "),
+        lambda file: file.write(""),
+    ):
+        with open(project.path("construction.json"), "w", encoding="utf-8") as file:
+            damage(file)
+        with pytest.warns(UserWarning, match="construction.json was changed"):
+            again = rebuilt(project)
+        assert not again.map.editable
+        assert again.map.element_digests() == project.map.element_digests()
+    os.remove(project.path("construction.json"))
+    with pytest.warns(UserWarning, match="construction.json is gone"):
+        assert not rebuilt(project).map.editable
+    project.save()
+    other = roadgen.Map(name="other")
+    other.add_road(start=(0, 0, 0), end=(9, 0, 0), lanes=[roadgen.Lane(3.0)], name="other")
+    other.export_proto(project.path("map.roadgen.pb"))
+    with pytest.warns(UserWarning, match="map.roadgen.pb was changed"):
+        again = rebuilt(project)
+    # What the map is read from is the map.
+    assert "road/other" in again.map.element_digests()
+
+
+def test_a_project_from_before_there_were_constructions_is_opened(project, recwarn):
+    project.save()
+    os.remove(project.path("construction.json"))
+    settings = json.loads(read(project, "project.json"))
+    del settings["construction"]
+    with open(project.path("project.json"), "w", encoding="utf-8") as file:
+        json.dump(settings, file)
+    again = rebuilt(project)
+    assert not recwarn.list and not again.map.editable
+    assert again.manager.update().after == project.manager.look().revision
+    # It is saved as what it is.
+    again.save()
+    assert not os.path.exists(again.path("construction.json"))
+    assert not rebuilt(again).map.editable
+
+
+def test_another_versions_construction_is_compared_with_its_map(project, recwarn):
+    project.save()
+    settings = json.loads(read(project, "project.json"))
+    settings["construction"]["roadgen"] = "0.0.1"
+    with open(project.path("project.json"), "w", encoding="utf-8") as file:
+        json.dump(settings, file)
+    assert rebuilt(project).map.editable
+    assert not recwarn.list
+    project.map.update_lane("lane/main/0", width=3.6)
+    with open(project.path("construction.json"), "w", encoding="utf-8") as file:
+        file.write(project.map.construction())
+    settings["construction"]["sha256"] = project._digest("construction.json")
+    with open(project.path("project.json"), "w", encoding="utf-8") as file:
+        json.dump(settings, file)
+    with pytest.warns(UserWarning, match="0.0.1 made .* elements otherwise"):
+        assert rebuilt(project).map.editable
+
+
+def test_a_construction_is_refused_when_it_is_none():
+    for text in ("", "{}", '{"format": "roadgen-construction", "version": 99}'):
+        with pytest.raises(ValueError, match="no construction"):
+            roadgen.read_construction(text)
+
+
+# All or nothing
+
+
+def test_edits_that_are_only_valid_together_are_made_together(project):
+    m = project.map
+    lanes = [roadgen.Lane(3.5, "forward")]
+    first = m.add_road(start=(0, 200, 0), end=(100, 200, 0), lanes=lanes, name="first")
+    second = m.add_road(start=(100, 200, 0), end=(200, 200, 0), lanes=lanes, name="second")
+    m.connect(first, second)
+    m.validate()
+    with pytest.raises(ValueError):
+        with project.transaction():
+            m.update_lane("lane/first/0", width=4.0)
+    digests = m.element_digests()
+    with project.transaction():
+        m.update_lane("lane/first/0", width=4.0)
+        m.update_lane("lane/second/0", width=4.0)
+    assert m.element_digests() != digests
+
+
+def everything(project):
+    return (
+        project.map.element_digests(),
+        project.manager.look().revision,
+        project.manager.settings()["looks"],
+        {name: camera.to_dict() for name, camera in project.cameras.items()},
+    )
+
+
+def test_an_error_leaves_nothing_of_a_transaction(project):
+    before = everything(project)
+    with pytest.raises(RuntimeError, match="enough"):
+        with project.transaction():
+            project.map.remove_road("road/main")
+            project.map.remove_asset("shed")
+            project.manager.set_look("road", color=(1, 0, 0))
+            project.manager.remove_overlay("dirt")
+            project.manager.environment = project.manager.environment.replace(fog_density=0.1)
+            project.set_camera(Camera("back", 64, 48, 60))
+            project.cameras["front"].width = 10
+            raise RuntimeError("enough")
+    assert everything(project) == before
+    held = project.transaction().begin()
+    project.map.remove_road("road/main")
+    held.rollback()
+    assert everything(project) == before
+    with pytest.raises(RuntimeError):
+        held.rollback()
+
+
+def test_a_transaction_in_another_goes_back_to_its_own_start(project):
+    with project.transaction():
+        project.map.update_lane("lane/main/0", width=3.7)
+        inner = everything(project)
+        with pytest.raises(KeyError):
+            with project.transaction():
+                project.map.update_lane("lane/main/1", width=3.9)
+                raise KeyError
+        assert everything(project) == inner
+
+
+# The past
+
+
+def test_a_checkpoint_is_gone_back_to_with_its_files_in_this_process_or_another(project):
+    baseline = project.checkpoint("as surveyed")
+    before = everything(project)
+    model = Path(project.path("assets", "shed.glb"))
+    was = model.read_bytes()
+    project.map.update_road("road/main", elevation=[(0, 0.0), (100, 2.0)])
+    project.manager.set_look("lane/main/0", color=(1, 0, 0))
+    box(2.0).save(model)
+    project.map.update_asset("shed", file=str(model))
+    later = project.checkpoint()
+    after = everything(project)
+    assert later.parent == baseline.id and [c.id for c in project.checkpoints] == [
+        baseline.id,
+        later.id,
+    ]
+    project.manager.update()
+    project.restore(baseline)
+    assert everything(project) == before and model.read_bytes() == was
+    # What was drawn goes back too.
+    assert "UPDATE_MESH" in project.manager.update().counts()
+    project.save()
+    again = rebuilt(project)
+    assert again.head == baseline.id
+    again.restore(later.id[:10])
+    assert everything(again) == after
+    again.map.update_lane("lane/main/0", width=3.6)
+    assert again.checkpoint().parent == later.id
+
+
+def test_the_same_state_is_kept_once(project):
+    first = project.checkpoint()
+    held = dict(project.checkpoints.store.digests())
+    assert project.checkpoint("again").id == first.id
+    project.map.update_asset("shed", position=(31, 12, 1))
+    project.checkpoint()
+    new = set(dict(project.checkpoints.store.digests())) - set(held)
+    # The construction, the elements and the scene: no model and no picture.
+    assert len(new) <= 3 and len(list(project.checkpoints)) == 2
+
+
+def operations(found):
+    return [json.dumps(held, sort_keys=True) for held in found["scene"].operations]
+
+
+def test_a_diff_names_what_is_different(project):
+    first = project.checkpoint()
+    assert not project.diff(first)["scene"]
+    project.map.update_asset("shed", position=(31, 12, 1))
+    project.map.update_lane("lane/main/0", width=3.6)
+    found = project.diff(first)
+    assert "lane/main/0" in found["elements"]["changed"]
+    assert "asset/shed" in found["scene"].ids("UPDATE_TRANSFORM")
+    second = project.checkpoint()
+    kept = project.diff(first.id, second.id)
+    assert kept["elements"] == found["elements"]
+    assert sorted(operations(kept)) == sorted(operations(found))
+    back = project.diff(second, first)
+    assert back["scene"].before == kept["scene"].after
+
+
+def test_a_damaged_checkpoint_changes_nothing(project):
+    first = project.checkpoint()
+    box(2.0).save(project.path("assets", "shed.glb"))
+    project.map.update_asset("shed", file=project.path("assets", "shed.glb"))
+    before = everything(project)
+    store = project.checkpoints.store
+    path = dict(store.digests())[first.files["assets/shed.glb"]]
+    with open(path, "wb") as file:
+        file.write(b"other")
+    with pytest.raises(ValueError, match="damaged"):
+        project.restore(first)
+    assert everything(project) == before
+    with pytest.raises(KeyError):
+        project.restore("no such")
+
+
+def test_a_commit_is_saved_and_kept_with_its_scripts_and_evaluations(project, tmp_path):
+    script = tmp_path / "build.py"
+    script.write_text("one\n")
+    os.makedirs(project.path("evaluation"))
+    with open(project.path("evaluation", "evaluation.json"), "w") as file:
+        file.write('{"score": 1}')
+    made = project.commit("first", scripts=[script])
+    script.write_text("two\n")
+    project.map.update_lane("lane/main/0", width=3.6)
+    project.commit("second", scripts=[script])
+    assert made.read("scripts/build.py") == b"one\n" and made.evaluation() == {"score": 1}
+    again = rebuilt(project)
+    assert again.head == project.head != made.id
+    assert [entry["note"] for entry in again.history()] == ["first", "second"]
+    gone = again.prune()
+    assert gone["checkpoints"] == 1 and gone["files"] >= 2
+    again.restore(again.head)
+
+
+def test_a_map_read_from_a_file_has_checkpoints_too(project, tmp_path):
+    project.map.export_opendrive(tmp_path / "map.xodr")
+    read = roadgen.read_opendrive(tmp_path / "map.xodr")
+    held = Project(tmp_path / "read", SceneManager(read))
+    model = box().save(tmp_path / "shed.glb")
+    first = held.checkpoint()
+    with pytest.raises(RuntimeError):
+        with held.transaction():
+            read.add_asset("a", str(model), position=(1, 20, 0), semantic_class="building")
+            raise RuntimeError
+    assert not read.assets()
+    read.add_asset("a", str(model), position=(1, 20, 0), semantic_class="building")
+    second = held.checkpoint()
+    held._kept.clear()
+    held.restore(first)
+    assert not held.map.assets() and not held.map.editable
+    with pytest.raises(ValueError, match="read from a file"):
+        held.map.roads()
+    held.restore(second)
+    assert [asset["id"] for asset in held.map.assets()] == ["asset/a"]
+
+
+def test_where_the_project_is_outlives_it_and_is_never_pruned(project):
+    project.save()
+    first = project.checkpoint()
+    project.map.update_lane("lane/main/0", width=3.6)
+    second = project.checkpoint()
+    # It was not saved since, and is known all the same.
+    again = rebuilt(project)
+    assert again.head == second.id
+    again.prune()
+    assert [held.id for held in again.checkpoints] == [second.id]
+    again.restore(second)
+    with pytest.raises(KeyError):
+        again.restore(first.id)
+
+
+def test_a_checkpoint_in_a_transaction_that_fails_is_not_where_the_project_is(project):
+    first = project.checkpoint()
+    with pytest.raises(RuntimeError):
+        with project.transaction():
+            project.map.update_lane("lane/main/0", width=3.6)
+            project.checkpoint()
+            raise RuntimeError
+    assert project.head == first.id
+
+
+def test_every_file_of_the_scene_is_kept_whenever_it_came(project, tmp_path):
+    textures = tmp_path / "textures"
+    textures.mkdir()
+    name = roadgen.mesh_materials()["M_Terrain_Grass"]["textures"]["Diffuse"]
+    (textures / name).write_bytes(b"grass")
+    project.save()
+    project.manager.textures = str(textures)
+    # Its folder is the root by now, and this is a file outside it.
+    late = box().save(tmp_path / "late.glb")
+    project.map.add_asset("late", str(late), position=(60, 20, 1), semantic_class="building")
+    held = project.checkpoint()
+    before = everything(project)
+    assert "assets/late.glb" in held.files
+    [kept] = [file for file in held.files if file.endswith("/" + name)]
+    shutil.rmtree(project.path("assets"))
+    shutil.rmtree(textures)
+    os.remove(late)
+    project.restore(held)
+    assert Path(project.path(kept)).read_bytes() == b"grass"
+    assert everything(project) == before

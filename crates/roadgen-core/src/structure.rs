@@ -50,6 +50,7 @@ use crate::topology::LateralSide;
 
 /// A stretch of one road, by horizontal station.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RoadSpan {
     pub road: RoadId,
     pub from: f64,
@@ -72,6 +73,7 @@ impl RoadSpan {
 
 /// What a bridge is, by what it spans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BridgeForm {
     /// A bridge over a river, a valley, a railway.
     Bridge,
@@ -102,6 +104,7 @@ impl BridgeForm {
 
 /// How a tunnel was made, which decides how deep it lies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TunnelForm {
     /// Bored through a hill.
     Bored,
@@ -132,6 +135,7 @@ impl TunnelForm {
 
 /// What a structure is built of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum StructureMaterial {
     Concrete,
     Steel,
@@ -396,6 +400,7 @@ pub struct Interchange {
 
 /// A bridge to put under some stretches of road.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BridgeSpec {
     pub name: Option<String>,
     pub form: BridgeForm,
@@ -454,6 +459,7 @@ impl Default for BridgeSpec {
 
 /// A tunnel to put round some stretches of road.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TunnelSpec {
     pub name: Option<String>,
     pub form: TunnelForm,
@@ -480,6 +486,7 @@ impl Default for TunnelSpec {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum StructureSpec {
     Bridge(BridgeSpec),
     Tunnel(TunnelSpec),

@@ -165,6 +165,9 @@ class CorridorPlan:
     def structures(self) -> list[tuple[str, list[Span]]]: ...
     def set_points(self, name: str, points: Sequence[Point]) -> None: ...
 
+class MapState:
+    """A map as it was when `Map.snapshot` was called."""
+
 class Map:
     """A road network under construction."""
 
@@ -407,6 +410,19 @@ class Map:
         with the assets' own. Kept until the map is edited."""
     surface_revision: int
     editable: bool
+    def roads(self) -> list[Road]:
+        """Every road that was put on the map, as `add_road` returned it: what to
+        `connect` and to add to, for a map that was taken up again."""
+    def road(self, road: str) -> Road: ...
+    def junctions(self) -> list[Junction]: ...
+    def junction(self, junction: str) -> Junction: ...
+    def snapshot(self) -> MapState:
+        """The map as it is, to `restore` it to: next to nothing however large it is."""
+    def restore(self, state: MapState) -> None:
+        """Makes the map what it was, with what had been generated from it."""
+    def construction(self) -> str:
+        """What the map was asked to be, as JSON for `read_construction`. Refused for a
+        map that is not `editable`."""
     def update_road(
         self,
         road: Road | str,
@@ -920,6 +936,9 @@ def read_proto(path: str) -> Map:
     program to the same schema, read as a map that exports like any other and
     cannot be added to. A map first read from OpenDRIVE is validated as it was then,
     to the file's precision."""
+
+def read_construction(text: str) -> Map:
+    """The map `Map.construction` wrote down, to go on editing. Set its `asset_root`."""
 
 def mesh_materials() -> dict[str, dict[str, Any]]:
     """Every material a mesh may name: colour, roughness and texture."""

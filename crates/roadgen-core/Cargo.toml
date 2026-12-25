@@ -8,4 +8,10 @@ repository.workspace = true
 homepage.workspace = true
 description = "Canonical 3D road-network IR, generation and validation for roadgen"
 
+[features]
+# What a builder was asked for, written down and read again: `MapBuilder` and all it
+# holds. Nothing else of the crate needs it, and without it the crate needs nothing.
+serde = ["dep:serde"]
+
 [dependencies]
+serde = { workspace = true, features = ["rc"], optional = true }

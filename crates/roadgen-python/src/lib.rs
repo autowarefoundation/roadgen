@@ -7,6 +7,7 @@
 //! `LaneRef` — carry identifiers, not state.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -30,6 +31,7 @@ use roadgen_buildings::Rules as BuildingRules;
 use roadgen_carla::environment::{self, HeapSpec, PadSpec, PitSpec, RampSpec};
 
 mod assets;
+mod construction;
 mod edit;
 mod frames;
 mod highway;
@@ -555,10 +557,11 @@ impl PyAlignment {
 ///
 /// The map builds itself the first time something asks for a result — exporting,
 /// validating or inspecting — and rebuilds after any further change.
-#[pyclass(name = "Map", module = "roadgen")]
+#[pyclass(name = "Map", module = "roadgen", skip_from_py_object)]
+#[derive(Clone)]
 pub struct PyMap {
     source: Source,
-    built: Option<ValidatedMap>,
+    built: Option<Arc<ValidatedMap>>,
     /// The IR fingerprint of `built`, once a trace has needed it, and cleared with it.
     /// Every export records it in its trace, and it is a digest of the whole map, so
     /// a session that exports to several formats computes it once.
@@ -582,23 +585,25 @@ pub struct PyMap {
     /// Where the files of the map's assets are kept.
     asset_root: PathBuf,
     /// The 3D scene generated from the map as it is, if it was asked for.
-    scene: Option<scene::KeptScene>,
+    scene: Option<Arc<scene::KeptScene>>,
     /// The assets' models, read.
     shelf: roadgen_carla::Shelf,
-    /// How many times what the scene is generated from has changed.
+    /// A number for what the scene is generated from as it is: no two states of any map
+    /// have one, and one that is restored has the one it had.
     revision: u64,
 }
 
 /// Where a map comes from: the builder its roads are added to, or a file it was
 /// read from — one or the other, so a map read from a file has nothing to add to.
+#[derive(Clone)]
 enum Source {
-    Built(Box<MapBuilder>),
+    Built(Arc<MapBuilder>),
     /// The map as read, and what the reading could not keep.
     Read {
-        map: Box<UnvalidatedMap>,
+        map: Arc<UnvalidatedMap>,
         notes: Vec<String>,
         /// What each element was read from.
-        trace: Box<roadgen_core::trace::Trace>,
+        trace: Arc<roadgen_core::trace::Trace>,
     },
 }
 
@@ -610,12 +615,16 @@ impl PyMap {
         notes: Vec<String>,
         trace: roadgen_core::trace::Trace,
     ) -> Self {
+        PyMap::of(Source::Read {
+            map: Arc::new(map),
+            notes,
+            trace: Arc::new(trace),
+        })
+    }
+
+    fn of(source: Source) -> PyMap {
         PyMap {
-            source: Source::Read {
-                map: Box::new(map),
-                notes,
-                trace: Box::new(trace),
-            },
+            source,
             built: None,
             fingerprint: None,
             buildings: None,
@@ -626,9 +635,18 @@ impl PyMap {
             asset_root: PathBuf::new(),
             scene: None,
             shelf: roadgen_carla::Shelf::default(),
-            revision: 0,
+            revision: next_revision(),
         }
     }
+}
+
+const AS_READ: &str = "this map was read from a file and cannot be added to: roadgen generates \
+                       maps and reads them, it does not edit them";
+
+/// A number no map in this process has had for its `revision`.
+fn next_revision() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Source {
@@ -677,20 +695,9 @@ impl PyMap {
             sampling: SamplingConfig::new(sampling).map_err(value_error)?,
             imported: false,
         };
-        Ok(PyMap {
-            source: Source::Built(Box::new(MapBuilder::new(metadata))),
-            built: None,
-            fingerprint: None,
-            buildings: None,
-            land: None,
-            places: environment::Places::default(),
-            notes: Vec::new(),
-            surface: roadgen_carla::SurfaceConfig::default(),
-            asset_root: PathBuf::new(),
-            scene: None,
-            shelf: roadgen_carla::Shelf::default(),
-            revision: 0,
-        })
+        Ok(PyMap::of(Source::Built(Arc::new(MapBuilder::new(
+            metadata,
+        )))))
     }
 
     /// Adds a road: straight (`start` and `end`), along `points`, or following an
@@ -3291,20 +3298,30 @@ impl PyMap {
 impl PyMap {
     fn invalidate(&mut self) {
         self.built = None;
-        self.scene = None;
-        self.revision += 1;
         self.fingerprint = None;
+        self.redraw();
+    }
+
+    /// What the scene is generated from has changed, whether the map has or not.
+    fn redraw(&mut self) {
+        self.scene = None;
+        self.revision = next_revision();
     }
 
     /// The builder, for a method that would add to the map — which a map read from
     /// a file has no builder to add to.
     fn builder_mut(&mut self) -> PyResult<&mut MapBuilder> {
         match &mut self.source {
+            Source::Built(builder) => Ok(Arc::make_mut(builder)),
+            Source::Read { .. } => Err(PyValueError::new_err(AS_READ)),
+        }
+    }
+
+    /// The builder, for a method that asks what the map was asked to be.
+    fn builder(&self) -> PyResult<&MapBuilder> {
+        match &self.source {
             Source::Built(builder) => Ok(builder),
-            Source::Read { .. } => Err(PyValueError::new_err(
-                "this map was read from a file and cannot be added to: roadgen generates \
-                 maps and reads them, it does not edit them",
-            )),
+            Source::Read { .. } => Err(PyValueError::new_err(AS_READ)),
         }
     }
 
@@ -3387,7 +3404,7 @@ impl PyMap {
         if self.built.is_none() {
             let (map, notes) = self.generate()?;
             self.notes = notes;
-            self.built = Some(map.validate().map_err(value_error)?);
+            self.built = Some(Arc::new(map.validate().map_err(value_error)?));
         }
         Ok(())
     }
@@ -3832,6 +3849,8 @@ fn _roadgen(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     module.add_class::<PyMap>()?;
+    module.add_class::<construction::PyMapState>()?;
+    module.add_function(wrap_pyfunction!(construction::read_construction, module)?)?;
     module.add_class::<PyLane>()?;
     module.add_class::<PyRoad>()?;
     module.add_class::<PyJunction>()?;

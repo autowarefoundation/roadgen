@@ -41,6 +41,7 @@ use super::interchange::{self, Directional, FreeFlow, Stack};
 
 /// The geometry a road is designed to, by design speed.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DesignStandard {
     pub design_speed: f64,
     /// The least radius of a bend, metres.
@@ -123,6 +124,7 @@ impl DesignStandard {
 
 /// Which side of a corridor's centre line, looking along it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Side {
     Left,
     Right,
@@ -154,6 +156,7 @@ impl Side {
 
 /// Whether a corridor's structures are chosen from the land, or only where said.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum StructureMode {
     #[default]
     Auto,
@@ -162,6 +165,7 @@ pub enum StructureMode {
 
 /// How traffic off a slip road is let onto the crossroad.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Control {
     #[default]
     Signal,
@@ -170,6 +174,7 @@ pub enum Control {
 
 /// What an interchange is built as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum InterchangeKind {
     /// Four slip roads, a terminal on the crossroad each side.
     Diamond,
@@ -239,6 +244,7 @@ impl InterchangeKind {
 
 /// An interchange on a corridor, with the crossroad it is built on.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InterchangeSite {
     pub name: String,
     pub kind: InterchangeKind,
@@ -262,6 +268,7 @@ pub struct InterchangeSite {
 /// A lone slip road: off a carriageway to a point, or from a point onto one. Its
 /// open end is the caller's to join to a street.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RampSite {
     pub name: String,
     /// `true` for one that joins the carriageway.
@@ -276,6 +283,7 @@ pub struct RampSite {
 /// What a corridor does where it runs through a town, when it finds the town's
 /// stretches itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Urban {
     /// Lifted onto a viaduct, by [`CorridorSpec::elevated_height`].
     Elevated,
@@ -401,6 +409,7 @@ const URBAN_LEVEL: f64 = 20.0;
 
 /// A motorway corridor.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CorridorSpec {
     pub name: String,
     /// The centre line in plan, between the two carriageways; corners are rounded.

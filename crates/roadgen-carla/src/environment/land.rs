@@ -44,6 +44,7 @@ const ROLLING: f64 = 140.0;
 
 /// The country round a place.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GroundSpec {
     /// How far past everything the place is made of the land is written, metres.
     pub margin: f64,

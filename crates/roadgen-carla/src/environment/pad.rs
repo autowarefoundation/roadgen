@@ -7,6 +7,7 @@ use super::land::{plan_of, Landforms, Level, Line};
 
 /// A pad.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PadSpec {
     /// What the pad's features are named after.
     pub name: String,

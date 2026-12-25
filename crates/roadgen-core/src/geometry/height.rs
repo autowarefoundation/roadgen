@@ -18,10 +18,17 @@ use crate::error::GeometryError;
 /// The lift of a lane's inner and outer edges off the road surface, metres, as a
 /// function of station along the road's reference line.
 #[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(remote = "Self")
+)]
 pub struct LaneHeight {
     /// `(station, inner, outer)`, ascending by station. Empty for a flat lane.
     knots: Vec<(f64, f64, f64)>,
 }
+
+crate::serial::checked!(LaneHeight, |it| Self::new(it.knots));
 
 impl LaneHeight {
     /// On the road surface everywhere.

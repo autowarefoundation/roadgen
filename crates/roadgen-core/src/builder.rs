@@ -47,6 +47,7 @@ pub const CROSSWALK_OVERLAP: f64 = 0.3;
 
 /// One lane of a road's cross-section, as the caller describes it.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LaneSpec {
     /// How wide the lane is along its length. A plain [`PositiveWidth`] converts, so
     /// a lane of constant width reads exactly as it did before profiles existed.
@@ -118,6 +119,7 @@ impl LaneSpec {
 
 /// One cross-section of a road, as the caller describes it.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CrossSectionSpec {
     /// Horizontal station along the road where this cross-section takes over.
     pub station: f64,
@@ -126,6 +128,7 @@ pub struct CrossSectionSpec {
 
 /// A road to generate.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RoadSpec {
     pub name: Option<String>,
     pub reference_line: Curve3,
@@ -253,6 +256,7 @@ impl RoadSpec {
 
 /// A lane addressed by its road and its position in that road's cross-section.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LaneRef {
     pub road: RoadId,
     pub index: usize,
@@ -270,6 +274,7 @@ impl LaneRef {
 
 /// An interchange as the caller named it.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct InterchangeSpec {
     id: InterchangeId,
     name: String,
@@ -279,6 +284,7 @@ struct InterchangeSpec {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct RoadDraft {
     id: RoadId,
     spec: RoadSpec,
@@ -286,6 +292,7 @@ struct RoadDraft {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 enum ConnectOp {
     Direct {
         from: LaneRef,
@@ -318,6 +325,7 @@ impl ConnectOp {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 enum ObjectSpec {
     /// A line across a lane at one of its ends, raised by `height` metres, or
     /// `setback` metres back along the lane from that end.
@@ -342,6 +350,7 @@ enum ObjectSpec {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 enum RuleSpec {
     TrafficLight {
         lights: Vec<ObjectId>,
@@ -390,14 +399,22 @@ impl RuleSpec {
 
 /// Collects roads, movements and semantics, then generates the map.
 #[derive(Debug, Clone)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(remote = "Self")
+)]
 pub struct MapBuilder {
     metadata: MapMetadata,
     roads: Vec<RoadDraft>,
+    #[cfg_attr(feature = "serde", serde(skip))]
     road_index: HashMap<RoadId, usize>,
     junctions: Vec<Junction>,
+    #[cfg_attr(feature = "serde", serde(skip))]
     junction_index: HashMap<JunctionId, usize>,
     operations: Vec<ConnectOp>,
     objects: Vec<(ObjectId, ObjectSpec)>,
+    #[cfg_attr(feature = "serde", serde(skip))]
     object_index: HashMap<ObjectId, usize>,
     rules: Vec<RuleSpec>,
     structures: Vec<(Vec<RoadSpan>, StructureSpec)>,
@@ -410,6 +427,27 @@ pub struct MapBuilder {
     auto_road: usize,
     auto_junction: usize,
     auto_object: usize,
+}
+
+// Where each thing is in its list is worked out again, and not in what is written.
+crate::serial::checked!(MapBuilder, |mut it| {
+    it.road_index = index_of(it.roads.iter().map(|held| &held.id))?;
+    it.junction_index = index_of(it.junctions.iter().map(|held| &held.id))?;
+    it.object_index = index_of(it.objects.iter().map(|held| &held.0))?;
+    Ok::<_, BuildError>(it)
+});
+
+/// Where each of `keys` is. An error when one of them is there twice.
+fn index_of<'a, K: std::hash::Hash + Eq + Clone + ToString + 'a>(
+    keys: impl Iterator<Item = &'a K>,
+) -> Result<HashMap<K, usize>, BuildError> {
+    let mut out = HashMap::new();
+    for (at, key) in keys.enumerate() {
+        if out.insert(key.clone(), at).is_some() {
+            return Err(BuildError::DuplicateId(key.to_string()));
+        }
+    }
+    Ok(out)
 }
 
 impl Default for MapBuilder {
@@ -454,6 +492,16 @@ impl MapBuilder {
     /// The roads added so far, in the order they were added.
     pub fn roads(&self) -> impl Iterator<Item = (&RoadId, &RoadSpec)> {
         self.roads.iter().map(|draft| (&draft.id, &draft.spec))
+    }
+
+    /// What a road was asked to be.
+    pub fn road(&self, road: &RoadId) -> Result<&RoadSpec, BuildError> {
+        self.draft(road).map(|draft| &draft.spec)
+    }
+
+    /// Every junction there is, whether anything runs through it yet or not.
+    pub fn junctions(&self) -> impl Iterator<Item = &JunctionId> {
+        self.junctions.iter().map(|junction| &junction.id)
     }
 
     /// Adds a road. Its identifier comes from `spec.name`, or from the road's

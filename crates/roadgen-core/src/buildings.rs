@@ -72,9 +72,16 @@ use crate::topology::LateralSide;
 /// not level, and flattening it here would be deciding, in the IR, that the ground is
 /// flat.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(remote = "Self")
+)]
 pub struct Footprint {
     ring: Vec<Point3>,
 }
+
+crate::serial::checked!(Footprint, |it| Self::new(it.ring));
 
 impl Footprint {
     /// Builds an outline from a ring of vertices, closed or not, either winding.
@@ -189,6 +196,7 @@ fn signed_area(ring: &[Point3]) -> f64 {
 /// approximated with the nearest one: it becomes the flat top of the volume that
 /// contains it, so the massing stays right and only the word is missing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RoofShape {
     /// The walls are the whole of it.
     #[default]
@@ -241,6 +249,7 @@ impl RoofShape {
 
 /// A part's roof.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Roof {
     pub shape: RoofShape,
     /// How far the roof rises above the eaves, metres. Zero exactly when the shape is
@@ -281,6 +290,7 @@ pub type Face = Vec<Point3>;
 /// format that can hold a building asks for, and it is what a massing model produces
 /// — but it is a *solid*, and [`Solid::shell`] is the surface that bounds it.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Solid {
     /// Where the walls meet the part's base, with each vertex at its own height.
     pub footprint: Footprint,
@@ -533,6 +543,7 @@ fn centre_of(ring: &[Point3]) -> Point3 {
 /// the nearest road, and a caller who wants the buildings of one street has a way to
 /// ask.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Frontage {
     pub road: RoadId,
     /// Which side of the road's reference line the building stands on.
@@ -546,6 +557,7 @@ pub struct Frontage {
 /// Not a shape. The shape is in the parts, and a building that is one prism has one
 /// part rather than a special case.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Building {
     pub id: BuildingId,
     /// The parts it is made of, in the order they were generated. Never empty.
@@ -563,6 +575,7 @@ pub struct Building {
 
 /// One massing element of a building.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BuildingPart {
     pub id: BuildingPartId,
     pub building: BuildingId,

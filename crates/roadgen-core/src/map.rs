@@ -40,6 +40,7 @@ use crate::units::{GeoOrigin, SpeedLimit};
 /// This decides which side of the reference line a `forward` lane lands on, and
 /// nothing else; it is a property of the road network, not of any file format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TrafficHandedness {
     /// Right-hand traffic: forward lanes sit to the right of the reference line.
     RightHand,
@@ -80,6 +81,7 @@ impl TrafficHandedness {
 /// a generated map easy to write. What differs is the frame those metres are read
 /// against, and therefore which grid position a consumer reconstructs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Projection {
     /// East/north/up metres about the origin. The natural choice for a generated
     /// map, whose coordinates start at the origin by construction.
@@ -132,6 +134,7 @@ pub enum Route {
 
 /// Map-wide settings that are not about any one road.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MapMetadata {
     pub name: Option<String>,
     /// Where the metric origin sits on the globe.

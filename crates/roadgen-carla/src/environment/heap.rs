@@ -9,6 +9,7 @@ use super::land::{plan_of, Landforms, Level, Line};
 
 /// A heap.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct HeapSpec {
     /// What the heap's features are named after.
     pub name: String,

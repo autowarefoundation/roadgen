@@ -11,6 +11,7 @@ use crate::error::GeometryError;
 
 /// A position in the map's metric coordinate system, metres.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Point3 {
     pub x: f64,
     pub y: f64,

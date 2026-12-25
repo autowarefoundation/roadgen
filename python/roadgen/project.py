@@ -1,12 +1,14 @@
 """One reconstructed place as a folder that can be taken up again, or made again.
 
     map.roadgen.pb        the map: roads, rules, assets and where they stand
+    construction.json     what it was asked to be, to go on editing it
     project.json          how its scene is made of it: tiles, looks, overlays, surface
     environment.json      the sky, the sun and the air
     sensors.json          the cameras
     assets/               the models and pictures from outside
     scripts/              the Python that made it, if it was given
     history.jsonl         each time it was saved, and what was different
+    checkpoints/          the states it was kept at, to go back to
     scene_manifest.json   \\
     cache/                 | made from the above, and made again if they are not there
     scene.blend            |
@@ -15,35 +17,125 @@
 `Project.save` writes it, `Project.open` reads it, and `Project.manager` is a scene of the
 same revision as the one that was saved, from the files above the line alone. Nothing here
 needs Blender but `save(blend=True)`.
+
+    project = Project.open("place/")
+    baseline = project.checkpoint("as surveyed")
+    with project.transaction():              # all of it, or on any error none of it
+        project.map.update_lane("lane/main/0", width=3.7)
+        project.map.update_lane("lane/next/0", width=3.7)
+    ...                                      # look, measure, and then one of
+    project.commit("wider lanes")
+    project.restore(baseline)
 """
 
+import copy
 import datetime
 import hashlib
 import json
 import os
 import shutil
+import tempfile
+import warnings
 
 from . import _roadgen
+from .checkpoints import Checkpoint, Checkpoints
 from .environment import Environment
 from .frames import Camera
-from .scene import SceneManager, ScenePatch, SceneState, _relative, _with_files, _write
+from .scene import (
+    SceneManager,
+    ScenePatch,
+    SceneState,
+    _copy,
+    _file_digest,
+    _read_json,
+    _relative,
+    _with_files,
+    _write,
+    _write_json,
+)
 
 MAP = "map.roadgen.pb"
+CONSTRUCTION = "construction.json"
 SETTINGS = "project.json"
-
-
-def _json(path, value):
-    text = json.dumps(value, indent=1, ensure_ascii=False) + "\n"
-    _write(path, text.encode("utf-8"))
-
-
-def _read(path):
-    with open(path, encoding="utf-8") as file:
-        return json.load(file)
 
 
 def _plain(camera):
     return camera if isinstance(camera, dict) else camera.to_dict()
+
+
+def _camera(held):
+    return held if "metres_per_pixel" in held else Camera.from_dict(held)
+
+
+def _sha256(data):
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def _now(**precision):
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(**precision)
+
+
+def _differences(before, after):
+    """Which names were added, taken away and given another value."""
+    return {
+        "added": sorted(after.keys() - before.keys()),
+        "removed": sorted(before.keys() - after.keys()),
+        "changed": sorted(k for k in before.keys() & after.keys() if before[k] != after[k]),
+    }
+
+
+def _read_map(path, surface):
+    road_map = _roadgen.read_proto(path)
+    road_map.set_surface(**surface)
+    return road_map
+
+
+class Transaction:
+    """Edits that are all made or none of them: `Project.transaction`. Between `begin` and
+    `commit` the map may be anything; at `commit` it is valid, or it is what it was at
+    `begin` and the error says what was wrong. `with` calls them."""
+
+    def __init__(self, project):
+        self.project = project
+        self._before = None
+
+    def begin(self):
+        if self._before is not None:
+            raise RuntimeError("the transaction has begun already")
+        self._before = self.project._state()
+        return self
+
+    def commit(self):
+        """Checks everything the edits came to, together, and keeps it."""
+        self._under_way()
+        try:
+            self.project.map.validate()
+        except BaseException:
+            self.rollback()
+            raise
+        self._before = None
+
+    def rollback(self):
+        """Has the project as it was at `begin`. After it, or `commit`, the transaction is
+        over."""
+        self._under_way()
+        before, self._before = self._before, None
+        self.project._put_back(*before)
+
+    def _under_way(self):
+        if self._before is None:
+            raise RuntimeError("the transaction is not under way")
+
+    def __enter__(self):
+        return self.begin()
+
+    def __exit__(self, kind, error, trace):
+        if self._before is None:
+            return  # rolled back, or committed, inside
+        if kind is None:
+            self.commit()
+        else:
+            self.rollback()
 
 
 class Project:
@@ -55,6 +147,9 @@ class Project:
         self.cameras = {}
         for camera in cameras:
             self.set_camera(camera)
+        self.checkpoints = Checkpoints(self.path("checkpoints"))
+        # The last two checkpoints' maps as they were, with all that was generated.
+        self._kept = {}
 
     def set_camera(self, camera):
         """Keeps a `Camera`, or a view `blender.bev_camera` made, by its name."""
@@ -63,6 +158,11 @@ class Project:
     @property
     def map(self):
         return self.manager.map
+
+    @property
+    def head(self):
+        """The ID of the checkpoint the project is at, or `None` before there is one."""
+        return self.checkpoints.head
 
     def path(self, *parts):
         return os.path.join(self.directory, *parts)
@@ -74,48 +174,46 @@ class Project:
         copied into `assets/` if it is elsewhere, and named from there. `scripts` are
         copied into `scripts/`. `blend` writes `scene.blend` too. Returns the line that was
         added to `history.jsonl`."""
-        for name in ("assets", "scripts", "maps", "renders", "evaluation", "cache"):
-            os.makedirs(self.path(name), exist_ok=True)
+        return self._save(self._gather(), self._copy_scripts(scripts), note, blend)
+
+    def _save(self, state, copied, note, blend):
         before = self._saved_state()
-        self._bring_assets()
-        # From here on it is the folder's own files that are looked at.
-        manager = self.manager
-        manager.cache = self.path("cache")
-        manager.looks = _with_files(manager.looks, self._bring)
-        manager.overlays = _with_files(manager.overlays, self._bring)
-        sky = _with_files(manager.environment.to_dict(), self._bring)
-        manager.environment = Environment.from_dict(sky)
-        state = manager.look()
-        settings = manager.settings()
-        del settings["environment"]
-        kept = _with_files(settings, lambda file: _relative(file, self.directory))
+        kept = self._settings()
+        del kept["environment"]
         self.map.export_proto(self.path(MAP))
-        _json(
+        digest, construction = self._digest(MAP), None
+        if self.map.editable:
+            data = self.map.construction().encode("utf-8")
+            _write(self.path(CONSTRUCTION), data)
+            construction = {
+                "roadgen": _roadgen.__version__,
+                "sha256": _sha256(data),
+                "map": digest,
+            }
+        elif os.path.exists(self.path(CONSTRUCTION)):
+            os.remove(self.path(CONSTRUCTION))
+        _write_json(
             self.path(SETTINGS),
             {
                 "format": "roadgen-project",
                 "version": 1,
                 "revision": state.revision,
+                "construction": construction,
                 "surface": self.map.surface(),
                 "scene": kept,
             },
         )
         state.write(self.directory)
-        _json(self.path("sensors.json"), [_plain(c) for c in self.cameras.values()])
-        copied = []
-        for script in scripts:
-            target = self.path("scripts", os.path.basename(os.fspath(script)))
-            if os.path.abspath(os.fspath(script)) != target:
-                shutil.copyfile(script, target)
-            copied.append(os.path.basename(target))
+        _write_json(self.path("sensors.json"), [_plain(c) for c in self.cameras.values()])
         if blend:
             from . import blender
 
             blender.load(self.directory).save(self.path("scene.blend"))
         entry = {
-            "time": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "time": _now(timespec="seconds"),
             "revision": state.revision,
-            "map": self._digest(MAP),
+            "map": digest,
+            "checkpoint": self.head,
             "note": note,
             "scripts": copied,
             "changed": ScenePatch.between(before, state).counts(),
@@ -126,26 +224,232 @@ class Project:
 
     @classmethod
     def open(cls, directory):
-        """Takes a folder up again: the map as it was read, which can be given other
-        assets, looks, skies and cameras. To change its roads, run its script again."""
+        """Takes a folder up again, its map to be edited as it was before it was saved.
+
+        A map that was itself read from a file, or was saved by a roadgen that did not
+        keep what it was asked to be, can be given other assets, looks, skies and cameras
+        and no other roads: `project.map.editable` says which. So it is, with a warning,
+        when `map.roadgen.pb` or `construction.json` was changed by something else and
+        the two are not of one map any more: then the first of them is the map."""
         directory = os.path.abspath(os.fspath(directory))
         at = lambda name: os.path.join(directory, name)  # noqa: E731
-        held = _read(at(SETTINGS))
+        held = _read_json(at(SETTINGS))
         if held.get("format") != "roadgen-project" or held.get("version") != 1:
             raise ValueError("%s is no project this version of roadgen reads" % directory)
-        road_map = _roadgen.read_proto(at(MAP))
+        project = cls(directory, None)
+        road_map = project._constructed(held.get("construction"))
+        if road_map is None:
+            road_map = _read_map(at(MAP), held["surface"])
         road_map.asset_root = directory
-        road_map.set_surface(**held["surface"])
-        absolute = lambda file: os.path.normpath(at(file))  # noqa: E731
-        settings = _with_files(held["scene"], absolute)
-        environment = _with_files(_read(at("environment.json")), absolute)
-        manager = SceneManager.from_settings(road_map, {**settings, "environment": environment})
-        manager.cache = os.path.join(directory, "cache")
-        cameras = [
-            camera if "metres_per_pixel" in camera else Camera.from_dict(camera)
-            for camera in _read(at("sensors.json"))
+        settings = {**held["scene"], "environment": _read_json(at("environment.json"))}
+        project.manager = SceneManager.from_settings(
+            road_map, _with_files(settings, project._absolute)
+        )
+        project.manager.cache = at("cache")
+        for camera in _read_json(at("sensors.json")):
+            project.set_camera(_camera(camera))
+        return project
+
+    def _constructed(self, said):
+        """The map from `construction.json`, or `None` when there is none to go by."""
+        if said is None:
+            return None
+        text = None
+        if os.path.exists(self.path(CONSTRUCTION)):
+            with open(self.path(CONSTRUCTION), "rb") as file:
+                text = file.read()
+        if self._digest(MAP) != said["map"]:
+            problem = "%s was changed since it was saved" % MAP
+        elif text is None:
+            problem = "%s is gone" % CONSTRUCTION
+        elif _sha256(text) != said["sha256"]:
+            problem = "%s was changed since it was saved" % CONSTRUCTION
+        else:
+            saved = lambda: _roadgen.read_proto(self.path(MAP)).element_digests()  # noqa: E731
+            try:
+                return self._built(text, said["roadgen"], saved)
+            except ValueError as error:
+                problem = str(error)
+        message = "%s: %s, so the map is read from %s and its roads cannot be edited"
+        warnings.warn(message % (self.directory, problem, MAP), stacklevel=3)
+        return None
+
+    def _built(self, text, version, saved):
+        """The map of a construction. Says so if this roadgen makes another map of it than
+        `version` did, whose elements' digests `saved` gives."""
+        road_map = _roadgen.read_construction(text.decode("utf-8"))
+        if version == _roadgen.__version__:
+            return road_map
+        found = _differences(saved(), road_map.element_digests())
+        count = sum(map(len, found.values()))
+        if count:
+            message = "%s: roadgen %s made %d elements otherwise than %s does, such as %s"
+            some = next(names[0] for names in found.values() if names)
+            values = (self.directory, version, count, _roadgen.__version__, some)
+            warnings.warn(message % values, stacklevel=4)
+        return road_map
+
+    # Edits that go together
+
+    def transaction(self):
+        """A `Transaction`: edits of the map, the scene's settings and the cameras that
+        are all made or none of them.
+
+            with project.transaction():
+                project.map.update_lane("lane/a/0", width=3.7)   # not valid by itself
+                project.map.update_lane("lane/b/0", width=3.7)
+
+        The map is validated once, at the end. An error, that one or any other, leaves
+        everything as it was. One inside another goes back to where it began itself. The
+        files an asset or a look is of are not looked at: `checkpoint` keeps those."""
+        return Transaction(self)
+
+    def _state(self):
+        cameras = {name: copy.deepcopy(camera) for name, camera in self.cameras.items()}
+        return self.map.snapshot(), self.manager.settings(), cameras, self.head
+
+    def _put_back(self, snapshot, settings, cameras, head):
+        self.map.restore(snapshot)
+        self.manager.take_settings(settings)
+        self.cameras = cameras
+        if self.head != head:
+            self.checkpoints.head = head
+
+    # The past
+
+    def checkpoint(self, note=None):
+        """Keeps the project as it is, in `checkpoints/`, and returns the `Checkpoint`: the
+        map, the scene's settings and sky, the cameras, every model and picture it is of,
+        and what is in `scripts/` and `evaluation/`. The files outside the folder are
+        brought into it first, as `save` does. The map has to be valid."""
+        return self._keep(self._gather(), note)
+
+    def _keep(self, state, note):
+        store = self.checkpoints.store
+        beside = [
+            os.path.join(folder, name)
+            for part in ("scripts", "evaluation")
+            for folder, _, names in os.walk(self.path(part))
+            for name in names
         ]
-        return cls(directory, manager, cameras)
+        keep = lambda files: {  # noqa: E731
+            _relative(file, self.directory): store.put_file(file, self.manager._hash(file))
+            for file in sorted(files)
+        }
+        relative = lambda file: _relative(file, self.directory)  # noqa: E731
+        scene, tiles = store.put_scene(_with_files(state.document, relative))
+        documents = {"scene": scene, "elements": store.put(self.map.element_digests())}
+        if self.map.editable:
+            documents["construction"] = store.put(self.map.construction().encode("utf-8"))
+        else:
+            with tempfile.TemporaryDirectory() as scratch:
+                path = os.path.join(scratch, MAP)
+                self.map.export_proto(path)
+                with open(path, "rb") as file:
+                    documents["map"] = store.put(file.read())
+        holds = {
+            "roadgen": _roadgen.__version__,
+            "revision": state.revision,
+            "surface": self.map.surface(),
+            "settings": self._settings(),
+            "cameras": [_plain(camera) for camera in self.cameras.values()],
+            "files": keep(self._files(state)),
+            "beside": keep(beside),
+            "documents": documents,
+            "tiles": tiles,
+        }
+        made = self.checkpoints.add(holds, _now(), note)
+        self._remember(made.id)
+        return made
+
+    def _remember(self, name):
+        self._kept.pop(name, None)
+        self._kept[name] = self.map.snapshot()
+        while len(self._kept) > 2:
+            del self._kept[next(iter(self._kept))]
+
+    def _checkpoint(self, which):
+        return which if isinstance(which, Checkpoint) else self.checkpoints[which]
+
+    def restore(self, checkpoint):
+        """Has the project as it was at a `Checkpoint`, or at the one of that ID: the same
+        map, to go on editing, the same settings and cameras, and every model and picture
+        with what was in it then. What has not been kept since is lost; `project.map` and
+        `project.manager` are the ones they were, so the next `manager.update` is what
+        takes a scene drawn from them back. The scripts and evaluations of then are the
+        checkpoint's to `read`, and the folder's are left alone. Nothing is touched if
+        any of what was kept is not there or is damaged."""
+        held = self._checkpoint(checkpoint)
+        holds, store = held.holds, self.checkpoints.store
+        snapshot = self._kept.get(held.id)
+        if snapshot is None:
+            snapshot = self._map_of(held).snapshot()
+        with tempfile.TemporaryDirectory(dir=self.directory) as waiting:
+            stale = []
+            for name, digest in holds["files"].items():
+                path = self._absolute(name)
+                if not os.path.exists(path) or self.manager._hash(path) != digest:
+                    stale.append((os.path.join(waiting, str(len(stale))), path))
+                    store.take(digest, stale[-1][0])
+            for whole, path in stale:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                os.replace(whole, path)
+        cameras = {camera["name"]: _camera(camera) for camera in holds["cameras"]}
+        settings = _with_files(holds["settings"], self._absolute)
+        self._put_back(snapshot, settings, cameras, held.id)
+        self._remember(held.id)
+        return held
+
+    def _map_of(self, checkpoint):
+        """The map of a checkpoint, from what was kept alone."""
+        holds, store = checkpoint.holds, self.checkpoints.store
+        if "construction" in holds["documents"]:
+            text = store.get(holds["documents"]["construction"])
+            saved = lambda: checkpoint.document_of("elements")  # noqa: E731
+            road_map = self._built(text, holds["roadgen"], saved)
+        else:
+            with tempfile.TemporaryDirectory() as scratch:
+                path = os.path.join(scratch, MAP)
+                _write(path, store.get(holds["documents"]["map"]))
+                road_map = _read_map(path, holds["surface"])
+        road_map.asset_root = self.directory
+        return road_map
+
+    def commit(self, note=None, scripts=(), blend=False):
+        """Keeps what there is: `save`, and a checkpoint of it, which is returned."""
+        state, copied = self._gather(), self._copy_scripts(scripts)
+        made = self._keep(state, note)
+        self._save(state, copied, note, blend)
+        return made
+
+    def diff(self, before, after=None):
+        """What is different between two checkpoints, or one and the project as it is:
+        `elements`, the IDs of the map's that were `added`, `removed` and `changed`; and
+        `scene`, the `ScenePatch` from one's scene to the other's."""
+        old_scene, old_elements = self._past(before)
+        if after is None:
+            scene, elements = self.manager.look(), self.map.element_digests()
+        else:
+            scene, elements = self._past(after)
+        return {
+            "elements": _differences(old_elements, elements),
+            "scene": ScenePatch.between(old_scene, scene),
+        }
+
+    def _past(self, which):
+        held = self._checkpoint(which)
+        scene = _with_files(held.scene(), self._absolute)
+        return SceneState(scene, {}), held.document_of("elements")
+
+    def prune(self, keep=()):
+        """Forgets every checkpoint but `keep`, by themselves or their IDs, and the one
+        the project is at, with the files that only they had. Returns how many went."""
+        wanted = {self._checkpoint(which).id for which in keep}
+        if self.head is not None:
+            wanted.add(self.checkpoints[self.head].id)
+        for name in self._kept.keys() - wanted:
+            del self._kept[name]
+        return self.checkpoints.prune(wanted)
 
     def history(self):
         """Every time it was saved, the first first."""
@@ -154,6 +458,50 @@ class Project:
         with open(self.path("history.jsonl"), encoding="utf-8") as file:
             return [json.loads(line) for line in file if line.strip()]
 
+    def _copy_scripts(self, scripts):
+        copied = []
+        os.makedirs(self.path("scripts"), exist_ok=True)
+        for script in scripts:
+            target = self.path("scripts", os.path.basename(os.fspath(script)))
+            if os.path.abspath(os.fspath(script)) != target:
+                _copy(script, target)
+            copied.append(os.path.basename(target))
+        return copied
+
+    def _absolute(self, file):
+        return os.path.normpath(self.path(file))
+
+    def _gather(self):
+        """Has every file the scene is of in the folder, and returns the `SceneState`."""
+        for name in ("assets", "scripts", "maps", "renders", "evaluation", "cache"):
+            os.makedirs(self.path(name), exist_ok=True)
+        self._bring_assets()
+        # From here on it is the folder's own files that are looked at.
+        manager = self.manager
+        manager.cache = self.path("cache")
+        manager.textures = self._bring_textures(manager.textures)
+        manager.looks = _with_files(manager.looks, self._bring)
+        manager.overlays = _with_files(manager.overlays, self._bring)
+        sky = _with_files(manager.environment.to_dict(), self._bring)
+        manager.environment = Environment.from_dict(sky)
+        return manager.look()
+
+    def _settings(self):
+        """The scene's settings, with their files named from the folder."""
+        settings = self.manager.settings()
+        return _with_files(settings, lambda file: _relative(file, self.directory))
+
+    def _files(self, state):
+        """Every file the scene is of, or is told of."""
+        files = {
+            os.path.join(self.directory, asset["collision"])
+            for asset in self.map.assets()
+            if asset["collision"]
+        }
+        told = [self.manager.looks, self.manager.overlays, state.document]
+        _with_files(told, lambda file: files.add(os.path.abspath(file)) or file)
+        return files
+
     def _saved_state(self):
         try:
             return SceneState.read(self.directory)
@@ -161,8 +509,7 @@ class Project:
             return None
 
     def _digest(self, name):
-        with open(self.path(name), "rb") as file:
-            return "sha256:" + hashlib.sha256(file.read()).hexdigest()
+        return "sha256:" + _file_digest(self.path(name))
 
     def _bring(self, file):
         """The file inside the folder, copied there if it is not in it. Two of one name
@@ -184,19 +531,35 @@ class Project:
         _write(target, data)
         return target
 
+    def _bring_textures(self, folder):
+        """The folder of `fetch_textures` inside this one, copied there if it is not."""
+        if folder is None or not os.path.isdir(folder):
+            return folder
+        if not _relative(folder, self.directory).startswith("../"):
+            return folder
+        files = sorted(held.path for held in os.scandir(folder) if held.is_file())
+        digests = [os.path.basename(file) + self.manager._hash(file) for file in files]
+        name = "textures-" + hashlib.sha256("".join(digests).encode("utf-8")).hexdigest()[:8]
+        target = self.path("assets", name)
+        os.makedirs(target, exist_ok=True)
+        for file in files:
+            if not os.path.exists(os.path.join(target, os.path.basename(file))):
+                _copy(file, os.path.join(target, os.path.basename(file)))
+        return target
+
     def _bring_assets(self):
         """Has the map find its models in the folder."""
         root = os.path.abspath(os.fspath(self.map.asset_root))
-        if root == self.directory:
-            return
         moved = []
         for asset in self.map.assets():
             change = {}
             for name in ("uri", "collision"):
                 if asset[name]:
-                    brought = self._bring(os.path.join(root, asset[name]))
-                    change["file" if name == "uri" else name] = _relative(brought, self.directory)
-            moved.append((asset["id"], change))
+                    brought = _relative(self._bring(os.path.join(root, asset[name])), self.directory)
+                    if root != self.directory or brought != asset[name]:
+                        change["file" if name == "uri" else name] = brought
+            if change:
+                moved.append((asset["id"], change))
         self.map.asset_root = self.directory
         for asset, change in moved:
             self.map.update_asset(asset, **change)

@@ -11,6 +11,7 @@ use super::land::{plan_of, Landforms, Level, Line};
 
 /// A river.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RiverSpec {
     pub name: String,
     /// Down the middle, at the height of the tops of its banks.

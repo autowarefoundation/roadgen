@@ -20,6 +20,7 @@ use crate::units::PositiveWidth;
 
 /// How the width gets from one knot to the next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Taper {
     /// Straight from one width to the other. The width changes at a constant rate,
     /// and the boundary has a corner at each knot.
@@ -33,11 +34,18 @@ pub enum Taper {
 
 /// A lane width as a function of the station along its road.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(remote = "Self")
+)]
 pub struct WidthProfile {
     /// Ascending by station, never empty.
     knots: Vec<(f64, PositiveWidth)>,
     taper: Taper,
 }
+
+crate::serial::checked!(WidthProfile, |it| Self::new(it.knots, it.taper));
 
 impl WidthProfile {
     /// The same width everywhere.

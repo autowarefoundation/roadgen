@@ -11,6 +11,7 @@ use super::land::{Landforms, Rise};
 
 /// A hill round a point, or a ridge along a line.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct HillSpec {
     pub name: String,
     /// The crest: one point for a round hill, several for a ridge. Heights are

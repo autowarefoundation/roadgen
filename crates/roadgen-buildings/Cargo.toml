@@ -8,6 +8,10 @@ repository.workspace = true
 homepage.workspace = true
 description = "Generates building footprints beside a roadgen road network, from a CGA shape grammar"
 
+[features]
+serde = ["dep:serde", "roadgen-core/serde"]
+
 [dependencies]
+serde = { workspace = true, optional = true }
 roadgen-core.workspace = true
 symbios-shape.workspace = true

@@ -8,6 +8,9 @@ repository.workspace = true
 homepage.workspace = true
 description = "Lowers the roadgen canonical IR onto a CARLA UE5 asset package: FBX meshes, the package descriptor and the OpenDRIVE beside them"
 
+[features]
+serde = ["roadgen-core/serde", "roadgen-buildings/serde"]
+
 [dependencies]
 roadgen-core.workspace = true
 roadgen-buildings.workspace = true

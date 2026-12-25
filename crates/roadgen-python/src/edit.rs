@@ -1,17 +1,17 @@
 //! Changing a map that is already there, and saying what a change came to.
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use roadgen_core::builder::{CrossSectionSpec, ObjectEdit};
+use roadgen_core::builder::{CrossSectionSpec, ObjectEdit, RoadSpec};
 use roadgen_core::error::BuildError;
 use roadgen_core::geometry::{Curve3, Poly3Profile, VerticalProfile, WidthProfile};
-use roadgen_core::id::{BuildingId, LaneId, ObjectId, RoadId, SurfaceFeatureId};
+use roadgen_core::id::{BuildingId, JunctionId, LaneId, ObjectId, RoadId, SurfaceFeatureId};
 use roadgen_core::semantics::{Pavement, PavementProfile};
 use roadgen_core::units::{PositiveWidth, SpeedLimit};
 
-use crate::{point, value_error, PyAlignment, PyLane, PyMap, PyRoad, Source};
+use crate::{point, value_error, PyAlignment, PyJunction, PyLane, PyMap, PyRoad, Source};
 
 type Point = (f64, f64, f64);
 
@@ -111,6 +111,15 @@ fn unless_gone(gone: bool, id: &str, what: &str) -> PyResult<()> {
         false => Err(PyValueError::new_err(format!(
             "{id} is no {what} that was put on the map"
         ))),
+    }
+}
+
+impl PyRoad {
+    fn of(id: &RoadId, spec: &RoadSpec) -> PyRoad {
+        PyRoad {
+            id: id.clone(),
+            lanes: spec.all_lanes().count(),
+        }
     }
 }
 
@@ -380,6 +389,40 @@ impl PyMap {
     fn fix_ground(&mut self, fixed: bool) {
         self.surface.ground_fixed = fixed;
         self.invalidate();
+    }
+
+    /// Every road that was put on the map, to connect and to add to: what `add_road`
+    /// returned, for a map that was taken up again. A junction's movements, which are
+    /// generated, are not among them. Refused for a map read from a file.
+    fn roads(&self) -> PyResult<Vec<PyRoad>> {
+        let roads = self.builder()?.roads();
+        Ok(roads.map(|(id, spec)| PyRoad::of(id, spec)).collect())
+    }
+
+    /// One of `roads` by its ID.
+    fn road(&self, road: &str) -> PyResult<PyRoad> {
+        let id = RoadId::parse_printed(road);
+        match self.builder()?.road(&id) {
+            Ok(spec) => Ok(PyRoad::of(&id, spec)),
+            Err(error) => Err(PyKeyError::new_err(error.to_string())),
+        }
+    }
+
+    /// Every junction that was put on the map, as `add_junction` returned it.
+    fn junctions(&self) -> PyResult<Vec<PyJunction>> {
+        let junctions = self.builder()?.junctions();
+        Ok(junctions.map(|id| PyJunction { id: id.clone() }).collect())
+    }
+
+    /// One of `junctions` by its ID.
+    fn junction(&self, junction: &str) -> PyResult<PyJunction> {
+        let id = JunctionId::parse_printed(junction);
+        match self.builder()?.junctions().any(|held| *held == id) {
+            true => Ok(PyJunction { id }),
+            false => Err(PyKeyError::new_err(format!(
+                "no junction {junction:?} is on the map"
+            ))),
+        }
     }
 
     /// Whether the map can be edited: one read from a file is what came out of an

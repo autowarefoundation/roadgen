@@ -29,6 +29,7 @@ use super::land::{plan_of, smoothstep, Landforms, Level, Line};
 
 /// An open pit.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PitSpec {
     /// What the pit's features are named after.
     pub name: String,

@@ -134,6 +134,36 @@ impl<'a, K: Eq + Hash + Clone, V> IntoIterator for &'a Arena<K, V> {
     }
 }
 
+/// As its pairs, in their order.
+#[cfg(feature = "serde")]
+impl<K, V> serde::Serialize for Arena<K, V>
+where
+    K: serde::Serialize + Eq + Hash,
+    V: serde::Serialize,
+{
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        let mut keys: Vec<(&K, usize)> = self.index.iter().map(|(key, &at)| (key, at)).collect();
+        keys.sort_by_key(|&(_, at)| at);
+        to.collect_seq(keys.into_iter().map(|(key, at)| (key, &self.items[at])))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de, K, V> serde::Deserialize<'de> for Arena<K, V>
+where
+    K: serde::Deserialize<'de> + Eq + Hash + Clone + std::fmt::Display,
+    V: serde::Deserialize<'de>,
+{
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        let mut out = Arena::new();
+        for (key, value) in Vec::<(K, V)>::deserialize(from)? {
+            out.insert(key, value)
+                .map_err(|held| serde::de::Error::custom(format!("{} is there twice", held.0)))?;
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

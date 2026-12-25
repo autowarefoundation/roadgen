@@ -10,6 +10,7 @@ use crate::units::SpeedLimit;
 
 /// What a lane is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum LaneType {
     Driving,
     Shoulder,
@@ -59,6 +60,7 @@ impl LaneType {
 
 /// What kind of road a stretch is, kept separate from its lanes' types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RoadType {
     Town,
     Rural,
@@ -106,6 +108,7 @@ impl RoadType {
 /// onto it, a parallel collector. The two are different questions, and a slip road
 /// in a town is both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FormOfWay {
     /// Nothing said; what every road is unless the caller says otherwise.
     #[default]
@@ -165,6 +168,7 @@ impl FormOfWay {
 /// only means anything under it — so that a road that is unpaved and asphalt is a
 /// value this type cannot hold rather than one validation has to catch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Pavement {
     Paved(PavedSurface),
     Unpaved(UnpavedSurface),
@@ -172,6 +176,7 @@ pub enum Pavement {
 
 /// The surface of a paved road.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PavedSurface {
     Asphalt,
     Concrete,
@@ -180,6 +185,7 @@ pub enum PavedSurface {
 
 /// The surface of an unpaved road.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum UnpavedSurface {
     Gravel,
     Dirt,
@@ -225,10 +231,17 @@ impl Pavement {
 /// next one's. Empty when nobody said, which is every road the IR held before
 /// pavement existed, and which a consumer reads as "whatever it assumes".
 #[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(remote = "Self")
+)]
 pub struct PavementProfile {
     /// `(station, pavement)`, ascending by station.
     spans: Vec<(f64, Pavement)>,
 }
+
+crate::serial::checked!(PavementProfile, |it| Self::new(it.spans));
 
 impl PavementProfile {
     /// Unknown everywhere.
@@ -289,6 +302,7 @@ impl PavementProfile {
 
 /// The paint on a lane boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RoadMarking {
     /// Nothing is painted, but the boundary exists as a geometric line.
     None,
@@ -332,6 +346,7 @@ impl RoadMarking {
 
 /// Colour of a road marking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MarkingColor {
     White,
     Yellow,
@@ -348,6 +363,7 @@ impl MarkingColor {
 
 /// A lane boundary's paint, as the IR records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BoundaryMarking {
     pub marking: RoadMarking,
     pub color: MarkingColor,
@@ -388,6 +404,7 @@ pub enum ObjectGeometry {
 
 /// The colour a traffic light's lamp shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum LightColor {
     Red,
     Yellow,
@@ -419,6 +436,7 @@ impl LightColor {
 /// The way an arrow lamp points, as seen by the driver facing it: `Up` is straight
 /// on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum LightArrow {
     Up,
     Down,
@@ -465,6 +483,7 @@ impl LightArrow {
 
 /// One lamp of a traffic light: where it is, and what it shows when lit.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LightBulb {
     pub position: Point3,
     pub color: LightColor,
@@ -477,6 +496,7 @@ pub struct LightBulb {
 /// consumer that needs them — a perception stack that looks for the lit lamp —
 /// falls back on its own defaults.
 #[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LightHead {
     /// How far the housing reaches up from the object's geometry, which is its
     /// bottom edge, metres.
@@ -517,6 +537,7 @@ impl LightHead {
 
 /// Kinds of physical furniture the IR knows about.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MapObjectKind {
     TrafficLight {
         head: LightHead,
@@ -655,6 +676,7 @@ impl TrafficRule {
 /// value CARLA's `CityObjectLabel` gives the class. A kerb and a gutter are classes
 /// of their own by name and pavement by number, which is what CARLA files them as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SemanticClass {
     Road,
     RoadMarking,
