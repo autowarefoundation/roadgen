@@ -610,7 +610,7 @@ class Map:
         mode: Optional[str] = None,
         component: Optional[str] = None,
         collision: Optional[str] = None,
-        attachment: Optional[Attachment] = None,
+        attachment: Optional[Union[Attachment, Sequence[Attachment]]] = None,
     ) -> str:
         """Puts a 3D model on the map: a .glb, .gltf or .obj in metres, its foot at
         the origin, z up, +x the way it faces. `mode` is `replace` — nothing is
@@ -631,7 +631,7 @@ class Map:
         mode: Optional[str] = None,
         component: Optional[str] = None,
         collision: Optional[str] = None,
-        attachment: Optional[Attachment] = None,
+        attachment: Optional[Union[Attachment, Sequence[Attachment]]] = None,
     ) -> None: ...
     def remove_asset(self, asset_id: str) -> None: ...
     def assets(self) -> list[dict[str, Any]]: ...
@@ -644,7 +644,20 @@ class Map:
         and the digests `join` and `draped`: what tells whether one has changed."""
     def contacts(self) -> dict[str, dict[str, Any]]:
         """How each asset meets the ground: `gap`, `position`, `grounds`, `joined`,
-        `mode`."""
+        `mode`, and in `anchors` how each of its attachments came out: `name`, `mode`,
+        `target`, `position`, `gap`, `left`, `outcome`."""
+    def inspect_joins(
+        self,
+        assets: Optional[list[str]] = None,
+        floating: float = 0.05,
+        sunk: float = 0.3,
+        crack: float = 0.005,
+        fold: float = 45.0,
+        flicker: float = 0.002,
+        clearance: float = 4.5,
+    ) -> list[dict[str, Any]]:
+        """What is wrong with how the assets stand: `asset`, `kind`, `value`, `limit`,
+        `position`, `attachment`, `with`."""
     def generation(self, element: str) -> str:
         """`procedural`, `explicit` or `hybrid`."""
     def brief(
@@ -829,8 +842,10 @@ class Map:
         """A road's reference line, as `(station, point)`."""
 
 class Attachment:
-    """How an asset is joined to the ground: `snap_to_surface`, `extend_to_surface`,
-    `foundation`, `blend_surface` or `project_to_surface`."""
+    """How an asset is joined, at one place, to the ground or to something else:
+    `snap_to_surface`, `extend_to_surface`, `foundation`, `blend_surface`,
+    `project_to_surface`, `trim_to_surface`, `fill_gap`, `stitch_boundary`, `transition`
+    or `mark`. `target` is a kind of surface or an ID, `asset/x#name` a place of one."""
 
     def __init__(
         self,
@@ -843,6 +858,8 @@ class Attachment:
         tolerance: float = 0.0,
         cut: Optional[bool] = None,
         color: Optional[tuple[float, float, float]] = None,
+        name: Optional[str] = None,
+        toward: Optional[Point] = None,
     ) -> None: ...
     def to_dict(self) -> dict[str, Any]: ...
 

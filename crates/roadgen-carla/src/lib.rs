@@ -84,6 +84,7 @@ pub mod facades;
 pub mod fbx;
 pub mod furniture;
 pub mod ground;
+pub mod inspect;
 pub mod integration;
 mod kept;
 pub mod materials;
@@ -94,6 +95,7 @@ pub mod package;
 pub mod pointcloud;
 pub mod scene;
 pub mod script;
+mod seam;
 pub mod structures;
 pub mod surfaces;
 pub mod tags;
@@ -108,6 +110,8 @@ use roadgen_core::geometry::Point3;
 use roadgen_core::semantics::MapObjectKind;
 use roadgen_core::trace::{Relation, Trace};
 use roadgen_core::ValidatedMap;
+
+use integration::Outcome;
 
 pub use brief::{brief, Brief};
 pub use environment::{HeapSpec, PadSpec, PitSpec, Places, RampSpec};
@@ -1172,10 +1176,17 @@ pub fn check(map: &ValidatedMap, config: &PackageConfig) -> Vec<String> {
                         entry.asset.id
                     ));
                 }
-                if entry.asset.attachment.is_some() && entry.contact.gap.is_none() {
+                for site in &entry.contact.sites {
+                    let wrong = match site.outcome {
+                        Outcome::Met => continue,
+                        Outcome::Unmet => "it is not, as far off as it is",
+                        Outcome::NoTarget => "the map has no such thing",
+                        Outcome::NoSurface => "there is none there",
+                    };
                     warnings.push(format!(
-                        "{} is to be joined to the ground and there is none under it",
-                        entry.asset.id
+                        "{} is to be joined to {} and {wrong}",
+                        entry.asset.id,
+                        site.target.as_str()
                     ));
                 }
             }

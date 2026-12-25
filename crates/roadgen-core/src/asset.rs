@@ -36,7 +36,7 @@
 //! [`Placement`] takes that frame to the map's: scale, then turn, then move. Nothing
 //! else moves it, and whoever draws it applies this and applies it once.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::arena::Arena;
 use crate::geometry::Point3;
@@ -249,9 +249,29 @@ pub struct Asset {
     /// A plainer model of the same thing to collide with, named as `uri` is. The
     /// asset's own is what is collided with when there is none.
     pub collision: Option<String>,
-    /// How it meets the ground. An asset with none stands where its placement says,
-    /// whatever is or is not under it.
-    pub attachment: Option<Attachment>,
+    /// How it meets what is round it, one for each place it does. An asset with none
+    /// stands where its placement says, whatever is or is not under it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(alias = "attachment", default, deserialize_with = "one_or_many")
+    )]
+    pub attachments: Vec<Attachment>,
+}
+
+/// An asset had one attachment or none before it had a list, and is read from what was
+/// written then.
+#[cfg(feature = "serde")]
+fn one_or_many<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<Attachment>, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Held {
+        Many(Vec<Attachment>),
+        One(Option<Box<Attachment>>),
+    }
+    Ok(match serde::Deserialize::deserialize(from)? {
+        Held::Many(many) => many,
+        Held::One(one) => one.map(|held| *held).into_iter().collect(),
+    })
 }
 
 /// What is done where an asset meets the ground.
@@ -271,15 +291,34 @@ pub enum JoinMode {
     /// The asset is bent to the ground, every vertex by as much as the ground under
     /// it is above or below the ground at the anchor: something painted, a mat.
     Drape,
+    /// What of the asset is under the surface is cut off along it: a post that was
+    /// modelled longer than there is room for.
+    Trim,
+    /// Every open edge of the asset within `width` metres of the surface is carried on
+    /// to it, by the shortest way: a wall whose foot was not seen.
+    Fill,
+    /// Every open edge of the asset within `width` metres of an open edge of the target
+    /// is joined to that: one length of a wall and the next.
+    Stitch,
+    /// The asset's outline at the anchor and the outline at the anchor it is joined to
+    /// are the two ends of a solid made between them: a rail that goes on.
+    Transition,
+    /// Nothing is done. It gives the place a name for other assets to be joined to.
+    Mark,
 }
 
 impl JoinMode {
-    pub const ALL: [JoinMode; 5] = [
+    pub const ALL: [JoinMode; 10] = [
         JoinMode::Snap,
         JoinMode::Extend,
         JoinMode::Foundation,
         JoinMode::Blend,
         JoinMode::Drape,
+        JoinMode::Trim,
+        JoinMode::Fill,
+        JoinMode::Stitch,
+        JoinMode::Transition,
+        JoinMode::Mark,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -289,6 +328,11 @@ impl JoinMode {
             JoinMode::Foundation => "foundation",
             JoinMode::Blend => "blend_surface",
             JoinMode::Drape => "project_to_surface",
+            JoinMode::Trim => "trim_to_surface",
+            JoinMode::Fill => "fill_gap",
+            JoinMode::Stitch => "stitch_boundary",
+            JoinMode::Transition => "transition",
+            JoinMode::Mark => "mark",
         }
     }
 
@@ -299,8 +343,11 @@ impl JoinMode {
     }
 }
 
-/// Which of the generated surfaces an asset is joined to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// What an asset is joined to: a kind of generated surface, or one thing by its ID.
+///
+/// Where several surfaces of the kind are over the same spot, the nearest in height to
+/// the anchor is meant: a bridge's deck or the road under it. An ID says which outright.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum JoinTarget {
     /// Whichever is there: the land, a pavement, a carriageway.
@@ -309,58 +356,114 @@ pub enum JoinTarget {
     Terrain,
     /// Carriageways, pavements, kerbs and gutters.
     Road,
+    /// Pavements alone.
+    Sidewalk,
+    /// Kerbs alone.
+    Curb,
+    Building,
+    /// Bridges, tunnels, retaining walls and barriers.
+    Structure,
+    /// Whatever is generated, but for paint.
+    Any,
+    /// An element of the IR (`road/…`, `building/…`), a mesh of the scene by its ID,
+    /// another asset (`asset/…`), or a named attachment of one (`asset/…#name`).
+    Id(String),
 }
 
 impl JoinTarget {
-    pub const ALL: [JoinTarget; 3] = [JoinTarget::Ground, JoinTarget::Terrain, JoinTarget::Road];
+    /// The kinds of surface: every target but the ones that are an ID.
+    pub const KINDS: [JoinTarget; 8] = [
+        JoinTarget::Ground,
+        JoinTarget::Terrain,
+        JoinTarget::Road,
+        JoinTarget::Sidewalk,
+        JoinTarget::Curb,
+        JoinTarget::Building,
+        JoinTarget::Structure,
+        JoinTarget::Any,
+    ];
 
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             JoinTarget::Ground => "ground",
             JoinTarget::Terrain => "terrain",
             JoinTarget::Road => "road",
+            JoinTarget::Sidewalk => "sidewalk",
+            JoinTarget::Curb => "curb",
+            JoinTarget::Building => "building",
+            JoinTarget::Structure => "structure",
+            JoinTarget::Any => "any",
+            JoinTarget::Id(id) => id,
         }
     }
 
+    /// A kind by its name, or an ID, which has a `/` in it.
     pub fn parse(value: &str) -> Option<JoinTarget> {
-        JoinTarget::ALL
+        let kind = JoinTarget::KINDS
             .into_iter()
-            .find(|target| target.as_str() == value)
+            .find(|target| target.as_str() == value);
+        // The land's own mesh is an ID with no `/`, and is a kind all the same.
+        kind.or_else(|| value.contains('/').then(|| JoinTarget::Id(value.into())))
     }
 
-    /// Whether a surface of `class` is one of these.
-    pub fn takes(self, class: SemanticClass) -> bool {
-        let road = matches!(
-            class,
-            SemanticClass::Road
-                | SemanticClass::Sidewalk
-                | SemanticClass::Curb
-                | SemanticClass::Gutter
-        );
+    /// The other asset it is, and the name of the attachment of it, when it is one.
+    pub fn asset(&self) -> Option<(&str, Option<&str>)> {
+        let JoinTarget::Id(id) = self else {
+            return None;
+        };
+        id.starts_with("asset/").then(|| match id.rsplit_once('#') {
+            Some((asset, name)) => (asset, Some(name)),
+            None => (id.as_str(), None),
+        })
+    }
+
+    /// Whether a surface of `class` is one of these. Every class is for an ID, which
+    /// something else has to be held against.
+    pub fn takes(&self, class: SemanticClass) -> bool {
+        use SemanticClass::*;
+        let road = matches!(class, Road | Sidewalk | Curb | Gutter);
         match self {
-            JoinTarget::Ground => road || class == SemanticClass::Terrain,
-            JoinTarget::Terrain => class == SemanticClass::Terrain,
+            JoinTarget::Ground => road || class == Terrain,
+            JoinTarget::Terrain => class == Terrain,
             JoinTarget::Road => road,
+            JoinTarget::Sidewalk => class == Sidewalk,
+            JoinTarget::Curb => class == Curb,
+            JoinTarget::Building => class == Building,
+            JoinTarget::Structure => matches!(class, Structure | Wall | Fence | GuardRail),
+            JoinTarget::Any | JoinTarget::Id(_) => class != RoadMarking,
         }
     }
 }
 
-/// How an asset is joined to the ground: what `roadgen-carla`'s `integration` does.
+/// How an asset is joined to what is round it, at one place: what `roadgen-carla`'s
+/// `integration` does.
 ///
 /// None of it moves a road or the land, or anything else the IR states. What is made
 /// is a mesh of the join's own, and with `cut` a hole in the drawn ground under it.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Attachment {
+    /// What the place is called, for another asset to be joined to and for whoever
+    /// reads how the join came out.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub name: Option<String>,
     pub mode: JoinMode,
     pub target: JoinTarget,
+    /// Which way what it is joined to is, along the asset's own axes. `None` is
+    /// straight down on the map, whichever way the asset is turned. "Ground", "up" and
+    /// "under" are then said of that direction: a sign on a wall lies on its side on
+    /// it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub toward: Option<[f64; 3]>,
     /// The point of the asset, in its own frame, that belongs on the ground. `None`
     /// is the middle of its foot.
     pub anchor: Option<Point3>,
     /// The outline of what touches the ground, in the asset's own plan. Empty is the
-    /// hull of the asset's lowest part.
+    /// hull of the asset's lowest part. With `toward`, in the plane across it: the
+    /// first axis level and the second as near up as it can be.
     pub outline: Vec<[f64; 2]>,
-    /// How far past the outline a foundation reaches, or an apron runs, metres.
+    /// How far past the outline a foundation reaches or an apron runs, and how far an
+    /// open edge is carried to fill a gap or to be stitched, metres.
     pub width: f64,
     /// How far into the ground an extended foot or a foundation goes, metres.
     pub depth: f64,
@@ -377,12 +480,14 @@ pub struct Attachment {
 impl Attachment {
     pub fn new(mode: JoinMode) -> Attachment {
         Attachment {
+            name: None,
             mode,
             target: JoinTarget::Ground,
+            toward: None,
             anchor: None,
             outline: Vec::new(),
             width: match mode {
-                JoinMode::Blend => 1.0,
+                JoinMode::Blend | JoinMode::Fill | JoinMode::Stitch => 1.0,
                 JoinMode::Foundation => 0.1,
                 _ => 0.0,
             },
@@ -412,7 +517,34 @@ impl Attachment {
         if self.mode == JoinMode::Blend && self.width <= 0.0 {
             return Some("it is blended into the ground over no width".into());
         }
-        None
+        if let Some(toward) = self.toward {
+            let long = toward.iter().map(|m| m * m).sum::<f64>();
+            if !long.is_finite() || long < 1e-12 {
+                return Some("its attachment is toward no direction".into());
+            }
+            if self.cut {
+                return Some("its attachment is not to the ground, which alone is cut".into());
+            }
+        }
+        if self
+            .name
+            .as_deref()
+            .is_some_and(|name| name.is_empty() || name.contains('#'))
+        {
+            return Some("its attachment's name is empty or has a # in it".into());
+        }
+        let to_a_name = matches!(self.target.asset(), Some((_, Some(_))));
+        match self.mode {
+            JoinMode::Transition if !to_a_name => {
+                Some("a transition is to a named attachment, `asset/…#name`".into())
+            }
+            JoinMode::Snap | JoinMode::Transition | JoinMode::Mark => None,
+            mode if to_a_name => Some(format!(
+                "it is joined by {} to a named place, which is a point and no surface",
+                mode.as_str()
+            )),
+            _ => None,
+        }
     }
 }
 
@@ -592,11 +724,80 @@ impl Map {
     }
 }
 
+impl Asset {
+    /// Whether it stands where it was put, whatever names its places have.
+    pub fn is_joined_to_nothing(&self) -> bool {
+        self.attachments
+            .iter()
+            .all(|held| held.mode == JoinMode::Mark)
+    }
+}
+
+/// Which assets are joined to which.
+#[derive(Debug, Clone)]
+pub struct Rests<'a> {
+    map: &'a Map,
+    /// The asset drawn in place of each element that one is drawn in place of.
+    instead: HashMap<&'a str, &'a AssetId>,
+}
+
+impl<'a> Rests<'a> {
+    pub fn new(map: &'a Map) -> Rests<'a> {
+        let mut instead = HashMap::new();
+        for asset in map.assets.iter() {
+            if asset.mode == AssetMode::Replace && asset.component.is_none() {
+                for element in asset.elements.iter().filter_map(IrRef::as_str) {
+                    instead.entry(element).or_insert(&asset.id);
+                }
+            }
+        }
+        Rests { map, instead }
+    }
+
+    /// The asset a target is: the one it names, there or not, or the one that is drawn in
+    /// place of the element it names; and the attachment of it that is meant, if one is.
+    pub fn meant<'t>(&self, target: &'t JoinTarget) -> Option<(AssetId, Option<&'t str>)> {
+        if let Some((id, name)) = target.asset() {
+            return Some((AssetId::from_raw(id), name));
+        }
+        let JoinTarget::Id(id) = target else {
+            return None;
+        };
+        let instead = self.instead.get(id.as_str())?;
+        Some(((*instead).clone(), None))
+    }
+
+    /// The assets that have to stand before one does, because it is joined to them.
+    pub fn on(&self, asset: &Asset) -> Vec<AssetId> {
+        let targets = asset.attachments.iter().map(|held| &held.target);
+        targets
+            .filter_map(|target| Some(self.meant(target)?.0))
+            .collect()
+    }
+
+    /// Whether following what an asset is joined to comes back to it.
+    fn round(&self, asset: &Asset) -> bool {
+        let mut seen: Vec<AssetId> = Vec::new();
+        let mut next = self.on(asset);
+        while let Some(id) = next.pop() {
+            if id == asset.id {
+                return true;
+            }
+            if !seen.contains(&id) {
+                next.extend(self.map.assets.get(&id).iter().flat_map(|on| self.on(on)));
+                seen.push(id);
+            }
+        }
+        false
+    }
+}
+
 /// Everything wrong with the map's assets, evidence and marking styles, each as the
 /// element it is wrong of and what is wrong with it.
 pub(crate) fn problems(map: &Map) -> Vec<(String, String)> {
     let mut problems = Vec::new();
     let mut wrong = |of: String, detail: String| problems.push((of, detail));
+    let rests = Rests::new(map);
     for asset in map.assets.iter() {
         let id = asset.id.to_string();
         if asset.uri.trim().is_empty() {
@@ -611,8 +812,37 @@ pub(crate) fn problems(map: &Map) -> Vec<(String, String)> {
                 wrong(id.clone(), format!("{digest:?} is not a SHA-256 in hex"));
             }
         }
-        if let Some(problem) = asset.attachment.as_ref().and_then(Attachment::problem) {
+        for problem in asset.attachments.iter().filter_map(Attachment::problem) {
             wrong(id.clone(), problem);
+        }
+        let mut names: Vec<&str> = asset
+            .attachments
+            .iter()
+            .filter_map(|held| held.name.as_deref())
+            .collect();
+        names.sort_unstable();
+        if let Some(twice) = names.windows(2).find(|pair| pair[0] == pair[1]) {
+            wrong(
+                id.clone(),
+                format!("two of its attachments are {:?}", twice[0]),
+            );
+        }
+        let bent = |held: &&Attachment| held.mode == JoinMode::Drape;
+        let done = asset
+            .attachments
+            .iter()
+            .filter(|held| held.mode != JoinMode::Mark);
+        if done.clone().count() > 1 && done.clone().any(|held| bent(&held)) {
+            wrong(
+                id.clone(),
+                "it is bent to a surface, whole, and joined some other way as well".into(),
+            );
+        }
+        if rests.round(asset) {
+            wrong(
+                id.clone(),
+                "it is joined to an asset that is joined to it, by way of others or not".into(),
+            );
         }
         if let Some(part) = &asset.component {
             for element in &asset.elements {
@@ -713,7 +943,7 @@ mod tests {
             mode,
             component: None,
             collision: None,
-            attachment: None,
+            attachments: Vec::new(),
         }
     }
 

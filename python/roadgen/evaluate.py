@@ -258,7 +258,8 @@ def scene(of, contacts=None, gap=0.5, closed=1e-3):
     `seams`: the ground's open edges — road, pavement, kerb, land — that come within `gap`
     metres of other ground without being within `closed` of it: a crack. The outer edge of
     it all is near nothing, and is none.
-    `assets`: how each meets the ground, `Map.contacts`, and which float or are sunk."""
+    `assets`: how each meets the ground, `Map.contacts`, which float or are sunk, and as
+    `faults` all that is wrong with how they stand, `Map.inspect_joins`."""
     numpy = _numpy()
     surface = _surface(of)
     corners = surface.vertices[surface.triangles]
@@ -293,11 +294,20 @@ def scene(of, contacts=None, gap=0.5, closed=1e-3):
             "off_the_ground": sorted(
                 name
                 for name, held in contacts.items()
-                if held["gap"] is not None and abs(held["gap"]) > 0.05 and not held["joined"]
+                if not held["joined"] and _off(held) > 0.05
             ),
             "over_none": sorted(n for n, held in contacts.items() if held["gap"] is None),
         }
+        if hasattr(of, "inspect_joins"):
+            out["assets"]["faults"] = of.inspect_joins()
     return out
+
+
+def _off(contact):
+    """How far an asset is from what it stands on, once it is joined."""
+    left = [held["left"] for held in contact["anchors"] if held["mode"] != "mark"]
+    left = [far for far in left if far is not None] or [contact["gap"] or 0.0]
+    return max(map(abs, left))
 
 
 def _seams(surface, gap, closed):
