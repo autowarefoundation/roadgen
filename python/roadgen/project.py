@@ -41,7 +41,9 @@ from . import _roadgen
 from .appearance import Appearance, saved_files
 from .checkpoints import Checkpoint, Checkpoints
 from .environment import Environment
+from .renders import RenderCache
 from .scene import (
+    Numbers,
     SceneManager,
     ScenePatch,
     SceneState,
@@ -59,6 +61,7 @@ from .scene import (
 MAP = "map.roadgen.pb"
 CONSTRUCTION = "construction.json"
 BLEND = "scene.blend"
+IDS = "ids.json"
 SETTINGS = "project.json"
 
 
@@ -138,7 +141,9 @@ class Project:
 
     def __init__(self, directory, manager, cameras=()):
         self.directory = os.path.abspath(os.fspath(directory))
-        self.manager = manager
+        self._manager = None
+        if manager is not None:
+            self.manager = manager
         self.cameras = {}
         for camera in cameras:
             self.set_camera(camera)
@@ -152,6 +157,18 @@ class Project:
     def set_camera(self, camera):
         """Keeps a `Camera`, or a view `blender.bev_camera` made, by its name."""
         self.cameras[camera["name"] if isinstance(camera, dict) else camera.name] = camera
+
+    @property
+    def manager(self):
+        """The `SceneManager`. What it calls things in the masks is kept in the project."""
+        return self._manager
+
+    @manager.setter
+    def manager(self, manager):
+        kept = Numbers(self.path(IDS))
+        if not kept:
+            kept.take(manager.numbers.to_dict())
+        self._manager, manager.numbers = manager, kept
 
     @property
     def map(self):
@@ -501,7 +518,9 @@ class Project:
         manager.overlays = _with_files(manager.overlays, self._bring)
         sky = _with_files(manager.environment.to_dict(), self._bring)
         manager.environment = Environment.from_dict(sky)
-        return manager.whole()
+        state = manager.whole()
+        manager.numbers.save()
+        return state
 
     def _settings(self):
         """The scene's settings, with their files named from the folder."""
@@ -670,9 +689,10 @@ class Project:
         project's cameras need of it."""
         return self.manager.update(cameras=self.cameras.values())
 
-    def affected_cameras(self, patch):
-        """Those of the project's cameras whose picture the patch may have changed."""
-        return self.manager.affected_cameras(patch, self.cameras.values())
+    def affected_cameras(self, patch, mode="fast"):
+        """Those of the project's cameras whose picture the patch may have changed, by a
+        `mode` of `SceneManager.affected_cameras`."""
+        return self.manager.affected_cameras(patch, self.cameras.values(), mode=mode)
 
     def open_blender_session(self, worker=None, blender=None, log=None):
         """The project's scene in a Blender that stays open, with its cameras: a
@@ -683,7 +703,11 @@ class Project:
         Where there is a `scene.blend`, from `save(blend=True)`, it is gone on from that,
         changing what is different since. One that Blender cannot read, or that is of
         something else, is made anew. In a Blender that has somebody's work open, that
-        stays, and the scene comes beside it."""
+        stays, and the scene comes beside it.
+
+        Its pictures are kept in `cache/renders/`, and one that would be the same is not
+        made again: `session.cache` says how many bytes of them, or none if it is
+        `None`."""
         from . import blender as adapter
 
         if worker is None:
@@ -702,6 +726,7 @@ class Project:
             session = start(None)
         session.set_cameras(self.cameras.values())
         session.folder = self.path("renders", "session")
+        session.cache = RenderCache(self.path("cache", "renders"))
         self.session = session
         return session
 

@@ -31,6 +31,7 @@ two, and what an agent needs to go round the loop of *look, change, look again*.
 | `roadgen.environment` | the sky, the sun, the air | nothing |
 | `roadgen.scene` | the scene as data, and what is different in it | nothing (numpy for `arrays`) |
 | `roadgen.detail` | what of it is loaded, and how plain | nothing |
+| `roadgen.renders` | pictures that are not made twice | numpy |
 | `roadgen.blender` | that scene in Blender, and rendered | the `bpy` package, or a `blender` |
 | `roadgen.evaluate`, `roadgen.fitting` | numbers from observations, and back | numpy |
 | `roadgen.appearance` | photographs, laid on the scene | numpy, Pillow |
@@ -317,7 +318,8 @@ What can be counted on, in either:
 - A patch twice is a patch once. One that a later patch has overtaken is refused with
   `StalePatch`, though it be from the very revision the scene is at. When one was missed, the
   next brings the scene to where it leads, by comparing.
-- An object keeps its instance number, and has it again if it is removed and comes back.
+- An object keeps its instance number, and has it again if it is removed and comes back: see
+  [the numbers in the masks](#the-numbers-in-the-masks).
 - The `.blend`, whoever saves it, has the revision, the numbers and what every object is, and
   `blender.open_scene` or another session goes on from there without making it again.
 - A worker's Blender that stops is an error in the call it was in. The next call starts
@@ -464,9 +466,61 @@ graphics card, and `engine="eevee"` needs one.
 Blender is not needed to be in the same process: `blender.render(folder, cameras, out)`
 starts one for a scene that was written with `state.write(folder)`.
 
-`affected_cameras` leaves out a camera only if what changed, and its shadow, is wholly
-outside what it sees, before and after. Light that bounces off it is not looked at, so render
-everything for a last comparison.
+### The numbers in the masks
+
+`manager.numbers` has a number for every object and every IR element there ever was. A project
+keeps it in `ids.json`, with each object's class and elements, whenever it is saved or rendered.
+So a mask of last week, of another process, or of a scene that was drawn anew can be compared
+with today's: what is new gets a number nobody had, what is gone keeps its own, and restoring a
+checkpoint changes none. The classes have the same numbers everywhere, `semantic_classes()`.
+
+A pixel whose element is not known is 0, never a guess. Two processes that add things to one
+project at the same time may give one number to two of them; let one do it, and save.
+
+### Not rendering what is the same
+
+A session of a project keeps its pictures in `cache/renders/`; to any other, give one:
+
+```python
+from roadgen.renders import RenderCache
+
+scene.cache = RenderCache("cache/renders", size=4e9)
+scene.render("a/", mode="fast")          # while something is being fitted
+scene.render("b/", mode="conservative")  # to compare with what there was
+scene.render("c/")                       # all of it: for a last comparison
+```
+
+A picture is known by the revision of the scene, the environment, what a `Detail` asks for, the
+camera with its pose and size, the engine, every setting, the pass, and the versions of Blender
+and of the code that draws. The same again is taken from the cache, in every mode and by any process, with its
+instance and element numbers made those of the scene that takes it.
+
+After a change, `mode` says what else is not made again:
+
+| `mode` | Kept | Made |
+| --- | --- | --- |
+| `full` | nothing | every picture that is not of this very scene |
+| `conservative` | what light from the change does not get to: it is well outside the view and its shadow is, and nothing in view mirrors | the others, wholly |
+| `fast` | what does not have the change or its shadow in view | of the others, the part of the picture where the change is |
+
+`renders.json` says of each pass how it was had — `drawn`, `cached`, `kept` or `patched` — and
+which `revision` it was rendered from. Only the first two are what rendering would give. In the
+others the masks and depths are right and the light is as good as: a kept picture differs from a
+new one in a pixel here and there, and a patched one has none of the light that the change sends
+beyond its own part. A patched one is not put into the cache, and what is changed next is held
+against the last that was whole.
+
+`affected_cameras(patch, …, mode=…)` says it without rendering. It goes by boxes: that something
+hides the change is not looked for, nor how smooth the surfaces of a model file are, since only
+materials that roadgen knows of say so. Nothing is kept from, or for, a scene that may be another than was drawn: one with something in
+it that is not roadgen's, one that is or was open in a Blender with a window, or one from a
+`.blend` that another version drew. `session.resync()` draws it anew, and then it is. What a
+script of yours does to roadgen's objects behind its back is not noticed: render with
+`cache=False`.
+
+With a camera at each of 16 crossroads, 200 assets and one of them moved (four cores, five
+passes at 320 by 200), `fast` keeps 12 views and takes 5 s, `conservative` keeps 9 and takes
+10 s, and the same again, in any mode, takes 0.03 s.
 
 ## Fitting, and saying how good it is
 
