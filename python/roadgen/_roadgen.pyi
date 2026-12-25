@@ -963,6 +963,16 @@ def read_opendrive(
     meet or do not exist. The map is validated to the file's precision (a
     centimetre), not the millimetre a generated map is held to."""
 
+def read_lanelet2(
+    path: str, sampling: float = 2.0, handedness: Optional[str] = None
+) -> Map:
+    """The Autoware Lanelet2 file at `path`, read as a map that exports like any other
+    and cannot be added to. The file has no roads, so they and the junctions are worked
+    out from which lanelets share a bound and which follow one another. `handedness`
+    is `"right"` or `"left"`, for a map with no two-way road to read it off. Traffic
+    lights, stop lines and crosswalks are not read yet; `Map.read_warnings()` says what
+    was left out or moved."""
+
 def read_proto(path: str) -> Map:
     """The IR document at `path`, as written by `Map.export_proto` or by any other
     program to the same schema, read as a map that exports like any other and

@@ -57,6 +57,7 @@ use roadgen_core::validation::ValidatedMap;
 
 mod error;
 mod grid;
+pub mod read;
 mod tags;
 
 pub use error::ExportError;

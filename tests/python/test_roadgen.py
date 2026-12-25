@@ -1572,6 +1572,22 @@ def test_an_opendrive_file_reads_back_as_the_map_that_wrote_it(joined, tmp_path)
     assert (tmp_path / "map.osm").stat().st_size > 0
 
 
+def test_a_lanelet2_file_is_read_as_a_map(tmp_path):
+    m = roadgen.Map(origin=(35.6, 139.7, 0.0))
+    first = m.add_road(start=(0.0, 0.0, 0.0), end=(50.0, 0.0, 0.0), lanes=two_way())
+    second = m.add_road(start=(50.0, 0.0, 0.0), end=(90.0, 0.0, 0.0), lanes=two_way())
+    m.connect(first, second)
+    m.export_lanelet2(tmp_path / "map.osm")
+    back = roadgen.read_lanelet2(str(tmp_path / "map.osm"), handedness="right")
+    back.export_opendrive(tmp_path / "map.xodr")
+    again = roadgen.read_opendrive(str(tmp_path / "map.xodr"))
+    assert len(again.road_ids()) == len(back.road_ids()) == 2
+    with pytest.raises(ValueError, match="read from a file"):
+        back.add_junction()
+    with pytest.raises(ValueError, match="handedness"):
+        roadgen.read_lanelet2(str(tmp_path / "map.osm"), handedness="both")
+
+
 def test_a_map_read_from_a_file_cannot_be_added_to(joined, tmp_path):
     joined.export_opendrive(tmp_path / "map.xodr")
     back = roadgen.read_opendrive(str(tmp_path / "map.xodr"))
