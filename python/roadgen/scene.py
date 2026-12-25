@@ -34,6 +34,7 @@ import uuid
 
 __all__ = [
     "OPERATIONS",
+    "Numbers",
     "SKY_CLASS",
     "DependencyGraph",
     "SceneManager",
@@ -350,6 +351,79 @@ def _with_files(value, change, key=None):
     return value
 
 
+def picture_file(camera, kind):
+    """What a session's `render` calls the file of a camera's pass."""
+    ending = "png" if kind in ("rgb", "semantic") else "npy"
+    return "%s_%s.%s" % (camera["name"], kind, ending)
+
+
+class Numbers:
+    """The number that every object, and every element of the map, has in the masks: the
+    same as long as there is a table of them, whatever is made, moved, unloaded or removed
+    meanwhile. What is gone keeps its own, and comes back to it.
+
+    `objects` has of each object ID its `number`, its `class` and its `elements`, as they
+    were when it was last there; `elements` the number of each element ID. Both count from
+    one, and nothing has zero. The numbers of the classes are the same in every scene:
+    `roadgen.semantic_classes`. `path` is the file they are kept in, by `save`."""
+
+    def __init__(self, path=None):
+        self.path, self.objects, self.elements = path, {}, {}
+        self._given = self._saved = None
+        if path is not None and os.path.exists(path):
+            told = _read_json(path)
+            if told.get("format") != "roadgen-ids" or told.get("version") != 1:
+                raise ValueError("%s is no table of IDs this version of roadgen reads" % path)
+            self.take(told)
+            self._saved = self.to_dict()
+
+    def __bool__(self):
+        return bool(self.objects)
+
+    def give(self, state):
+        """Gives a number to all in a `SceneState` that has none yet."""
+        if state is self._given:
+            return
+        for name, entry in state.objects.items():
+            held = self.objects.get(name)
+            number = len(self.objects) + 1 if held is None else held["number"]
+            if held is None or held["elements"] != entry["elements"]:
+                for element in entry["elements"]:
+                    self.elements.setdefault(element, len(self.elements) + 1)
+            if held is None or (held["class"], held["elements"]) != (
+                entry["class"],
+                entry["elements"],
+            ):
+                self.objects[name] = {
+                    "number": number,
+                    "class": entry["class"],
+                    "elements": entry["elements"],
+                }
+        self._given = state
+
+    def take(self, told):
+        """Has the numbers of another table, in place of any there are."""
+        self.objects.update(told["objects"])
+        self.elements.update(told["elements"])
+
+    def to_dict(self, names=None):
+        """The table, or what of it is of the objects `names`."""
+        objects = dict(self.objects) if names is None else {n: self.objects[n] for n in names}
+        elements = dict(self.elements)
+        if names is not None:
+            of = {element for held in objects.values() for element in held["elements"]}
+            elements = {element: self.elements[element] for element in of}
+        return {"format": "roadgen-ids", "version": 1, "objects": objects, "elements": elements}
+
+    def save(self):
+        """Writes the table to its file, if it has one and is not as it was."""
+        told = self.to_dict()
+        if self.path is not None and told != self._saved:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            _write_json(self.path, told)
+            self._saved = told
+
+
 class ScenePatch:
     """What takes the scene from one state to another: `operations`, each a dict with its
     `op`, one of `OPERATIONS`, the `id` of the object it is on — or of the material, when
@@ -367,6 +441,7 @@ class ScenePatch:
         self.before, self.after = before, after
         self.operations, self.state = operations, state
         self.was, self.order = was, order
+        self._reaches = None
 
     def __bool__(self):
         return bool(self.operations)
@@ -412,6 +487,48 @@ class ScenePatch:
             **parts,
             "document": rest,
         }
+
+    def _reach(self, before):
+        """What `reached` asks of every camera: the boxes of what is changed, as it was and
+        as it is; how far the shadows go; how far down; whether any of it gives light; and
+        the boxes of what mirrors."""
+        from .environment import Environment
+
+        if self._reaches is not None and self._reaches[0] is before:
+            return self._reaches[1]
+        kinds, touched = {}, set()
+        for held in self.operations:
+            kinds.setdefault(held["id"], set()).add(held["op"])
+            if held.get("on") == "material":
+                touched.add(held["id"])
+        boxes, mirrors, lit = [], [], False
+        for state in (before, self.state):
+            if state is None:
+                continue
+            looks = state.document["materials"]
+            lights = {key for key, look in looks.items() if _gives_light(look)}
+            clear = {key for key, look in looks.items() if _mirrors(look)}
+            for name, entry in state.objects.items():
+                worn = _keys(entry)
+                changed = name in kinds or not touched.isdisjoint(worn)
+                lit = lit or (changed and not lights.isdisjoint(worn))
+                if not clear.isdisjoint(worn):
+                    mirrors.append(entry["bounds"])
+                if changed and not self._reshaped(kinds.get(name), before, name):
+                    boxes.append(entry["bounds"])
+        for name, held in kinds.items():
+            if self._reshaped(held, before, name):
+                boxes += _differing(name, before, self.state)
+        lows = (entry["bounds"][0][2] for entry in self.state.objects.values())
+        shadow = _shadow(Environment.from_dict(self.state.environment))
+        self._reaches = before, (boxes, shadow, min(lows, default=0.0), lit, mirrors)
+        return self._reaches[1]
+
+    def _reshaped(self, kinds, before, name):
+        """Whether an object is what it was but for some of its triangles."""
+        states = before, self.state
+        there = all(state is not None and name in state.objects for state in states)
+        return there and kinds == {"UPDATE_MESH"}
 
     def __repr__(self):
         held = ", ".join("%s=%d" % item for item in self.counts().items())
@@ -579,6 +696,8 @@ class SceneManager:
         self.looks = {}
         self.overlays = {}
         self.detail, self._eyes = detail, []
+        # What everything is called in the masks.
+        self.numbers = Numbers()
         self.levels = Levels(self)
         self.state = None
         # Whose its patches are, and how many there have been.
@@ -817,6 +936,7 @@ class SceneManager:
             self._seen, self._read = (None, None), {}
             state = self._look(last)
             self._seen = told, state
+            self.numbers.give(state)
         return state
 
     def _look(self, last):
@@ -1142,50 +1262,86 @@ class SceneManager:
             self.update()
         return DependencyGraph(self.state)
 
-    def affected_cameras(self, patch, cameras, before=None):
+    def affected_cameras(self, patch, cameras, before=None, mode="fast"):
         """Those of `cameras`, `roadgen.frames.Camera`s or `blender.bev_camera`s, whose
-        picture `patch` may have changed: with anything it changed in the view, or the
-        shadow of it, as it is or as it was in `before`, which is the state the patch was
-        made from unless another is given. The sky shows everywhere, and is all of them.
+        picture `patch` may have changed, as it is or as it was in `before`, which is the
+        state the patch was made from unless another is given. The sky shows everywhere,
+        and is all of them.
 
-        Light that reaches the view by way of something that is not in it is not looked
-        for: a white wall behind the camera makes a road a little lighter, and this does
-        not say so."""
+        `mode` is `fast`, for those that have anything it changed in the view, or the
+        shadow of it; `conservative`, for those too that light may reach from it by way of
+        something else, or that have in view what mirrors; or `full`, for all of them.
+        That something hides the change is not looked for, in any."""
         if not patch:
             return []
-        if before is None:
-            before = patch.was
-        if any(held["op"] == "UPDATE_ENVIRONMENT" for held in patch.operations):
-            return list(cameras)
-        touched = {held["id"] for held in patch.operations if held.get("on") == "material"}
-        names = {held["id"] for held in patch.operations} - touched
-        for name, entry in patch.state.objects.items():
-            if touched.intersection(_keys(entry)):
-                names.add(name)
-        boxes = []
-        for state in (before, patch.state):
-            if state is not None:
-                boxes += [state.objects[n]["bounds"] for n in names if n in state.objects]
-        if before is None and any(held["op"] != "CREATE_OBJECT" for held in patch.operations):
-            # Where it was is not known, and it may have been in the view.
-            return list(cameras)
-        floor = min((entry["bounds"][0][2] for entry in patch.state.objects.values()), default=0.0)
-        shadow = _shadow(self.environment)
-        out = []
-        for camera in cameras:
-            planes = _planes(camera)
-            for box in boxes:
-                corners = _corners(box)
-                if shadow is not None:
-                    fall = max(0.0, box[1][2] - floor)
-                    corners += [
-                        (x + shadow[0] * fall, y + shadow[1] * fall, z - fall)
-                        for x, y, z in corners
-                    ]
-                if _in_view(planes, corners):
-                    out.append(camera)
-                    break
-        return out
+        return [c for c in cameras if reached(patch, c, mode, before) is not None]
+
+
+# What is reached when it may be anything in the picture.
+EVERYWHERE = "everywhere"
+
+# How far light goes from what was changed, by way of something else, and still shows: so
+# many metres, and so many times as far as the thing is across.
+_BOUNCE = (20.0, 2.0)
+# What is less rough than this, or more metallic, shows what is somewhere else.
+_MIRROR = (0.2, 0.5)
+# How much more of the picture is made again than what was changed: a filter's width.
+_EDGE = 4
+
+
+def check_mode(mode):
+    if mode not in ("full", "conservative", "fast"):
+        raise ValueError("mode is full, conservative or fast, not %r" % mode)
+
+
+def reached(patch, camera, mode="fast", before=None):
+    """How much of a camera's picture a patch may have changed: `None` for nothing of it,
+    `EVERYWHERE`, or in the mode `fast` the pixels from and to which, `(left, top, right,
+    bottom)`. The arguments are `SceneManager.affected_cameras`'s."""
+    check_mode(mode)
+    before = patch.was if before is None else before
+    if not patch:
+        return None
+    if mode == "full" or any(held["op"] == "UPDATE_ENVIRONMENT" for held in patch.operations):
+        return EVERYWHERE
+    if before is None and any(held["op"] != "CREATE_OBJECT" for held in patch.operations):
+        # Where it was is not known, and it may have been in the view.
+        return EVERYWHERE
+    boxes, shadow, floor, lit, mirrors = patch._reach(before)
+    planes, wide = _planes(camera), mode == "conservative"
+    seen = []
+    for low, high in boxes:
+        if wide:
+            by = _BOUNCE[0] + _BOUNCE[1] * math.dist(low, high)
+            low, high = [v - by for v in low], [v + by for v in high]
+        corners = _corners((low, high))
+        if shadow is not None:
+            fall = max(0.0, high[2] - floor)
+            corners += [
+                (x + shadow[0] * fall, y + shadow[1] * fall, z - fall) for x, y, z in corners
+            ]
+        if _in_view(planes, corners):
+            seen.append(corners)
+    if wide:
+        seen = seen or lit or any(_in_view(planes, _corners(box)) for box in mirrors)
+        return EVERYWHERE if seen else None
+    return _window(camera, seen) if seen else None
+
+
+def _window(camera, seen):
+    """The pixels that things with those corners take up, or `EVERYWHERE` if that is most
+    of them, or cannot be said since one is beside the camera."""
+    view, near, _, pixel, (width, height) = _view(camera)
+    points = [view(corner) for corners in seen for corner in corners]
+    if any(z <= near for _, _, z in points):
+        return EVERYWHERE
+    across, down = zip(*(pixel(*point) for point in points))
+    left, top = (max(0, math.floor(min(held) + 0.5) - _EDGE) for held in (across, down))
+    right = min(width, math.ceil(max(across) + 0.5) + _EDGE)
+    bottom = min(height, math.ceil(max(down) + 0.5) + _EDGE)
+    if (right - left) * (bottom - top) > 0.7 * width * height:
+        return EVERYWHERE
+    return left, top, right, bottom
 
 
 def _linear(values):
@@ -1219,6 +1375,43 @@ def _touches(bounds, region):
     low, high = bounds
     west, south, east, north = region
     return low[0] <= east and high[0] >= west and low[1] <= north and high[1] >= south
+
+
+def _differing(name, before, after):
+    """The box of the triangles that an object has in only one of two states: a lawn that
+    is cut for a house is what it was farther off."""
+    import numpy
+
+    try:
+        was, now = before.arrays(name), after.arrays(name)
+    except (FileNotFoundError, KeyError):
+        # It was taken up without its meshes, or was of a folder that has been written since.
+        return [state.objects[name]["bounds"] for state in (before, after)]
+    rows = []
+    for held in (was, now):
+        corners = held["triangles"].ravel()
+        count = len(held["triangles"])
+        parts = [held[name][corners] for name in ("vertices", "normals", "uvs")]
+        parts += [held[name] for name in ("materials", "elements")]
+        parts = [numpy.ascontiguousarray(part).reshape(count, -1).view("u1") for part in parts]
+        row = numpy.ascontiguousarray(numpy.hstack(parts))
+        rows.append(row.view("V%d" % row.shape[1]).ravel())
+    alone = [
+        held["vertices"][held["triangles"][~numpy.isin(row, other)]].reshape(-1, 3)
+        for held, row, other in ((was, *rows), (now, *rows[::-1]))
+    ]
+    points = numpy.concatenate(alone)
+    return [[points.min(0).tolist(), points.max(0).tolist()]] if len(points) else []
+
+
+def _gives_light(look):
+    return "emission" in look["images"] or any(look.get("emission") or ())
+
+
+def _mirrors(look):
+    if "metallic" in look["images"] or look.get("metallic", 0.0) > _MIRROR[1]:
+        return True
+    return "roughness" not in look["images"] and look.get("roughness", 1.0) < _MIRROR[0]
 
 
 def _corners(box):
@@ -1283,46 +1476,56 @@ def _camera(held):
     return held if "metres_per_pixel" in held else Camera.from_dict(held)
 
 
-def _planes(camera):
-    """The camera's near plane, its far one and its four sides, each as a function that
-    is negative outside."""
+def _view(camera):
+    """How a camera sees: a function that has a point of the map as the camera does, x
+    right, y down and z ahead; how near and how far it sees; one that has the pixel of such
+    a point, whose middle is at whole numbers; and how many pixels there are."""
     from .frames import Transform
 
     if isinstance(camera, dict):
         camera = _camera(camera)
-    flat = isinstance(camera, dict)
-    if flat:
+    if isinstance(camera, dict):
         pose = Transform(camera["position"], camera["orientation"])
-        near, far = camera.get("near", 0.05), camera.get("far", 5000.0)
+        ends = camera.get("near", 0.05), camera.get("far", 5000.0)
+        pixels, size = (camera["width"], camera["height"]), camera["metres_per_pixel"]
+
+        def pixel(x, y, z):
+            return x / size + pixels[0] / 2.0 - 0.5, y / size + pixels[1] / 2.0 - 0.5
     else:
-        pose, near, far = camera.pose, camera.near, camera.far
+        pose, ends, pixels = camera.pose, (camera.near, camera.far), (camera.width, camera.height)
+
+        def pixel(x, y, z):
+            return camera.fx * x / z + camera.cx, camera.fy * y / z + camera.cy
+
     back = pose.inverse()
     rows, at = back.rotation(), back.position
 
-    def seen(point):
+    def view(point):
         return [sum(a * b for a, b in zip(row, point)) + o for row, o in zip(rows, at)]
 
+    return view, *ends, pixel, pixels
+
+
+def _planes(camera):
+    """The camera's near plane, its far one and its four sides, each as a function that
+    is negative outside."""
+    view, near, far, pixel, (width, height) = _view(camera)
+
     def of(function):
-        return lambda point: function(*seen(point))
+        return lambda point: function(*view(point))
+
+    # Where the middle and the edges of the picture are a metre ahead, and how far those
+    # are from there two metres ahead: nothing, with no perspective.
+    sides = []
+    for axis, last in ((0, width - 0.5), (1, height - 0.5)):
+        middle, step = pixel(0.0, 0.0, 1.0)[axis], pixel(1.0, 1.0, 1.0)[axis]
+        spread = pixel(1.0, 1.0, 2.0)[axis] != step
+        for edge, sign in ((-0.5, 1.0), (last, -1.0)):
+            at = (edge - middle) / (step - middle)
+            sides.append((axis, sign, at, spread))
+
+    def side(axis, sign, at, spread):
+        return of(lambda x, y, z: sign * ((x, y)[axis] - (at * z if spread else at)))
 
     ends = [of(lambda x, y, z: z - near), of(lambda x, y, z: far - z)]
-    if flat:
-        wide = camera["metres_per_pixel"] * camera["width"] / 2.0
-        high = camera["metres_per_pixel"] * camera["height"] / 2.0
-        return ends + [
-            of(lambda x, y, z: x + wide),
-            of(lambda x, y, z: wide - x),
-            of(lambda x, y, z: y + high),
-            of(lambda x, y, z: high - y),
-        ]
-    left = (-0.5 - camera.cx) / camera.fx
-    right = (camera.width - 0.5 - camera.cx) / camera.fx
-    top = (-0.5 - camera.cy) / camera.fy
-    bottom = (camera.height - 0.5 - camera.cy) / camera.fy
-
-    return ends + [
-        of(lambda x, y, z: x - left * z),
-        of(lambda x, y, z: right * z - x),
-        of(lambda x, y, z: y - top * z),
-        of(lambda x, y, z: bottom * z - y),
-    ]
+    return ends + [side(*held) for held in sides]

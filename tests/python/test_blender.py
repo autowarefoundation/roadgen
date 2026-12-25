@@ -139,7 +139,7 @@ def test_a_scene_has_what_its_cameras_need_and_all_of_it_when_asked(town, tmp_pa
     detail = Detail(reach=200.0, distances=(100, 200, 1e6), texture_size=16)
     scene = blender.import_map(town, clear=True, tile_size=50.0, detail=detail)
     whole = set(scene.state.objects)
-    numbers = dict(scene._numbers)
+    numbers = dict(scene.numbers.objects)
 
     def drawn():
         part = scene._parts("asset/far")[0]
@@ -168,7 +168,7 @@ def test_a_scene_has_what_its_cameras_need_and_all_of_it_when_asked(town, tmp_pa
     assert not [t for t in bpy.data.objects if t.get("roadgen_id") == "asset/far"]
     scene.set_camera("front", camera=view)
     scene.update()
-    assert scene._numbers["asset/far"] == numbers["asset/far"]
+    assert scene.numbers.objects["asset/far"] == numbers["asset/far"]
     # In a file it is what it was.
     scene.save(tmp_path / "town.blend")
     again = blender.open_scene(tmp_path / "town.blend", town)

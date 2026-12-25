@@ -28,6 +28,7 @@ from roadgen import blender
 from roadgen.environment import Environment
 from roadgen.frames import Camera, Transform
 from roadgen.modeling import Model
+from roadgen.renders import RenderCache
 from roadgen.scene import SceneManager
 
 BLOCK = 250.0
@@ -191,7 +192,9 @@ def measure(blocks, assets, tile, render, drawn):
         ),
     )
     before = m.snapshot()
-    edit("another road", lambda: m.add_road(lanes(), start=(40, 60, 6), end=(90, 95, 6), name="new"))
+    edit(
+        "another road", lambda: m.add_road(lanes(), start=(40, 60, 6), end=(90, 95, 6), name="new")
+    )
     edit("back again", lambda: m.restore(before))
     edit("a hill", lambda: m.add_hill([(100, 125, 0), (150, 125, 0)], 60.0, 4.0))
     out["peak_memory_mb"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
@@ -201,6 +204,27 @@ def measure(blocks, assets, tile, render, drawn):
             start = clock()
             scene.render(os.path.join(root, "out"), [camera], passes=passes)
             out["render_%s_s" % name] = clock() - start
+        # A camera at every crossroads, each looking down another street, and one asset
+        # moved: what of it is not made again.
+        eyes = []
+        for number in range(blocks * blocks):
+            x, y = (BLOCK * at for at in divmod(number, blocks))
+            along, up = ((40, 0), (0, 40), (-40, 0), (0, -40))[number % 4]
+            pose = Transform.looking_at((x, y, 11), (x + along, y + up, 9))
+            eyes.append(Camera("c%d" % number, 320, 200, 210, pose=pose))
+        scene.set_environment(Environment.preset("clear"))
+        scene.cache = RenderCache(os.path.join(root, "renders"))
+        scene.render(os.path.join(root, "out"), eyes)
+        m.update_asset(middle, position=(at[0], at[1] + 0.5, at[2]))
+        scene.update()
+        out["again"] = {}
+        for mode in ("fast", "conservative", "full", "full"):
+            scene.cache.hits = scene.cache.misses = 0
+            start = clock()
+            scene.render(os.path.join(root, "out"), eyes, mode=mode)
+            seconds, name = clock() - start, mode if mode not in out["again"] else "the same"
+            share = scene.cache.hits / (scene.cache.hits + scene.cache.misses)
+            out["again"][name] = {"seconds": seconds, "hit_rate": share}
     scene.close()
     return out
 
