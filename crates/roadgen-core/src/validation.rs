@@ -17,6 +17,7 @@ use crate::error::{ValidationError, ValidationIssue};
 use crate::geometry::Point3;
 use crate::id::RoadId;
 use crate::map::{Lane, Map, Projection, Road};
+use crate::scene::SceneSettings;
 use crate::semantics::{LaneType, MapObjectKind};
 use crate::topology::{Direction, LaneConnection, LaneEnd, LaneEndpoint, RoadEnd, RoadLinkTarget};
 
@@ -134,6 +135,7 @@ impl UnvalidatedMap {
         check_surface_features(&self.0, &mut issues);
         check_sites(&self.0, &mut issues);
         issues.extend(asset_issues(&self.0));
+        issues.extend(scene_issues(&self.0.scene));
         crate::structure::check(
             &self.0,
             config.position_tolerance.max(1e-2),
@@ -194,6 +196,17 @@ impl ValidatedMap {
         (map.assets, map.evidence, map.marking_styles) = before;
         Err(ValidationError { issues })
     }
+
+    /// Has the map drawn another way, checking that and nothing else. The map is as it was
+    /// when it is refused.
+    pub fn draw(&mut self, scene: SceneSettings) -> Result<(), ValidationError> {
+        let issues = scene_issues(&scene);
+        if issues.is_empty() {
+            self.0.scene = scene;
+            return Ok(());
+        }
+        Err(ValidationError { issues })
+    }
 }
 
 impl Deref for ValidatedMap {
@@ -201,6 +214,16 @@ impl Deref for ValidatedMap {
     fn deref(&self) -> &Map {
         &self.0
     }
+}
+
+fn scene_issues(scene: &SceneSettings) -> Vec<ValidationIssue> {
+    let problems = scene.surface.problems().into_iter();
+    problems
+        .map(|(name, detail)| ValidationIssue::ImplausibleFeature {
+            feature: format!("scene/{name}"),
+            detail,
+        })
+        .collect()
 }
 
 fn asset_issues(map: &Map) -> Vec<ValidationIssue> {

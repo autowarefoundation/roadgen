@@ -573,9 +573,7 @@ class Appearance:
         """The scene's meshes with its assets', and one `Surface` of them all."""
         manager = self.manager
         if self._scene is None or self._scene[0] != manager.map.revision:
-            meshes = manager.map.meshes(
-                buildings=manager.buildings, furniture=manager.furniture, assets=True
-            )
+            meshes = manager.map.meshes(assets=True)
             self._scene = manager.map.revision, meshes, Surface(meshes)
         return self._scene[1:]
 

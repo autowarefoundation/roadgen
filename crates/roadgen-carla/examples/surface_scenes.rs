@@ -382,12 +382,12 @@ fn mine(out: &str) -> Result<()> {
     };
     let mut map = builder.finish()?;
     generate(&mut map, &places)?;
+    // A coarser grid than the default, over a kilometre and more of ruts.
+    map.as_map_mut().scene.surface.relief_cell = 0.3;
     let map = map.validate()?;
     eprintln!("{} surface features", map.surface_features.len());
 
-    let mut config = PackageConfig::new("scene");
-    // A coarser grid than the default, over a kilometre and more of ruts.
-    config.surfaces.relief_cell = 0.3;
+    let config = PackageConfig::new("scene");
     let ramp_shots = [
         Shot {
             name: "mine_ramp",

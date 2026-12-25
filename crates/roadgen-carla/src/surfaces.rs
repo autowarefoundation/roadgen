@@ -69,6 +69,7 @@ use std::sync::{Arc, OnceLock};
 use roadgen_core::geometry::{Frame3, Point3, SamplingConfig, Vector3};
 use roadgen_core::id::RoadId;
 use roadgen_core::map::{Map, Road};
+pub use roadgen_core::scene::SurfaceConfig;
 use roadgen_core::semantics::{LaneType, MarkingColor, RoadMarking};
 use roadgen_core::surface::Relief;
 use roadgen_core::topology::LateralSide;
@@ -81,80 +82,14 @@ use crate::mesh::Mesh;
 use crate::tags::{mesh_name, Role};
 use crate::terrain::{Land, Patchwork, Section};
 
-/// How a road network is turned into a surface. Every distance is in metres.
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct SurfaceConfig {
-    /// How far a pavement stands above the road beside it. The face between them is
-    /// the kerb.
-    pub kerb_height: f64,
-    /// How much of the road surface at the foot of a kerb is gutter rather than
-    /// carriageway. Zero leaves the carriageway whole and writes no gutter mesh.
-    pub gutter_width: f64,
-    /// How wide a painted line is.
-    pub marking_width: f64,
-    /// How far above the road surface the paint sits, so that it does not fight the
-    /// surface for the same depth value.
-    pub marking_rise: f64,
-    /// A broken line's painted length, and then the gap after it.
-    pub dash_on: f64,
-    pub dash_off: f64,
-    /// How far out from a road's edge the land slopes down to the ground's height:
-    /// the verge. Zero puts the ground's own vertices right up against the road.
-    pub verge_width: f64,
-    /// How far past the road network the land is written, metres, at the roads'
-    /// own heights, for a lidar to reach and a vehicle to land on beyond the verge.
-    /// Zero writes no land past the verges; see [`crate::terrain`].
-    pub ground_extent: f64,
-    /// How far apart the land's vertices are past the verges.
-    pub ground_cell: f64,
-    /// Whether the ground's grid is at whole cells from the origin, rather than from the
-    /// corner of whatever is on the map: an edit that widens the map then moves none of
-    /// the ground that was there.
-    pub ground_fixed: bool,
-    /// How far apart the road surface's vertices are where a surface feature
-    /// displaces it, along the road and across it, at most: a feature finer than
-    /// this is sampled at its own resolution instead.
-    pub relief_cell: f64,
-    /// A zebra crossing's bar, across the road, and then the gap after it.
-    pub crosswalk_bar: f64,
-    pub crosswalk_gap: f64,
-    /// How deep a stop line is painted, along the road.
-    pub stop_line_depth: f64,
-}
-
-impl Default for SurfaceConfig {
-    fn default() -> Self {
-        SurfaceConfig {
-            kerb_height: 0.15,
-            gutter_width: 0.3,
-            marking_width: 0.15,
-            // A centimetre. Enough to win the depth test at any range a simulated
-            // camera looks from, little enough that a wheel does not climb it.
-            marking_rise: 0.01,
-            dash_on: 3.0,
-            dash_off: 6.0,
-            verge_width: 8.0,
-            // A long-range lidar sees about 200 m; a hundred and fifty of ground
-            // past the last road keeps every return it makes on something.
-            ground_extent: 150.0,
-            ground_cell: 10.0,
-            ground_fixed: false,
-            relief_cell: 0.1,
-            crosswalk_bar: crate::crosswalks::BAR,
-            crosswalk_gap: crate::crosswalks::GAP,
-            stop_line_depth: crate::crosswalks::STOP_LINE_DEPTH,
-        }
-    }
-}
-
 /// Every mesh a map's surface is made of, in the order they are written.
 ///
 /// `map_name` is the name every mesh's own name begins with, and it is the caller's
 /// job to have run it through [`crate::tags::sanitize`] first: an unsanitised name is
 /// renamed by Unreal on import, and a renamed mesh is one the classifier no longer
 /// agrees with this crate about.
-pub fn build(map: &Map, map_name: &str, config: &SurfaceConfig) -> Vec<Mesh> {
+#[cfg(test)]
+pub(crate) fn build(map: &Map, map_name: &str, config: &SurfaceConfig) -> Vec<Mesh> {
     let kept = crate::Kept::default();
     let (meshes, land) = build_with(map, map_name, config, None, &mut Paving::default(), &kept);
     let mut meshes: Vec<Mesh> = meshes
@@ -1791,6 +1726,9 @@ fn dashes(
 /// and tiles laid flat read as a mistake.
 pub fn buildings(map: &Map, map_name: &str, ordinals: &mut Ordinals) -> Vec<Mesh> {
     let mut meshes = Vec::new();
+    if !map.scene.buildings {
+        return meshes;
+    }
     let replaced = map.replaced();
     for building in map.buildings.iter() {
         let mut mesh = Mesh::new(

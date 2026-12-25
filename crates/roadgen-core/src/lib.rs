@@ -66,6 +66,7 @@ pub mod id;
 pub mod land_cover;
 pub mod layout;
 pub mod map;
+pub mod scene;
 pub mod semantics;
 mod serial;
 pub mod site;
@@ -99,6 +100,7 @@ pub use map::{
     CrossSection, EdgeKind, Lane, Map, MapMetadata, Projection, Road, Route, SectionEdge,
     TrafficHandedness,
 };
+pub use scene::{SceneSettings, SurfaceConfig};
 pub use semantics::{
     BoundaryMarking, FormOfWay, LaneType, LightArrow, LightBulb, LightColor, LightHead, MapObject,
     MapObjectKind, MarkingColor, ObjectGeometry, PavedSurface, Pavement, PavementProfile,

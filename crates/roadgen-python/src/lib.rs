@@ -6,6 +6,7 @@
 //! happens in Rust. The Python objects that look like data — `Road`, `Junction`,
 //! `LaneRef` — carry identifiers, not state.
 
+use std::fmt::Display;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -22,6 +23,7 @@ use roadgen_core::id::{
     TinSurfaceId,
 };
 use roadgen_core::map::{MapMetadata, Projection, TrafficHandedness};
+use roadgen_core::scene::SceneSettings;
 use roadgen_core::semantics::{
     BoundaryMarking, LaneType, MapObjectKind, MarkingColor, ObjectGeometry, RoadMarking, RoadType,
 };
@@ -582,8 +584,8 @@ pub struct PyMap {
     /// What generating the places onto the map last came to: where a rule could
     /// not be kept, or only just.
     notes: Vec<String>,
-    /// How the roads' surface is built, for every export that builds one.
-    surface: roadgen_carla::SurfaceConfig,
+    /// How the map is drawn, which it has in it once it is built.
+    drawing: SceneSettings,
     /// Where the files of the map's assets are kept.
     asset_root: PathBuf,
     /// The 3D scene generated from the map as it is, if it was asked for.
@@ -621,11 +623,14 @@ impl PyMap {
         notes: Vec<String>,
         trace: roadgen_core::trace::Trace,
     ) -> Self {
-        PyMap::of(Source::Read {
-            map: Arc::new(map),
-            notes,
-            trace: Arc::new(trace),
-        })
+        PyMap {
+            drawing: map.as_map().scene,
+            ..PyMap::of(Source::Read {
+                map: Arc::new(map),
+                notes,
+                trace: Arc::new(trace),
+            })
+        }
     }
 
     fn of(source: Source) -> PyMap {
@@ -637,7 +642,7 @@ impl PyMap {
             land: None,
             places: environment::Places::default(),
             notes: Vec::new(),
-            surface: roadgen_carla::SurfaceConfig::default(),
+            drawing: SceneSettings::default(),
             asset_root: PathBuf::new(),
             scene: None,
             shelf: roadgen_carla::Shelf::default(),
@@ -650,6 +655,37 @@ impl PyMap {
 
 const AS_READ: &str = "this map was read from a file and cannot be added to: roadgen generates \
                        maps and reads them, it does not edit them";
+
+/// Where the buildings go in a package, or nowhere.
+pub(crate) fn placement(word: &str) -> PyResult<Option<roadgen_carla::BuildingPlacement>> {
+    Ok(match word.to_ascii_lowercase().as_str() {
+        "in_map" | "map" | "in-map" => Some(roadgen_carla::BuildingPlacement::InMap),
+        "props" | "prop" => Some(roadgen_carla::BuildingPlacement::Props),
+        "omitted" | "none" | "off" => None,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "`{other}` is not a place to put buildings: `in_map` stands them in the level \
+                 and lets CARLA tag them Terrain, `props` has them tagged Buildings and \
+                 placed by the package's script, `omitted` leaves them out"
+            )))
+        }
+    })
+}
+
+/// Refuses to write a map otherwise than it is drawn: what is written then would not be what
+/// is in a scene of it.
+fn otherwise(setter: &str, name: &str, asked: impl Display, held: impl Display) -> PyErr {
+    PyValueError::new_err(format!(
+        "the map is drawn with {name}={held} and this asks for {asked}: how it is drawn is the \
+         map's own, the same for a scene and for every export. `{setter}({name}={asked})` \
+         changes it for all of them"
+    ))
+}
+
+pub(crate) fn drawn_otherwise(name: &str, asked: bool) -> PyErr {
+    let word = |held| if held { "True" } else { "False" };
+    otherwise("set_scene", name, word(asked), word(!asked))
+}
 
 /// A number no map in this process has had for its `revision`.
 fn next_revision() -> u64 {
@@ -1976,8 +2012,13 @@ impl PyMap {
     /// mesh's semantic class by matching its *name*, so this one string decides how
     /// the whole map segments. `carla_warnings()` says when it would decide wrongly.
     ///
+    /// The meshes are those of `meshes()`, triangle for triangle. How they are made is the
+    /// map's own (`set_surface`, `set_scene`) and not this call's: `kerb_height`,
+    /// `verge_width`, `ground_extent`, `furniture` and `buildings="omitted"` are refused when
+    /// they are not what the map is drawn with.
+    ///
     /// `buildings` is `"in_map"` (they stand in the level and CARLA tags them
-    /// Terrain), `"props"` (tagged Buildings, and not placed) or `"omitted"`. The
+    /// Terrain) or `"props"` (tagged Buildings, and placed by the package's script). The
     /// choice exists because CARLA's import pipeline will not do both; see
     /// `carla_warnings()`.
     ///
@@ -1985,11 +2026,11 @@ impl PyMap {
     /// which is what its documentation recommends and what its own maps do. Turn it
     /// off to see the Poly Haven textures the package ships.
     ///
-    /// `furniture` builds the traffic lights and signs — a pole on the pavement, a
-    /// mast arm reaching over the lanes it governs, a head over each — as props,
+    /// The traffic lights and signs — a pole on the pavement, a
+    /// mast arm reaching over the lanes it governs, a head over each — are props,
     /// with the manifest the package's script places them from and the
-    /// `map_logic` that makes CARLA adopt them as its own lights. On by default;
-    /// off, CARLA spawns its own blueprints at the signals, which the `.xodr` then
+    /// `map_logic` that makes CARLA adopt them as its own lights. After
+    /// `set_scene(furniture=False)`, CARLA spawns its own blueprints at the signals, which the `.xodr` then
     /// places where the IR put the bar: over the middle of the lane.
     ///
     /// Also writes `<name>.carla.trace.json` in `directory` — the `.xodr`'s ids, as the
@@ -2135,9 +2176,9 @@ impl PyMap {
     /// `lanelet2_map.osm`. Points are in the Lanelet2 map's frame (`local_x`,
     /// `local_y`, `ele`), MGRS included.
     ///
-    /// `name`, `buildings`, `kerb_height`, `verge_width` and `ground_extent` mean what
-    /// they mean to `export_carla`, and should be given the same values: the cloud is
-    /// of the surface *that* call builds. The town is in it wherever it goes, since
+    /// The cloud is of the surface `export_carla` builds, both being of the map as it is
+    /// drawn (`set_surface`, `set_scene`); `buildings`, `kerb_height`, `verge_width` and
+    /// `ground_extent` are refused when they are not that. The town is in it wherever it goes, since
     /// the package's script stands props in the level too; the lights and signs are
     /// not.
     #[pyo3(signature = (
@@ -2173,7 +2214,7 @@ impl PyMap {
             kerb_height,
             verge_width,
             ground_extent,
-            Some(false),
+            None,
         )?;
         let mut pointcloud = roadgen_carla::PointCloudConfig::default();
         if let Some(spacing) = spacing {
@@ -3484,6 +3525,7 @@ impl PyMap {
                 .map_err(value_error)?,
             Source::Read { map, .. } => (**map).clone(),
         };
+        map.as_map_mut().scene = self.drawing;
         // After the roads and before validation, which is the only moment buildings
         // can be generated: a lot is measured against generated geometry, and
         // validation has something to say about what comes out.
@@ -3496,7 +3538,7 @@ impl PyMap {
         let mut notes = Vec::new();
         if places != environment::Places::default() {
             let places = environment::Places {
-                fixed_ground: self.surface.ground_fixed,
+                fixed_ground: self.drawing.surface.ground_fixed,
                 ..places
             };
             let generate = || environment::generate_with(&mut map, &places, &self.kept);
@@ -3583,40 +3625,32 @@ impl PyMap {
             Some(name) => roadgen_carla::PackageConfig::new(name),
             None => roadgen_carla::PackageConfig::for_map(map),
         };
-        config.surfaces = self.surface;
         config.assets = self.asset_root.clone();
         if let Some(package) = package {
             config = config.with_package(package);
         }
         if let Some(buildings) = buildings {
-            config.buildings = match buildings.to_ascii_lowercase().as_str() {
-                "in_map" | "map" | "in-map" => roadgen_carla::BuildingPlacement::InMap,
-                "props" | "prop" => roadgen_carla::BuildingPlacement::Props,
-                "omitted" | "none" | "off" => roadgen_carla::BuildingPlacement::Omitted,
-                other => {
-                    return Err(PyValueError::new_err(format!(
-                        "`{other}` is not a place to put buildings: `in_map` stands \
-                         them in the level and lets CARLA tag them Terrain, `props` \
-                         has them tagged Buildings and not placed, `omitted` leaves \
-                         them out"
-                    )))
-                }
-            };
+            let placement = placement(buildings)?;
+            if placement.is_some() != self.drawing.buildings {
+                return Err(drawn_otherwise("buildings", placement.is_some()));
+            }
+            config.buildings = placement.unwrap_or(config.buildings);
         }
         if let Some(use_carla_materials) = use_carla_materials {
             config.use_carla_materials = use_carla_materials;
         }
-        if let Some(kerb_height) = kerb_height {
-            config.surfaces.kerb_height = kerb_height;
+        let surface = &self.drawing.surface;
+        for (name, asked, held) in [
+            ("kerb_height", kerb_height, surface.kerb_height),
+            ("verge_width", verge_width, surface.verge_width),
+            ("ground_extent", ground_extent, surface.ground_extent),
+        ] {
+            if let Some(asked) = asked.filter(|&asked| asked != held) {
+                return Err(otherwise("set_surface", name, asked, held));
+            }
         }
-        if let Some(verge_width) = verge_width {
-            config.surfaces.verge_width = verge_width;
-        }
-        if let Some(ground_extent) = ground_extent {
-            config.surfaces.ground_extent = ground_extent;
-        }
-        if furniture == Some(false) {
-            config.furniture = None;
+        if let Some(asked) = furniture.filter(|&asked| asked != self.drawing.furniture) {
+            return Err(drawn_otherwise("furniture", asked));
         }
         Ok(config)
     }

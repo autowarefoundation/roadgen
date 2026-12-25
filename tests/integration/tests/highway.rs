@@ -519,12 +519,7 @@ fn a_post_on_a_bridge_stands_on_its_parapet_not_in_the_air() {
     let map = map.as_map();
     let bridge = map.structures.iter().next().unwrap();
     let curb = bridge.kind.bridge().unwrap().curb;
-    let furniture = roadgen_carla::furniture::build(
-        map,
-        "deck",
-        &PackageConfig::new("deck").surfaces,
-        &roadgen_carla::FurnitureConfig::default(),
-    );
+    let furniture = roadgen_carla::furniture::build(map, "deck");
     let [sign] = furniture.signs.as_slice() else {
         panic!("one sign: {furniture:?}");
     };

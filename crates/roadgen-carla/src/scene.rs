@@ -310,20 +310,14 @@ impl Surface {
         let mut paving =
             std::mem::take(&mut *kept.paving.lock().expect("no thread panicked with it"));
         let (mut out, land) = kept.time("surfaces", || {
-            let config = (&config.map, &config.surfaces);
-            surfaces::build_with(map, config.0, config.1, wanted, &mut paving, kept)
+            let surface = &map.scene.surface;
+            surfaces::build_with(map, &config.map, surface, wanted, &mut paving, kept)
         });
-        let mut meshes = Vec::new();
-        if config.buildings != crate::BuildingPlacement::Omitted {
-            let mut ordinals = surfaces::Ordinals::default();
-            meshes.extend(surfaces::buildings(map, &config.map, &mut ordinals));
-        }
-        if let Some(settings) = &config.furniture {
-            let furniture = furniture::build(map, &config.map, &config.surfaces, settings);
-            for placed in furniture.iter() {
-                for mesh in std::iter::once(&placed.mesh).chain(placed.lamps.as_ref()) {
-                    meshes.push(mesh.placed(placed.position, placed.heading));
-                }
+        let mut ordinals = surfaces::Ordinals::default();
+        let mut meshes = surfaces::buildings(map, &config.map, &mut ordinals);
+        for placed in furniture::build(map, &config.map).iter() {
+            for mesh in std::iter::once(&placed.mesh).chain(placed.lamps.as_ref()) {
+                meshes.push(mesh.placed(placed.position, placed.heading));
             }
         }
         out.extend(meshes.into_iter().map(Drawn::new));
@@ -494,20 +488,6 @@ impl Hole {
 fn holes(standing: &[SceneAsset]) -> Vec<&Hole> {
     let joins = standing.iter().filter_map(|entry| entry.join.as_ref());
     joins.flat_map(|join| &join.holes).collect()
-}
-
-/// Cuts the holes the assets' joins ask for in meshes that are not the scene's own:
-/// the ones a package is about to be written of.
-pub(crate) fn cut_all(map: &ValidatedMap, meshes: &mut [Mesh], standing: &[SceneAsset]) {
-    let holes = holes(standing);
-    for mesh in meshes {
-        let class = class_of(map, mesh);
-        for hole in &holes {
-            if integration::cuts(&hole.target, class) {
-                integration::cut(mesh, &hole.outline, hole.near);
-            }
-        }
-    }
 }
 
 /// An asset, and the box in plan it needs the ground in.
@@ -736,8 +716,7 @@ fn entries(
 /// Every generated mesh of the map's scene as it is drawn: without what an asset
 /// replaces, which [`models`] has instead.
 ///
-/// The town is here wherever `config` would have the package put it, unless it is
-/// omitted, and the furniture unless there is none.
+/// The town is here wherever `config` would have the package put it.
 pub fn scene(map: &ValidatedMap, config: &PackageConfig) -> Vec<Arc<SceneMesh>> {
     Surface::build(map, config, None).drawn(map, &[])
 }
@@ -848,8 +827,7 @@ mod tests {
     fn a_sign_stands_where_the_package_places_it() {
         let map = map();
         let config = PackageConfig::new("t");
-        let placed =
-            furniture::build(&map, "t", &config.surfaces, &config.furniture.unwrap()).signs;
+        let placed = furniture::build(&map, "t").signs;
         let meshes = scene(&map, &config);
         let sign = meshes
             .iter()

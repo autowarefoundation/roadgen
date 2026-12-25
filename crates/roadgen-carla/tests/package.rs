@@ -10,6 +10,7 @@ use std::fs;
 use roadgen_carla::{BuildingPlacement, Label, PackageConfig};
 use roadgen_core::prelude::*;
 use roadgen_core::semantics::LaneType;
+use roadgen_core::SceneSettings;
 
 /// A street with pavements either side, which is what exercises every class: a
 /// carriageway, paint on it, two pavements, the kerbs between them and the gutters at
@@ -236,7 +237,7 @@ fn the_surface_stands_where_the_road_network_says_it_does() {
         .map(|point| point.y)
         .fold(f64::NEG_INFINITY, f64::max);
     assert!(
-        far >= 5.5 + config.surfaces.verge_width,
+        far >= 5.5 + map.scene.surface.verge_width,
         "the land reaches {far}"
     );
     let _ = directory;
@@ -255,7 +256,7 @@ fn a_pavement_stands_above_the_road_beside_it() {
             .flat_map(|mesh| mesh.positions.iter().map(|point| point.z))
             .fold(f64::NEG_INFINITY, f64::max)
     };
-    let kerb = config.surfaces.kerb_height;
+    let kerb = map.scene.surface.kerb_height;
     assert!((highest(roadgen_carla::Role::Sidewalk) - kerb).abs() < 1e-9);
     assert!(highest(roadgen_carla::Role::Road).abs() < 1e-9);
     // And the kerb face spans the two.
@@ -511,12 +512,7 @@ fn signalised(name: &str) -> ValidatedMap {
 fn a_light_stands_on_the_pavement_with_an_arm_that_reaches_its_lane() {
     let map = signalised("Town01");
     let config = PackageConfig::for_map(&map);
-    let furniture = roadgen_carla::furniture::build(
-        &map,
-        &config.map,
-        &config.surfaces,
-        &config.furniture.unwrap(),
-    );
+    let furniture = roadgen_carla::furniture::build(&map, &config.map);
     assert_eq!(furniture.lights.len(), 2);
     assert_eq!(furniture.signs.len(), 2);
 
@@ -540,7 +536,7 @@ fn a_light_stands_on_the_pavement_with_an_arm_that_reaches_its_lane() {
         light.position.y
     );
     assert!(
-        (light.position.z - config.surfaces.kerb_height).abs() < 1e-6,
+        (light.position.z - map.scene.surface.kerb_height).abs() < 1e-6,
         "the pole stands on the pavement, at z = {}",
         light.position.z
     );
@@ -566,7 +562,7 @@ fn a_light_stands_on_the_pavement_with_an_arm_that_reaches_its_lane() {
         .map(|point| point.z)
         .fold(f64::MIN, f64::max);
     assert!(
-        top > 5.5 - config.surfaces.kerb_height,
+        top > 5.5 - map.scene.surface.kerb_height,
         "the pole tops out at {top}"
     );
     let reach = light
@@ -615,12 +611,7 @@ fn a_lights_housing_and_lamps_are_where_the_ir_and_so_lanelet2_put_them() {
 
     let map = signalised("Town01");
     let config = PackageConfig::for_map(&map);
-    let furniture = roadgen_carla::furniture::build(
-        &map,
-        &config.map,
-        &config.surfaces,
-        &config.furniture.unwrap(),
-    );
+    let furniture = roadgen_carla::furniture::build(&map, &config.map);
     for light in &furniture.lights {
         let object = map
             .objects
@@ -743,12 +734,7 @@ fn a_pole_moved_back_to_keep_clear_still_hangs_its_head_over_the_bar() {
         .validate()
         .expect("a valid map");
     let config = PackageConfig::for_map(&map);
-    let furniture = roadgen_carla::furniture::build(
-        &map,
-        &config.map,
-        &config.surfaces,
-        &config.furniture.unwrap(),
-    );
+    let furniture = roadgen_carla::furniture::build(&map, &config.map);
     assert_eq!(furniture.lights.len(), 2);
     assert_eq!(
         furniture.lights.iter().map(|l| l.lanes.len()).max(),
@@ -853,12 +839,7 @@ fn a_signal_read_as_a_point_at_its_post_keeps_its_lamps_where_its_bulbs_are() {
     }
     let map = UnvalidatedMap::from_map(map).validate().unwrap();
     let config = PackageConfig::for_map(&map);
-    let furniture = roadgen_carla::furniture::build(
-        &map,
-        &config.map,
-        &config.surfaces,
-        &config.furniture.unwrap(),
-    );
+    let furniture = roadgen_carla::furniture::build(&map, &config.map);
     assert_eq!(furniture.lights.len(), 2);
     for light in &furniture.lights {
         let object = map.objects.iter().find(|o| o.id == light.object).unwrap();
@@ -1042,9 +1023,14 @@ fn the_furniture_is_props_the_xodr_agrees_with_and_map_logic_ties_together() {
 
 #[test]
 fn a_package_without_furniture_leaves_the_signals_where_the_ir_put_them() {
-    let map = signalised("Town01");
+    let mut map = signalised("Town01");
+    map.draw(SceneSettings {
+        furniture: false,
+        ..map.scene
+    })
+    .expect("nothing wrong with that");
     let directory = tempfile::tempdir().expect("a temporary directory");
-    let config = PackageConfig::for_map(&map).with_furniture(None);
+    let config = PackageConfig::for_map(&map);
     let package = roadgen_carla::write(&map, directory.path(), &config).expect("a package");
     assert_eq!((package.lights, package.signs), (0, 0));
     assert!(package.furniture.is_none() && package.map_logic.is_none());

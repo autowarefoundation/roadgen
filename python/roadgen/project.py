@@ -1,8 +1,8 @@
 """One reconstructed place as a folder that can be taken up again, or made again.
 
-    map.roadgen.pb        the map: roads, rules, assets and where they stand
+    map.roadgen.pb        the map: roads, rules, assets, and how it is all drawn
     construction.json     what it was asked to be, to go on editing it
-    project.json          how its scene is made of it: tiles, looks, overlays, surface
+    project.json          how its scene is made of it: tiles, looks, overlays
     environment.json      the sky, the sun and the air
     sensors.json          the cameras
     assets/               the models and pictures from outside
@@ -84,7 +84,9 @@ def _differences(before, after):
 
 def _read_map(path, surface):
     road_map = _roadgen.read_proto(path)
-    road_map.set_surface(**surface)
+    if surface is not None:
+        # From before the map itself said how it is drawn.
+        road_map.set_surface(**surface)
     return road_map
 
 
@@ -223,10 +225,9 @@ class Project:
             self.path(SETTINGS),
             {
                 "format": "roadgen-project",
-                "version": 1,
+                "version": 2,
                 "revision": state.revision,
                 "construction": construction,
-                "surface": self.map.surface(),
                 "scene": kept,
             },
         )
@@ -266,12 +267,12 @@ class Project:
         directory = os.path.abspath(os.fspath(directory))
         at = lambda name: os.path.join(directory, name)  # noqa: E731
         held = _read_json(at(SETTINGS))
-        if held.get("format") != "roadgen-project" or held.get("version") != 1:
+        if held.get("format") != "roadgen-project" or held.get("version") not in (1, 2):
             raise ValueError("%s is no project this version of roadgen reads" % directory)
         project = cls(directory, None)
         road_map = project._constructed(held.get("construction"))
         if road_map is None:
-            road_map = _read_map(at(MAP), held["surface"])
+            road_map = _read_map(at(MAP), held.get("surface"))
         road_map.asset_root = directory
         settings = {**held["scene"], "environment": _read_json(at("environment.json"))}
         project.manager = SceneManager.from_settings(
@@ -382,7 +383,6 @@ class Project:
         holds = {
             "roadgen": _roadgen.__version__,
             "revision": state.revision,
-            "surface": self.map.surface(),
             "settings": self._settings(),
             "cameras": [_plain(camera) for camera in self.cameras.values()],
             "files": keep(self._files(state)),
@@ -445,7 +445,7 @@ class Project:
             with tempfile.TemporaryDirectory() as scratch:
                 path = os.path.join(scratch, MAP)
                 _write(path, store.get(holds["documents"]["map"]))
-                road_map = _read_map(path, holds["surface"])
+                road_map = _read_map(path, holds.get("surface"))
         road_map.asset_root = self.directory
         return road_map
 

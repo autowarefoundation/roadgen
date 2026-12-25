@@ -205,4 +205,34 @@ message Map {
   repeated Evidence evidence = 20;
   // How particular lane boundaries are painted.
   repeated MarkingStyle marking_styles = 21;
+  // How it is all drawn. A document without it is drawn as a map of nothing but its
+  // defaults.
+  SceneSettings scene = 22;
+}
+
+// How the map is drawn in three dimensions, wherever it is: what is no fact of the road
+// and still the same in everything that is made of the map.
+message SceneSettings {
+  SurfaceConfig surface = 1;
+  // Whether the generated buildings are drawn, and the traffic lights and signs.
+  bool buildings = 2;
+  bool furniture = 3;
+}
+
+// How a road network is turned into a surface. Every distance is in metres.
+message SurfaceConfig {
+  double kerb_height = 1;
+  double gutter_width = 2;
+  double marking_width = 3;
+  double marking_rise = 4;
+  double dash_on = 5;
+  double dash_off = 6;
+  double verge_width = 7;
+  double ground_extent = 8;
+  double ground_cell = 9;
+  bool ground_fixed = 10;
+  double relief_cell = 11;
+  double crosswalk_bar = 12;
+  double crosswalk_gap = 13;
+  double stop_line_depth = 14;
 }

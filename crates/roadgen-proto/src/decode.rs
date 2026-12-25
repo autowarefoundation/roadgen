@@ -30,6 +30,7 @@ use roadgen_core::land_cover::LandCover;
 use roadgen_core::map::{
     CrossSection, Lane, Map, MapMetadata, Projection, Road, TrafficHandedness,
 };
+use roadgen_core::scene::{SceneSettings, SurfaceConfig};
 use roadgen_core::semantics::{
     BoundaryMarking, FormOfWay, LaneType, LightArrow, LightBulb, LightColor, LightHead, MapObject,
     MapObjectKind, MarkingColor, ObjectGeometry, PavedSurface, Pavement, PavementProfile,
@@ -97,6 +98,10 @@ pub(crate) fn map(message: &v1::Map) -> Result<Map> {
     }
     map.evidence = each(&message.evidence, "evidence", evidence)?;
     map.marking_styles = each(&message.marking_styles, "marking_styles", marking_style)?;
+    // One written before a map said how it is drawn is drawn as they all were.
+    if let Some(message) = &message.scene {
+        map.scene = scene(message).within("scene")?;
+    }
     // A rut's path is laid out against its lane, which the document does not
     // carry: it follows from the lanes, as it did when the map was built. One
     // whose lane is missing is left as it is, for validation to refuse.
@@ -116,6 +121,33 @@ pub(crate) fn map(message: &v1::Map) -> Result<Map> {
         }
     }
     Ok(map)
+}
+
+fn scene(message: &v1::SceneSettings) -> Result<SceneSettings> {
+    Ok(SceneSettings {
+        surface: field(&message.surface, "surface", surface_config)?,
+        buildings: message.buildings,
+        furniture: message.furniture,
+    })
+}
+
+fn surface_config(message: &v1::SurfaceConfig) -> Result<SurfaceConfig> {
+    Ok(SurfaceConfig {
+        kerb_height: message.kerb_height,
+        gutter_width: message.gutter_width,
+        marking_width: message.marking_width,
+        marking_rise: message.marking_rise,
+        dash_on: message.dash_on,
+        dash_off: message.dash_off,
+        verge_width: message.verge_width,
+        ground_extent: message.ground_extent,
+        ground_cell: message.ground_cell,
+        ground_fixed: message.ground_fixed,
+        relief_cell: message.relief_cell,
+        crosswalk_bar: message.crosswalk_bar,
+        crosswalk_gap: message.crosswalk_gap,
+        stop_line_depth: message.stop_line_depth,
+    })
 }
 
 /// Decodes every message of `field`, in order.

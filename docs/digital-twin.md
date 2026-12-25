@@ -216,7 +216,7 @@ A look is what a material, a class, an element or an asset is surfaced with. An 
 a picture with an alpha, laid on whatever ground is under it, across lanes and tiles:
 dirt, a patch, a tyre mark, a crop of a photograph taken straight down. Neither changes a
 triangle, and both are `UPDATE_TEXTURE`. They are the scene's and not the map's: Blender
-draws them, and CARLA's package does not have them.
+draws them, and CARLA's package has them when it is the manager that exports it.
 
 Both take a `normal_image`, `roughness_image`, `metallic_image`, `emission_image` and
 `opacity_image` beside the `image`. An overlay with a `normal` is laid on what faces that
@@ -774,6 +774,42 @@ file it needs before it touches anything. It loses what was not kept: `checkpoin
 
 `python examples/edit_loop.py out/` goes round that loop with numbers and no Blender. `python
 examples/blender_session.py out/` does with one that stays open, against pictures.
+
+## The same map in Blender and in CARLA
+
+Every mesh is made of the IR, by one generator, and the IR has all that says how: the
+kerbs' height, the lines' width, how far the land goes on, whether the town and the lights
+are there.
+
+```python
+m.set_surface(kerb_height=0.12, ground_extent=80)
+m.set_scene(furniture=False)
+manager.update()                  # Blender's scene has it
+manager.export_carla("Import/")   # and so has CARLA's package
+```
+
+There is no other place to say it. An export that is asked for another `kerb_height`,
+`verge_width`, `ground_extent` or `furniture` than the map's, or for `buildings="omitted"`
+of a map that has them drawn, is refused with an error that names the call to make.
+`export_proto`, `construction` and a `Project` keep it with the map, so that one that is
+read again is drawn as it was.
+
+`tests/python/test_same_map.py` reads the package's FBX back, stands every prop where the
+manifest has it, and holds it against the scene's meshes and against what a Blender has
+open: the same triangles, to two thousandths of a millimetre for what is in the level's own
+file.
+
+What is not the same by itself:
+
+- **What is not in the map.** Something moved by hand in Blender's window is not; change the
+  map instead. A scene may leave out what is far off (`region`, `detail`), where the package
+  has everything.
+- **A scene that is behind.** The package is of the map as it is; what is open in Blender is of
+  the last `update()`. The manager's `export_carla` has the notice `scene-is-older` then.
+- **What it looks like.** The looks, the overlays and the sky are the manager's, so it is the
+  manager's `export_carla` that carries them. CARLA puts its own materials on the roads unless
+  `use_carla_materials=False`, and an overlay is a thin mesh there.
+- **What Unreal does on import**, which has not been tried.
 
 ## Into CARLA
 
