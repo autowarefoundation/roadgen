@@ -134,6 +134,9 @@ class Unseen:
     def apply(self, patch):
         return patch
 
+    def update(self):
+        return self.manager.update()
+
     def close(self):
         pass
 
@@ -308,7 +311,6 @@ def measure(blocks, assets, tile, render, drawn):
     edit("one joint", lambda: m.update_asset(joined, position=(*stands[:2], stands[2] + 0.4)))
     many(m, scene, middle, road, out)
     seen(scene, edit)
-    kept(m, root, tile, out)
     out["peak_memory_mb"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
     if render:
         camera = Camera("c", 640, 400, 420, pose=Transform.looking_at((40, -2, 9), (120, 0, 6)))
@@ -338,6 +340,8 @@ def measure(blocks, assets, tile, render, drawn):
             share = scene.cache.hits / (scene.cache.hits + scene.cache.misses)
             out["again"][name] = {"seconds": seconds, "hit_rate": share}
         out["cache_mb"] = folder_mb(scene.cache.folder)
+    # A project takes the models in, which are then other files: after all that is drawn.
+    kept(m, root, tile, out)
     scene.close()
     return out
 

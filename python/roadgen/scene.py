@@ -169,7 +169,7 @@ class SceneState:
         self._digests = {} if before is None else before._digests
         # By digest: something with `arrays()`, or the path of a file.
         self._meshes = meshes
-        self._revision = None
+        self._revision = self._things = None
 
     @property
     def objects(self):
@@ -203,19 +203,22 @@ class SceneState:
                     held = entry, _digest(_contents(entry))
                 digests[name] = held
             self._digests = digests
-            rest = {name: held for name, held in self.document.items() if name != "objects"}
-            objects = {name: digest for name, (_, digest) in digests.items()}
-            self._revision = _digest([_contents(rest), objects])
-            for name in ("environment", "sky"):
-                rest.pop(name, None)
-            self._things = _digest([_contents(rest), objects])
+            self._revision = self._digest_without("objects")
         return self._revision
 
     @property
     def things(self):
         """A `revision` of all but the environment: one for the same things in any light."""
-        self.revision  # noqa: B018
+        if self._things is None:
+            self.revision  # noqa: B018, it is what the digests are made for
+            self._things = self._digest_without("objects", "environment", "sky")
         return self._things
+
+    def _digest_without(self, *names):
+        """Of the objects by their digests, and of the rest but for what is named."""
+        rest = {name: held for name, held in self.document.items() if name not in names}
+        objects = {name: digest for name, (_, digest) in self._digests.items()}
+        return _digest([_contents(rest), objects])
 
     def arrays(self, object_id):
         """An object's mesh as numpy arrays by name: `vertices`, `normals`, `uvs`,

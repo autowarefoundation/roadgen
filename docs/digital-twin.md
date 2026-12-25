@@ -395,24 +395,37 @@ first number is to find what is different, the second to change it in Blender:
 
 | | 2.5 km of road, 1000 assets, 1775 objects | 17.6 km, 1000 assets, 5018 objects |
 | --- | --- | --- |
-| built: meshes, then the scene | 0.01 s + 1.1 s | 0.08 s + 3.0 s |
-| nothing changed | 0.1 + 2 ms | 0.1 + 5 ms |
-| one asset moved | 20 + 4 ms | 35 + 11 ms |
-| one asset swapped | 23 + 43 ms | 32 + 125 ms |
-| the sky | 23 + 17 ms | 41 + 39 ms |
-| one look | 28 + 4 ms | 62 + 10 ms |
-| one lane wider | 51 + 72 ms | 115 + 191 ms |
-| one road higher | 51 + 282 ms | 126 + 183 ms |
-| one road more | 45 + 41 ms | 115 + 66 ms |
-| back to before that | 26 + 67 ms | 48 + 148 ms |
-| a hill | 45 + 59 ms | 114 + 107 ms |
-| rendered, 640 × 400: colours; masks | 2.7 s; 0.6 s | 3.3 s; 1.7 s |
-| most memory | 364 MB | 887 MB |
+| built: meshes, then the scene | 0.02 s + 1.4 s | 0.10 s + 4.2 s |
+| nothing changed | 0.2 + 3 ms | 0.2 + 7 ms |
+| one asset moved | 30 + 5 ms | 57 + 17 ms |
+| one asset swapped | 27 + 40 ms | 60 + 134 ms |
+| the sky | 31 + 16 ms | 63 + 45 ms |
+| one look | 36 + 6 ms | 197 + 17 ms |
+| one lane wider | 75 + 95 ms | 184 + 298 ms |
+| one road higher | 75 + 125 ms | 199 + 272 ms |
+| one road more | 111 + 48 ms | 186 + 84 ms |
+| back to before that | 45 + 67 ms | 83 + 203 ms |
+| a hill | 66 + 50 ms | 169 + 118 ms |
+| one model lower, with its joint | 42 + 14 ms | 76 + 43 ms |
+| all but 200 m round a camera left out | 13 + 790 ms | 58 + 15 877 ms |
+| that camera moved on | 14 + 133 ms | 54 + 197 ms |
+| a hundred edits in a row: an asset, the first and the last | 40, 46 ms | 86, 86 ms |
+| a checkpoint; back to it | 134 ms; 1 ms | 285 ms; 3 ms |
+| rendered, 640 × 400: colours; masks | 4.1 s; 0.7 s | 4.4 s; 1.8 s |
+| most memory | 472 MB | 976 MB |
 
-With a `Worker` the scene of 5018 objects was there after 4.0 s with its Blender started, and an
-edit took about 10 ms more. A mesh that is changed is made beside the old one, which goes when
-the whole patch is through: about 2.5 ms for each in a scene of that size, which is most of
-what a wider lane takes, and is what having it all back costs.
+Another run may be a third faster or slower: the machine is shared.
+
+With a `Worker`, in an earlier run when the machine was quicker, the scene of 5018 objects was
+there after 4.0 s with its Blender started, where it took 3.0 s without, and an edit took about
+10 ms more. A mesh that is changed is made beside the old one, which goes when the whole patch is
+through: about 2.5 ms for each in a scene of that size, which is most of what a wider lane takes,
+and is what having it all back costs.
+
+Without a window Blender 5.3 removes things one by one, each time looking through a list that is
+as long as the scene is large. Leaving 3500 of 5000 objects out at once took it 16 s, where
+building the whole scene took 4 s: a scene of which only a part is to be there is best imported
+with its `detail`. What goes and comes as a camera moves on, 236 objects, took 0.2 s.
 
 What an edit makes again does not grow with the map, and what goes to Blender does not:
 
@@ -423,9 +436,9 @@ What an edit makes again does not grow with the map, and what goes to Blender do
 | tiles of the land | 21 of 121 | 20 of 441 | 23 of 3136 |
 | meshes of roads and objects | 16 of 205 | 15 of 1621 | 14 of 17161 |
 | bytes of mesh that are new | 405 kB | 385 kB | 403 kB |
-| to find what is different | 51 ms | 126 ms | 1180 ms |
+| to find what is different | 75 ms | 199 ms | 1370 ms |
 
-The last line does grow, by about 7 ms a kilometre of road: every element is still built from
+The last line does grow, by about 8 ms a kilometre of road: every element is still built from
 what the map was told, and has its digest compared. That is what there is left to do again
 whatever was edited.
 

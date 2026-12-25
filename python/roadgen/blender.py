@@ -390,6 +390,14 @@ def take_up(manager, path=None):
     return scene
 
 
+def _remove_unused(bpy, items):
+    """Removes those of some items that nothing uses, all at once: Blender looks through all
+    it has each time it is told to."""
+    unused = [item for item in items if item.users == 0]
+    if unused:
+        bpy.data.batch_remove(unused)
+
+
 class _Changes:
     """One patch's changes to what Blender has, while they are made. What is replaced is
     put aside and not removed, so that if one of them fails all can be had back; and what
@@ -465,10 +473,10 @@ class _Changes:
         for item in items:
             kind = 0 if isinstance(item, types.Object) else 1 if isinstance(item, types.Mesh) else 2
             kinds[kind].append(item)
-        for kind, held in enumerate(kinds):
-            held = [item for item in held if kind == 0 or item.users == 0]
-            if held:
-                self.bpy.data.batch_remove(held)
+        if kinds[0]:
+            self.bpy.data.batch_remove(kinds[0])
+        for held in kinds[1:]:
+            _remove_unused(self.bpy, held)
 
 
 class _Follower:
@@ -1207,7 +1215,7 @@ class Scene(_Follower):
         except BaseException:
             bpy.data.batch_remove(fresh("objects"))
             for kind in kinds[1:]:
-                bpy.data.batch_remove([item for item in fresh(kind) if item.users == 0])
+                _remove_unused(bpy, fresh(kind))
             raise
         finally:
             bpy.data.scenes.remove(aside)
@@ -1529,35 +1537,39 @@ class Scene(_Follower):
         self._pictures(tree, surface, look["images"], look.get("uv_scale", 1.0))
 
     def _sweep(self, state):
-        """Lets go of what nothing of the scene uses any more."""
+        """Lets go of what nothing of the scene uses any more, all of a kind at once."""
         bpy = self.bpy
+
+        def named(kind, names):
+            return filter(None, map(getattr(bpy.data, kind).get, names))
+
         worn, files = set(), set()
         for entry in state.objects.values() if state is not None else ():
             worn.update(_scene._keys(entry))
             if "asset" in entry and entry["mesh"] is None:
                 files.add(_model_key(entry["asset"]))
-        for key in set(self._materials) - worn:
-            material = bpy.data.materials.get(self._materials.pop(key))
-            if material is not None and material.users == 0:
-                bpy.data.materials.remove(material)
-        for key in set(self._models) - files:
-            held = self._models.pop(key)
-            things = [bpy.data.objects.get(name) for name, _ in held["parts"]]
-            bpy.data.batch_remove([thing for thing in things if thing is not None])
-            for kind, names in held["data"]:
-                items = getattr(bpy.data, kind)
-                for name in names:
-                    item = items.get(name)
-                    if item is not None and item.users == 0:
-                        items.remove(item)
-        for image in [i for i in bpy.data.images if i.users == 0]:
-            if image.get("roadgen_image") or image.get("roadgen_picture"):
-                bpy.data.images.remove(image)
-        # A tile's folders before the tile's own.
-        folders = [c for c in bpy.data.collections if c.get("roadgen_collection")]
+        gone = [self._materials.pop(key) for key in set(self._materials) - worn]
+        _remove_unused(bpy, named("materials", gone))
+        models = [self._models.pop(key) for key in set(self._models) - files]
+        if models:
+            parts = [name for held in models for name, _ in held["parts"]]
+            bpy.data.batch_remove(list(named("objects", parts)))
+            data = {}
+            for held in models:
+                for kind, names in held["data"]:
+                    data.setdefault(kind, []).extend(names)
+            # What wears a thing is before the thing.
+            for kind, names in data.items():
+                _remove_unused(bpy, named(kind, names))
+        ours = "roadgen_image", "roadgen_picture"
+        _remove_unused(bpy, [i for i in bpy.data.images if any(map(i.get, ours))])
+        # A tile's folders, and then the tile's own that is empty for that.
+        folders, empty = [c for c in bpy.data.collections if c.get("roadgen_collection")], set()
         for folder in sorted(folders, key=lambda c: -len(c.name)):
-            if not folder.objects and not folder.children and folder.name != ROOT:
-                bpy.data.collections.remove(folder)
+            if folder.name != ROOT and not folder.objects and empty.issuperset(folder.children):
+                empty.add(folder)
+        if empty:
+            bpy.data.batch_remove(empty)
 
     # What is round it
 
