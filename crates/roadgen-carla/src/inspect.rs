@@ -1,15 +1,16 @@
 //! What is wrong with how the assets stand, in numbers, from the meshes as they are drawn
 //! and not from what the joins were meant to do.
 
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
 use roadgen_core::asset::{Asset, JoinMode, JoinTarget, Rests};
-use roadgen_core::geometry::{Point3, UnitVector3};
+use roadgen_core::geometry::{Grid, Point3, UnitVector3};
 use roadgen_core::id::AssetId;
 use roadgen_core::semantics::SemanticClass;
 use roadgen_core::ValidatedMap;
 
-use crate::integration::{feet, plan, touches, Ground, Join, Outcome};
+use crate::integration::{area, feet, height_in, plan, touches, Ground, Join, Outcome, Squares};
 use crate::measure::{Measure, Nearest};
 use crate::mesh::Mesh;
 use crate::pointcloud;
@@ -32,6 +33,8 @@ pub struct Limits {
     pub flicker: f64,
     /// How high over a carriageway it has to be clear.
     pub clearance: f64,
+    /// Two assets that have a part this thick in common stand in one another.
+    pub overlap: f64,
 }
 
 impl Default for Limits {
@@ -43,6 +46,7 @@ impl Default for Limits {
             fold: 45.0,
             flicker: 0.002,
             clearance: 4.5,
+            overlap: 0.05,
         }
     }
 }
@@ -70,6 +74,9 @@ pub enum Fault {
     ZFighting,
     /// It is over a carriageway and not clear of it. By how high its lowest part there is.
     RoadIntrusion,
+    /// It stands in another asset that it is not joined to. By how thick what they have in
+    /// common is.
+    Overlap,
 }
 
 impl Fault {
@@ -85,6 +92,7 @@ impl Fault {
             Fault::NormalDiscontinuity => "normal_discontinuity",
             Fault::ZFighting => "z_fighting",
             Fault::RoadIntrusion => "road_intrusion",
+            Fault::Overlap => "overlap",
         }
     }
 }
@@ -144,8 +152,12 @@ pub fn inspect(
         .map(|entry| (&entry.asset.id, entry))
         .collect();
     let rests = Rests::new(map);
+    let solids = Solids::new(standing);
     let mut out = Vec::new();
-    for entry in standing.iter().filter(|entry| wanted(&entry.asset)) {
+    for (place, entry) in standing.iter().enumerate() {
+        if !wanted(&entry.asset) {
+            continue;
+        }
         let mut found: Vec<(Option<usize>, Measured)> = Vec::new();
         for (index, site) in entry.contact.sites.iter().enumerate() {
             let tolerance = entry.asset.attachments[index].tolerance;
@@ -184,6 +196,8 @@ pub fn inspect(
         ) {
             found.extend(clear(&whole, &drawn, limits).map(|held| (None, held)));
         }
+        let overlap = solids.overlap(place, &rests, limits);
+        found.extend(overlap.map(|held| (None, held)));
         out.extend(found.into_iter().map(|(attachment, held)| Finding {
             asset: entry.asset.id.clone(),
             fault: held.fault,
@@ -454,6 +468,171 @@ impl<'a> Near<'a> {
         let (_, at, triangle) = worst;
         (whole > SEEN)
             .then(|| Measured::new(Fault::ZFighting, whole, SEEN, at, self.whose[triangle]))
+    }
+}
+
+/// How thick what two assets have in common is where it is thickest, and that place.
+type Shared = Option<(f64, Point3)>;
+
+/// The assets, to be asked which of them stand in one another.
+struct Solids<'a> {
+    standing: &'a [SceneAsset],
+    /// The box round each, and their places by the squares it touches.
+    bounds: Vec<[[f64; 3]; 2]>,
+    places: Grid<usize>,
+    solids: Vec<OnceCell<Solid>>,
+    /// What two were found to have in common, the one that is first among them first.
+    known: RefCell<HashMap<(usize, usize), Shared>>,
+}
+
+/// An asset's own mesh, to be asked what is inside it.
+struct Solid {
+    mesh: Mesh,
+    squares: Squares,
+    surface: Measure,
+}
+
+/// Along how many lines each way what two assets have in common is looked for.
+const LINES: usize = 40;
+
+impl<'a> Solids<'a> {
+    fn new(standing: &'a [SceneAsset]) -> Solids<'a> {
+        let bounds: Vec<_> = standing.iter().map(SceneAsset::bounds).collect();
+        let mut places = Grid::new(16.0);
+        for (place, [low, high]) in bounds.iter().enumerate() {
+            places.insert([low[0], low[1]], [high[0], high[1]], place);
+        }
+        Solids {
+            standing,
+            bounds,
+            places,
+            solids: standing.iter().map(|_| OnceCell::new()).collect(),
+            known: RefCell::default(),
+        }
+    }
+
+    fn solid(&self, place: usize) -> &Solid {
+        self.solids[place].get_or_init(|| {
+            let mesh = self.standing[place].mesh();
+            Solid {
+                surface: Measure::new(&mesh.positions, &mesh.triangles),
+                squares: Squares::default(),
+                mesh,
+            }
+        })
+    }
+
+    /// The other asset one stands in, the one it has the thickest part in common with. Not
+    /// one it is joined to, which it may well be let into, or that is drawn for the same
+    /// element, of which the two are parts.
+    fn overlap(&self, place: usize, rests: &Rests, limits: &Limits) -> Option<Measured> {
+        let own = &self.standing[place].asset;
+        let [low, high] = self.bounds[place];
+        let near = self.places.covering([low[0], low[1]], [high[0], high[1]]);
+        let mut near: Vec<usize> = near.copied().filter(|&other| other != place).collect();
+        near.sort_unstable();
+        near.dedup();
+        near.retain(|&other| {
+            let [its_low, its_high] = self.bounds[other];
+            (0..3).all(|axis| its_low[axis] < high[axis] && its_high[axis] > low[axis])
+        });
+        let on = rests.on(own);
+        let shared = near.into_iter().filter_map(|other| {
+            let asset = &self.standing[other].asset;
+            if on.contains(&asset.id)
+                || rests.on(asset).contains(&own.id)
+                || own
+                    .elements
+                    .iter()
+                    .any(|held| asset.elements.contains(held))
+            {
+                return None;
+            }
+            // The same whichever of the two is asked.
+            let pair = (place.min(other), place.max(other));
+            let known = self.known.borrow().get(&pair).copied();
+            let (thick, at) = known.unwrap_or_else(|| {
+                let shared = self.shared(pair.0, pair.1);
+                self.known.borrow_mut().insert(pair, shared);
+                shared
+            })?;
+            let fault = Fault::Overlap;
+            let with = asset.id.as_str();
+            (thick > limits.overlap).then(|| Measured::new(fault, thick, limits.overlap, at, with))
+        });
+        shared.max_by(|a, b| a.value.total_cmp(&b.value))
+    }
+
+    /// How thick what is inside both of two assets is, where it is thickest.
+    fn shared(&self, first: usize, second: usize) -> Shared {
+        let (a, b) = (self.bounds[first], self.bounds[second]);
+        let low = [0, 1, 2].map(|axis: usize| a[0][axis].max(b[0][axis]));
+        let high = [0, 1, 2].map(|axis: usize| a[1][axis].min(b[1][axis]));
+        let (first, second) = (self.solid(first), self.solid(second));
+        // A little off the middles, which is where a model has its edges.
+        let along = |axis: usize, line: usize| {
+            let part = (line as f64 + 0.5137) / LINES as f64;
+            low[axis] + (high[axis] - low[axis]) * part
+        };
+        let lines = (0..LINES).flat_map(|i| (0..LINES).map(move |j| (i, j)));
+        let mut thickest: Shared = None;
+        for (i, j) in lines {
+            let at = [along(0, i), along(1, j)];
+            let theirs = second.inside(at);
+            if theirs.is_empty() {
+                continue;
+            }
+            for (from, to) in first.inside(at) {
+                for &(bottom, top) in &theirs {
+                    let (bottom, top) = (from.max(bottom), to.min(top));
+                    let least = thickest.map_or(0.0, |held| held.0);
+                    if top - bottom <= least {
+                        continue;
+                    }
+                    // Twice as far as the middle of it is from the outside of either.
+                    let middle = Point3::new(at[0], at[1], (bottom + top) / 2.0);
+                    let off = |solid: &Solid| {
+                        let nearest = solid.surface.nearest(middle);
+                        nearest.map_or(0.0, |held| held.distance)
+                    };
+                    let thick = 2.0 * off(first).min(off(second));
+                    if thick > least {
+                        thickest = Some((thick, middle));
+                    }
+                }
+            }
+        }
+        thickest
+    }
+}
+
+impl Solid {
+    /// From how high to how high an upright line is inside it. Nothing where that cannot be
+    /// said, because it comes in and does not go out: a sheet has no inside.
+    fn inside(&self, at: [f64; 2]) -> Vec<(f64, f64)> {
+        let crossed = self.squares.under(&self.mesh, at).filter_map(|corners| {
+            let height = height_in(corners, at)?;
+            Some((height, area(corners.map(plan)) < 0.0))
+        });
+        let mut crossed: Vec<(f64, bool)> = crossed.collect();
+        crossed.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // From below, a face that looks down is where it comes in; the other way round in a
+        // model that is turned inside out. One solid may stand in another of the same model.
+        let mut out = Vec::new();
+        let (mut deep, mut from) = (0, 0.0);
+        for (height, down) in crossed {
+            let was = deep;
+            deep += if down { 1 } else { -1 };
+            if was == 0 {
+                from = height;
+            } else if deep == 0 {
+                out.push((from, height));
+            }
+        }
+        if deep != 0 {
+            out.clear();
+        }
+        out
     }
 }
 

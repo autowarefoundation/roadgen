@@ -25,6 +25,9 @@ and how many tiles, meshes and objects that was and how many there are. After th
 a hundred one after another, what a camera's moving loads and leaves out, and a checkpoint
 kept and gone back to. `--against` compares with a file that `--out` wrote before.
 
+Memory is the process's. That of a graphics card is not measured: nothing here uses one, and
+`gpu_memory_mb` says `null`.
+
 Times are of the machine it is run on, which is written with them: what does not depend on it
 is how much was made again, and how that grows with the map.
 """
@@ -459,7 +462,10 @@ def machine():
     return {
         "cpu": name,
         "cores": os.cpu_count(),
-        "gpu": None,  # rendered with the processor
+        # Everything is rendered with the processor, so there is no memory of a graphics card
+        # to be told: `peak_memory_mb` is the process's own.
+        "gpu": None,
+        "gpu_memory_mb": None,
         "python": platform.python_version(),
         "blender": version,
     }

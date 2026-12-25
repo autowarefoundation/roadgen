@@ -1162,7 +1162,7 @@ class SceneManager:
         return held[1]
 
     def _assets(self, objects, materials, meshes, classes, evidence):
-        states = self.map.asset_states()
+        states = self.map.asset_states(self.region)
         # The meshes made for the assets are asked for only where they are not the ones
         # that were made last time.
         keys = {
@@ -1179,7 +1179,7 @@ class SceneManager:
         }
         if wanted:
             made = {name: [] for name in wanted}
-            for mesh in self.map.asset_meshes(wanted):
+            for mesh in self.map.asset_meshes(wanted, self.region):
                 made[mesh.asset].append(mesh)
             for name, held in made.items():
                 self._joined[name] = (keys[name], held)
@@ -1187,8 +1187,6 @@ class SceneManager:
         root = os.path.abspath(os.fspath(self.map.asset_root))
         for held in states:
             name = held["id"]
-            if self.region is not None and not _touches(held["bounds"], self.region):
-                continue
             own, join = None, None
             for mesh in self._joined.get(name, (None, ()))[1]:
                 if mesh.generation == "join":

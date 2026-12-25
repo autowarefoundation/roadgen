@@ -19,6 +19,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use roadgen_core::geometry::plan::overlap;
 use roadgen_core::geometry::Point3;
 use roadgen_core::terrain::Tin;
 
@@ -121,6 +122,42 @@ pub(crate) struct Within {
     pub marks: Vec<Point3>,
 }
 
+/// What of the plan is wanted of a scene that is cut into squares: those with anything in
+/// them that touches one of some boxes.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Wanted {
+    pub boxes: Vec<[f64; 4]>,
+    /// The side of the squares, metres.
+    pub tile: f64,
+}
+
+impl Wanted {
+    pub fn touched(&self, bounds: [f64; 4]) -> bool {
+        self.boxes.iter().any(|&held| overlap(held, bounds))
+    }
+
+    /// Adds up which of it is anywhere near something with those bounds.
+    pub fn read(&self, bounds: [f64; 4], key: &mut Keyed) {
+        for held in self.boxes.iter().filter(|&&held| overlap(held, bounds)) {
+            held.iter().for_each(|&value| {
+                key.value(value);
+            });
+        }
+    }
+}
+
+/// The square of the plan a triangle is in: the one its middle is.
+pub(crate) fn square_of(corners: [Point3; 3], size: f64) -> [i32; 2] {
+    let middle = |of: fn(&Point3) -> f64| corners.iter().map(of).sum::<f64>() / 3.0;
+    [middle(|p| p.x), middle(|p| p.y)].map(|value| (value / size).floor() as i32)
+}
+
+/// The squares of the plan a box is in, by their numbers from the origin.
+pub(crate) fn squares_of(bounds: [f64; 4], size: f64) -> impl Iterator<Item = [i32; 2]> {
+    let [west, south, east, north] = bounds.map(|value| (value / size).floor() as i32);
+    (west..=east).flat_map(move |x| (south..=north).map(move |y| [x, y]))
+}
+
 impl Seams {
     /// The seams over `frame`, `[west, south, east, north]`.
     pub fn over(frame: [f64; 4], cell: f64) -> Seams {
@@ -180,6 +217,14 @@ impl Seams {
         };
         let (columns, rows) = (span(&self.xs, west, east), span(&self.ys, south, north));
         rows.flat_map(move |j| columns.clone().map(move |i| (i, j)))
+    }
+
+    /// A block and those round it, in the order of [`Seams::blocks`].
+    pub fn round(&self, (i, j): Block) -> impl Iterator<Item = Block> {
+        let (columns, rows) = (self.xs.len() - 1, self.ys.len() - 1);
+        let about = |at: usize, count: usize| at.saturating_sub(1)..(at + 2).min(count);
+        let across = about(i, columns);
+        about(j, rows).flat_map(move |j| across.clone().map(move |i| (i, j)))
     }
 
     /// Where the land's own nodes are inside a block: at every whole cell from the origin,

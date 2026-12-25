@@ -421,7 +421,8 @@ class Map:
         """The meshes of the map's 3D scene: the triangles `export_carla` writes, each
         with what it is and which IR elements it draws. All, or those of `elements`, of
         `classes` and touching `region`, `(west, south, east, north)`; cut into tiles;
-        with the assets' own. Kept until the map is edited."""
+        with the assets' own. Kept until the map is edited. With tiles and a region, on
+        fixed ground, no land is generated that is not there."""
     surface_revision: int
     revision: int
     editable: bool
@@ -669,12 +670,20 @@ class Map:
     def asset(self, asset_id: str) -> dict[str, Any]: ...
     def asset_model(self, asset_id: str) -> dict[str, Any]:
         """What the asset's file has: `files`, `materials`, `triangles` and `bounds`."""
-    def asset_meshes(self, assets: Optional[Sequence[str]] = None) -> list[Mesh]:
+    def asset_meshes(
+        self,
+        assets: Optional[Sequence[str]] = None,
+        region: Optional[tuple[float, float, float, float]] = None,
+    ) -> list[Mesh]:
         """The assets' meshes, where they stand, each followed by the one that joins
-        it to the ground if one does: what completes `meshes`."""
-    def asset_states(self) -> list[dict[str, Any]]:
+        it to the ground if one does: what completes `meshes`. All, or those of
+        `assets` that touch `region`."""
+    def asset_states(
+        self, region: Optional[tuple[float, float, float, float]] = None
+    ) -> list[dict[str, Any]]:
         """`assets`' values once joined to the ground, with `file`, `bounds`, `grounds`
-        and the digests `join` and `draped`: what tells whether one has changed."""
+        and the digests `join` and `draped`: what tells whether one has changed.
+        Of all, or of those that touch `region`."""
     def contacts(self) -> dict[str, dict[str, Any]]:
         """How each asset meets the ground: `gap`, `position`, `grounds`, `joined`,
         `mode`, and in `anchors` how each of its attachments came out: `name`, `mode`,
@@ -688,6 +697,7 @@ class Map:
         fold: float = 45.0,
         flicker: float = 0.002,
         clearance: float = 4.5,
+        overlap: float = 0.05,
     ) -> list[dict[str, Any]]:
         """What is wrong with how the assets stand: `asset`, `kind`, `value`, `limit`,
         `position`, `attachment`, `with`."""

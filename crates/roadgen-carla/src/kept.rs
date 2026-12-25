@@ -8,7 +8,7 @@ use roadgen_core::terrain::TinError;
 use crate::blocks::{Bare, Held, Place};
 use crate::environment::tin::Triangulated;
 use crate::scene::SceneMesh;
-use crate::terrain::Sheet;
+use crate::terrain::Made;
 
 /// What came of generating a map, for the next time one is: whatever would come out the
 /// same is taken from here. It makes no difference to what comes out, only to how long
@@ -17,7 +17,7 @@ use crate::terrain::Sheet;
 pub struct Kept {
     pub(crate) bare: Held<Place, Bare>,
     pub(crate) tin: Held<Place, Result<Triangulated, TinError>>,
-    pub(crate) pieces: Held<Place, Vec<Sheet>>,
+    pub(crate) pieces: Held<Place, Made>,
     pub(crate) squares: Held<Place, Option<Arc<SceneMesh>>>,
     pub(crate) meshes: Held<String, Vec<Arc<SceneMesh>>>,
     spent: Mutex<Vec<(&'static str, Duration)>>,

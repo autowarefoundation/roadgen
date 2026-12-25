@@ -142,6 +142,7 @@ its `value`, the `limit` it is past, its `position` and what it is `with`:
 | `normal_discontinuity` | degrees an apron or a stitched strip turns at its edge |
 | `z_fighting` | square metres that lie in a generated face |
 | `road_intrusion` | metres over a carriageway, when that is less than `clearance` |
+| `overlap` | metres of thickness of what two assets that are not joined have in common |
 
 `evaluate.scene(m)` has them under `assets`, as `faults`.
 
@@ -336,9 +337,19 @@ from any one thread.
 ### Tiles
 
 `tile_size` cuts the generated meshes into squares by the triangles' centres: every
-triangle is in one tile, and the vertices along a border are the same numbers on both sides.
+triangle is in one tile, and along a border the vertices, their normals and their texture
+coordinates are those of the surface before it was cut, on both sides: no light breaks there.
 Each mesh has its vertices about a point of its own, so single precision is enough far
-from the origin. `region=(west, south, east, north)` loads part of a map.
+from the origin.
+
+`region=(west, south, east, north)` loads part of a map, and comes to what the whole of it
+would have there. With tiles, no more land is generated than that needs, and than the ground
+needs under the assets that are joined there. That
+is so where the ground is fixed (`fix_ground`) and no bridge or tunnel is on the map; the land
+is otherwise one triangulation, which is made whole and only cut there. The roads are always
+made everywhere, since the ground is as high as they say, which takes a small part of the
+time: of a town of 176 km of road, 400 m each way came in 0.34 s and all of it in 1.9 s,
+without Blender. An asset that is joined to a road, a lane or an object by its ID has all of it generated.
 
 ### What a camera needs of it
 
@@ -433,7 +444,7 @@ What an edit makes again does not grow with the map, and what goes to Blender do
 | --- | --- | --- | --- |
 | blocks of the IR's land made, of all | 8 of 100 | 7 of 324 | 8 of 2209 |
 | blocks of the drawn land | 10 of 100 | 8 of 324 | 8 of 2209 |
-| tiles of the land | 21 of 121 | 20 of 441 | 23 of 3136 |
+| tiles of the land looked at, its light being shared with those beside it | 52 of 121 | 50 of 441 | 48 of 3136 |
 | meshes of roads and objects | 16 of 205 | 15 of 1621 | 14 of 17161 |
 | bytes of mesh that are new | 405 kB | 385 kB | 403 kB |
 | to find what is different | 75 ms | 199 ms | 1370 ms |
@@ -819,9 +830,9 @@ give points, pictures and poses.
   the IR is built again after any edit but an asset's.
 - `manager.dependencies()` is to be asked. What is made again is decided by the digests of
   what each thing is made from, and not by that graph.
-- `inspect_joins` holds assets against what is generated and against what they are joined to,
-  and not against every other asset: two that stand in one another are not found.
-  `floating`, `gap` and `penetration` are of the ground: of what is joined sideways or to
+- `inspect_joins` finds two assets in one another by lines straight up, forty each way over
+  where their boxes meet: a part thinner than there is between those can be missed, and a
+  model that is open, whose surface closes nothing in, stands in nothing. `floating`, `gap` and `penetration` are of the ground: of what is joined sideways or to
   another asset, `unmet` and `boundary_discontinuity` tell.
 - `building` and `structure` as targets mean the generated ones. One an asset replaces is
   joined to by its ID or the asset's.
@@ -849,6 +860,7 @@ give points, pictures and poses.
 - How strong the sun, the fog and the exposure of an environment are in Unreal is worked out
   and not measured there. An overlay on a model that was put on the map is not in CARLA's
   package: it is on what the map generates.
-- Fog is worked out from the depth after rendering, so it dims nothing's light.
+- Fog is worked out from the depth after rendering unless it is `fog="volume"`, and then dims
+  nothing's light.
 - Nothing of the package was run in Unreal with models on the map: its files are tested, and
   its script against a stand-in for Unreal's Python.

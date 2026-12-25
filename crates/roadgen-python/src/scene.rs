@@ -16,8 +16,10 @@ use roadgen_carla::assets::{Model, ModelMaterial};
 use roadgen_carla::materials::MATERIALS;
 use roadgen_carla::measure::Measure;
 use roadgen_carla::raster::{self, View};
+use roadgen_carla::scene::Reach;
 use roadgen_carla::simplify::{simplify, Aim};
 use roadgen_carla::{SceneAsset, SceneMesh, Surface, SurfaceConfig};
+use roadgen_core::geometry::plan::overlap;
 use roadgen_core::geometry::Point3;
 use roadgen_core::semantics::SemanticClass;
 
@@ -361,31 +363,98 @@ impl PyMesh {
 
 /// What the map generates, kept until something it is generated from changes.
 pub(crate) struct KeptScene {
-    /// The settings it was generated with, in words.
-    key: String,
+    /// What it was generated with.
+    config: roadgen_carla::PackageConfig,
+    tile: Option<f64>,
     pub(crate) surface: Surface,
 }
 
 impl PyMap {
-    /// Generates the scene's surface, unless the one that is kept is it.
+    /// Generates the scene's surface, unless the one that is kept is it. With a `region`,
+    /// what of it touches that and what the assets there need, where it is cut into tiles:
+    /// the ground is otherwise one mesh, and in the region or not. Has what the assets reach
+    /// when it was made with that in mind.
     pub(crate) fn ensure_surface(
         &mut self,
         py: Python<'_>,
         config: &roadgen_carla::PackageConfig,
         tile: Option<f64>,
-    ) {
-        let key = format!(
-            "{} {:?} {:?} {:?} {tile:?}",
-            config.map, config.buildings, config.furniture, config.surfaces
-        );
-        if self.scene.as_ref().is_some_and(|kept| kept.key == key) {
-            return;
-        }
+        region: Option<Box4>,
+    ) -> Vec<Reach> {
         let map = self.built.as_ref().expect("built before its scene is");
-        let kept = &self.kept;
-        let surface = py.detach(|| Surface::build_with(map, config, tile, kept));
-        self.scene = Some(Arc::new(KeptScene { key, surface }));
+        let held = self.scene.as_ref().filter(|kept| {
+            let was = &kept.config;
+            (
+                &was.map,
+                was.buildings,
+                &was.furniture,
+                was.surfaces,
+                kept.tile,
+            ) == (
+                &config.map,
+                config.buildings,
+                &config.furniture,
+                config.surfaces,
+                tile,
+            )
+        });
+        if held.is_some_and(|kept| kept.surface.is_whole()) {
+            return Vec::new();
+        }
+        let shelf = &mut self.shelf;
+        // What is no number is nowhere, and there is no having all that is there.
+        let region = region.filter(|region| !region.iter().any(|value| value.is_nan()));
+        let near = tile.zip(region).and_then(|(tile, region)| {
+            let reaches = py.detach(|| roadgen_carla::scene::reaches(map, config, shelf))?;
+            Some((tile, region, reaches))
+        });
+        let enough = |kept: &Arc<KeptScene>| {
+            near.as_ref().is_some_and(|(_, region, reaches)| {
+                kept.surface.lacking(*region, reaches).is_empty()
+            })
+        };
+        if !held.is_some_and(enough) {
+            let kept = &self.kept;
+            let surface = py.detach(|| match &near {
+                Some((tile, region, reaches)) => {
+                    Surface::build_near(map, config, *tile, *region, reaches, kept)
+                }
+                None => Surface::build_with(map, config, tile, kept),
+            });
+            self.scene = Some(Arc::new(KeptScene {
+                config: config.clone(),
+                tile,
+                surface,
+            }));
+        }
+        near.map_or(Vec::new(), |(_, _, reaches)| reaches)
     }
+
+    /// Has the ground under the assets, or those that touch a region: of the scene that is
+    /// kept, tiled or not, since the ground is the same.
+    pub(crate) fn ensure_ground(
+        &mut self,
+        py: Python<'_>,
+        config: &roadgen_carla::PackageConfig,
+        region: Option<Box4>,
+    ) -> Vec<Reach> {
+        let Some(kept) = self.scene.clone() else {
+            return self.ensure_surface(py, config, None, None);
+        };
+        let config = roadgen_carla::PackageConfig {
+            assets: config.assets.clone(),
+            ..kept.config.clone()
+        };
+        self.ensure_surface(py, &config, kept.tile, region)
+    }
+}
+
+/// West, south, east and north of a part of the plan.
+pub(crate) type Box4 = [f64; 4];
+
+/// Whether a box touches a region, or none is asked for.
+pub(crate) fn touches([low, high]: [[f64; 3]; 2], region: Option<Box4>) -> bool {
+    region.is_none_or(|region| overlap([low[0], low[1], high[0], high[1]], region))
 }
 
 /// Every setting of a surface, by the name Python gives it.
@@ -424,7 +493,9 @@ impl PyMap {
     ///
     /// `tile_size` cuts the scene into squares of the plan that many metres across,
     /// each triangle whole and in one of them, so that an edit changes the meshes of
-    /// the squares it is in and no others.
+    /// the squares it is in and no others. With it, no land is generated that is not in the
+    /// `region` and nothing else is cut, as far as the ground is fixed (`fix_ground`) or the
+    /// map states it: otherwise it is one triangulation, and has to be made whole.
     ///
     /// What is generated is kept until the map is edited: asking again, or after
     /// nothing but assets changed, generates nothing.
@@ -447,7 +518,7 @@ impl PyMap {
         furniture: Option<bool>,
         elements: Option<Vec<String>>,
         classes: Option<Vec<String>>,
-        region: Option<(f64, f64, f64, f64)>,
+        region: Option<Box4>,
         tile_size: Option<f64>,
         assets: bool,
     ) -> PyResult<Vec<PyMesh>> {
@@ -463,7 +534,7 @@ impl PyMap {
             })
             .collect::<PyResult<Vec<_>>>()?;
         let config = self.carla_config(name, None, buildings, None, None, None, None, furniture)?;
-        self.ensure_surface(py, &config, tile_size);
+        let reaches = self.ensure_surface(py, &config, tile_size, region);
         let map = self.built.as_ref().expect("just built");
         let surface = &self.scene.as_ref().expect("just generated").surface;
         // Nothing of a model shows in what is generated but where the ground is cut for
@@ -471,7 +542,7 @@ impl PyMap {
         let cut = |asset: &roadgen_core::Asset| asset.attachments.iter().any(|held| held.cut);
         let standing = match assets || map.assets.iter().any(cut) {
             true => surface
-                .stand(map, &config, &mut self.shelf, false)
+                .stand(map, &config, &mut self.shelf, false, &reaches)
                 .map_err(value_error)?,
             false => Vec::new(),
         };
@@ -485,14 +556,11 @@ impl PyMap {
         }
         meshes.retain(|mesh| {
             let inner = &mesh.inner;
-            let [low, high] = inner.bounds;
             (classes.is_empty() || classes.contains(&inner.class))
                 && elements.as_ref().is_none_or(|wanted| {
                     inner.mesh.elements.iter().any(|held| wanted.contains(held))
                 })
-                && region.is_none_or(|(west, south, east, north)| {
-                    low[0] <= east && high[0] >= west && low[1] <= north && high[1] >= south
-                })
+                && touches(inner.bounds, region)
         });
         Ok(meshes)
     }

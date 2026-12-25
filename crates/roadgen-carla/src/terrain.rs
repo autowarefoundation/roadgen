@@ -43,7 +43,7 @@ use crate::structures::{Bore, Deck};
 use crate::surfaces::Ordinals;
 use crate::tags::{mesh_name, Role};
 
-pub(crate) use patchwork::Patchwork;
+pub(crate) use patchwork::{Made, Patchwork};
 
 /// One side of one road section, as the land sees it.
 pub struct Flank {
