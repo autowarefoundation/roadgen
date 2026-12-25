@@ -104,8 +104,8 @@ def town(blocks, assets, root):
 class Unseen:
     """In place of Blender's scene: it is looked at and nobody draws it."""
 
-    def __init__(self, road_map, tile):
-        self.manager = SceneManager(road_map, tile_size=tile)
+    def __init__(self, road_map, tile_size):
+        self.manager = SceneManager(road_map, tile_size=tile_size)
         self.manager.update()
 
     @property
@@ -115,8 +115,12 @@ class Unseen:
     def apply(self, patch):
         return patch
 
+    def close(self):
+        pass
+
 
 def measure(blocks, assets, tile, render, drawn):
+    """`drawn` is what draws the scene of a map in tiles of a size."""
     out = {"blocks": blocks, "assets": assets, "tile_size": tile}
     root = tempfile.mkdtemp(prefix="roadgen-benchmark-")
     clock = time.perf_counter
@@ -134,7 +138,7 @@ def measure(blocks, assets, tile, render, drawn):
         sum(m.reference_line(r)[-1][0] for r in m.road_ids() if not r.startswith("road/x")) / 1000
     )
     start = clock()
-    scene = blender.import_map(m, clear=True, tile_size=tile) if drawn else Unseen(m, tile)
+    scene = drawn(m, tile_size=tile)
     out["first_scene_s"] = clock() - start
     out["objects"] = len(scene.state.objects)
     whole = out["first_meshes_s"] + out["first_scene_s"]
@@ -191,12 +195,13 @@ def measure(blocks, assets, tile, render, drawn):
     edit("back again", lambda: m.restore(before))
     edit("a hill", lambda: m.add_hill([(100, 125, 0), (150, 125, 0)], 60.0, 4.0))
     out["peak_memory_mb"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
-    if render and drawn:
+    if render:
         camera = Camera("c", 640, 400, 420, pose=Transform.looking_at((40, -2, 9), (120, 0, 6)))
         for name, passes in (("rgb", ("rgb",)), ("masks", ("depth", "semantic", "instance"))):
             start = clock()
             scene.render(os.path.join(root, "out"), [camera], passes=passes)
             out["render_%s_s" % name] = clock() - start
+    scene.close()
     return out
 
 
@@ -243,13 +248,18 @@ def main():
     parser.add_argument("--assets", type=int, nargs="+", default=[200])
     parser.add_argument("--tile", type=float, default=100.0)
     parser.add_argument("--render", action="store_true")
-    parser.add_argument("--no-blender", action="store_true", help="the map's side alone")
+    where = parser.add_mutually_exclusive_group()
+    where.add_argument("--worker", action="store_true", help="Blender in a process of its own")
+    where.add_argument("--no-blender", action="store_true", help="the map's side alone")
     parser.add_argument("--out")
     args = parser.parse_args()
+    drawn = lambda *of, **settings: blender.import_map(*of, clear=True, **settings)  # noqa: E731
+    if args.worker or args.no_blender:
+        drawn = blender.Worker if args.worker else Unseen
     runs = []
     for blocks in args.blocks:
         for assets in args.assets:
-            run = measure(blocks, assets, args.tile, args.render, not args.no_blender)
+            run = measure(blocks, assets, args.tile, args.render and not args.no_blender, drawn)
             runs.append(run)
             print(
                 "%.1f km of road, %d objects (%d assets), %d triangles: meshes %.2f s, scene %.2f s"

@@ -146,9 +146,8 @@ scene = blender.import_map(m, tile_size=100.0)
 scene.set_camera("front", intrinsics=K, extrinsics=camera_to_map, size=(1920, 1080))
 scene.render("before/")
 m.update_asset("house", position=(12, 20, 0))
-before = scene.state
 patch = scene.update()                         # ScenePatch(UPDATE_TRANSFORM=1)
-scene.render("after/", cameras=scene.manager.affected_cameras(patch, cameras, before))
+scene.render("after/", cameras=scene.manager.affected_cameras(patch, cameras))
 ```
 
 A `SceneState` has every object by ID, with the digest of its mesh. A `ScenePatch` is what
@@ -159,14 +158,50 @@ is different between two, from one `revision` to another:
 
 The change is found by comparing results and not by guessing them from the edit: a mesh
 whose digest is the same is the same, whatever was edited. `manager.dependencies()` is the
-graph of what is made from what, to ask beforehand. Applying a patch twice does nothing the
-second time; one that is for another revision is not applied, and the scene is brought to
-the patch's state by comparing it with that instead. An object somebody deleted comes back;
+graph of what is made from what, to ask beforehand. An object somebody deleted comes back;
 one somebody added is never touched. Every object has its elements, asset, class, instance
 number, tile and how it was made as custom properties.
 
 Meshes go to Blender as arrays, or through files named by their digest: never as text.
 Assets of one file share one mesh.
+
+### A Blender that stays open
+
+```python
+project = Project.open("place/")
+session = project.open_blender_session()       # goes on from scene.blend, if there is one
+baseline = project.checkpoint()
+with project.transaction():
+    project.map.update_road("road/a", elevation=heights)
+    project.map.update_asset("sign", position=(12, 4, 0))
+patch = project.update()
+session.apply(patch)
+session.render(cameras=project.affected_cameras(patch), quality="preview")
+...                                            # and then project.commit(blend=True), or
+project.restore(baseline)
+session.apply(project.update())
+```
+
+The session is a `blender.Scene` in this process when it has `bpy`. Otherwise, or with
+`worker=True`, it is a `blender.Worker`: a Blender beside this process with the same `apply`,
+`update`, `render` and `save`, which is sent only what is different and is started once.
+
+What can be counted on, in either:
+
+- A patch is applied whole or not at all. When something fails half way — a model that cannot
+  be read, no memory — the error is raised and the objects, their meshes, materials, places
+  and collections, and the sky, are the ones there were. The next `update` tries again.
+- A patch twice is a patch once. One that a later patch has overtaken is refused with
+  `StalePatch`, though it be from the very revision the scene is at. When one was missed, the
+  next brings the scene to where it leads, by comparing.
+- An object keeps its instance number, and has it again if it is removed and comes back.
+- The `.blend`, whoever saves it, has the revision, the numbers and what every object is, and
+  `blender.open_scene` or another session goes on from there without making it again.
+- A worker's Blender that stops is an error in the call it was in. The next call starts
+  another with the same scene. What was not saved of somebody's own in it is lost.
+
+Blender's data is for its main thread, and anything else is refused; a `Worker` can be used
+from any one thread.
 
 ### Tiles
 
@@ -183,19 +218,24 @@ first number is to find what is different, the second to change it in Blender:
 
 | | 2.5 km of road, 1000 assets, 1775 objects | 17.6 km, 1000 assets, 5018 objects |
 | --- | --- | --- |
-| built: meshes, then the scene | 0.02 s + 2.2 s | 0.10 s + 12 s |
-| nothing changed | 0.1 + 2 ms | 0.1 + 6 ms |
-| one asset moved | 20 + 5 ms | 41 + 13 ms |
-| one asset swapped | 24 + 51 ms | 40 + 152 ms |
-| the sky | 23 + 18 ms | 49 + 49 ms |
-| one look | 29 + 6 ms | 80 + 15 ms |
-| one lane wider | 64 + 71 ms | 156 + 99 ms |
-| one road higher | 59 + 332 ms | 175 + 102 ms |
-| one road more | 62 + 44 ms | 154 + 100 ms |
-| back to before that | 32 + 94 ms | 60 + 203 ms |
-| a hill | 65 + 75 ms | 145 + 117 ms |
-| rendered, 640 × 400: colours; masks | 3.4 s; 0.7 s | 3.9 s; 1.9 s |
+| built: meshes, then the scene | 0.01 s + 1.1 s | 0.08 s + 3.0 s |
+| nothing changed | 0.1 + 2 ms | 0.1 + 5 ms |
+| one asset moved | 20 + 4 ms | 35 + 11 ms |
+| one asset swapped | 23 + 43 ms | 32 + 125 ms |
+| the sky | 23 + 17 ms | 41 + 39 ms |
+| one look | 28 + 4 ms | 62 + 10 ms |
+| one lane wider | 51 + 72 ms | 115 + 191 ms |
+| one road higher | 51 + 282 ms | 126 + 183 ms |
+| one road more | 45 + 41 ms | 115 + 66 ms |
+| back to before that | 26 + 67 ms | 48 + 148 ms |
+| a hill | 45 + 59 ms | 114 + 107 ms |
+| rendered, 640 × 400: colours; masks | 2.7 s; 0.6 s | 3.3 s; 1.7 s |
 | most memory | 364 MB | 887 MB |
+
+With a `Worker` the scene of 5018 objects was there after 4.0 s with its Blender started, and an
+edit took about 10 ms more. A mesh that is changed is made beside the old one, which goes when
+the whole patch is through: about 2.5 ms for each in a scene of that size, which is most of
+what a wider lane takes, and is what having it all back costs.
 
 What an edit makes again does not grow with the map, and what goes to Blender does not:
 
@@ -206,13 +246,14 @@ What an edit makes again does not grow with the map, and what goes to Blender do
 | tiles of the land | 21 of 121 | 20 of 441 | 23 of 3136 |
 | meshes of roads and objects | 16 of 205 | 15 of 1621 | 14 of 17161 |
 | bytes of mesh that are new | 405 kB | 385 kB | 403 kB |
-| to find what is different | 59 ms | 175 ms | 1180 ms |
+| to find what is different | 51 ms | 126 ms | 1180 ms |
 
 The last line does grow, by about 7 ms a kilometre of road: every element is still built from
 what the map was told, and has its digest compared. That is what there is left to do again
 whatever was edited.
 
-`python examples/benchmark_scene.py --blocks 2 6 --assets 1000 --render` measures it, and
+`python examples/benchmark_scene.py --blocks 2 6 --assets 1000 --render` measures it,
+`--worker` the same in a process of its own, and
 `--no-blender` the map's side alone, for `--blocks 20` and more. The file of `--out` has the
 stages too.
 
@@ -331,7 +372,8 @@ each with its `parent`; `project.head` is the one it is at, and
 `project.prune(keep=[...])` forgets the rest. `restore` checks every
 file it needs before it touches anything. It loses what was not kept: `checkpoint` first.
 
-`python examples/edit_loop.py out/` goes round that loop with numbers and no Blender.
+`python examples/edit_loop.py out/` goes round that loop with numbers and no Blender. `python
+examples/blender_session.py out/` does with one that stays open, against pictures.
 
 ## Installing
 
@@ -349,6 +391,8 @@ give points, pictures and poses.
 
 ## What it does not do
 
+- A Blender session draws the whole scene the manager looks at. Tiles are not loaded and let go
+  by where a camera is, and what a user undoes in Blender's window is not followed: `resync`.
 - An edit makes only the land it reaches again if the ground is fixed and there is no pit, heap,
   river, corridor, bridge or tunnel on the map; the whole of it otherwise. Every element of
   the IR is built again after any edit but an asset's.

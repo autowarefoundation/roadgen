@@ -5,6 +5,7 @@ import json
 import pytest
 
 import roadgen
+from roadgen.blender import bev_camera
 from roadgen.frames import Camera, Transform
 from roadgen.modeling import Model, attach
 from roadgen.scene import OPERATIONS, DependencyGraph, SceneManager, ScenePatch, SceneState
@@ -264,9 +265,14 @@ def test_only_the_cameras_that_could_see_it(town, manager):
     before = manager.state
     town.update_asset("a", position=(51, 20, 1.5))
     patch = manager.update()
-    seen = manager.affected_cameras(patch, cameras, before)
-    assert [camera.name for camera in seen] == ["at"]
+    over = [bev_camera("over", (51, 20, 0), (4, 4)), bev_camera("beside", (80, 20, 0), (4, 4))]
+    for seen in (
+        manager.affected_cameras(patch, cameras + over),
+        manager.affected_cameras(patch, cameras + over, before),
+    ):
+        assert seen == [cameras[0], over[0]]
     # Without what was there before, any of them may have seen it.
+    patch.was = None
     assert manager.affected_cameras(patch, cameras) == cameras
     assert manager.affected_cameras(manager.update(), cameras, before) == []
 

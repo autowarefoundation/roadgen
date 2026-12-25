@@ -30,6 +30,7 @@ import json
 import math
 import os
 import tempfile
+import uuid
 
 __all__ = [
     "OPERATIONS",
@@ -226,12 +227,27 @@ class SceneState:
                 stale = {entry.get("mesh") for entry in before["objects"].values()}
             except (ValueError, KeyError, AttributeError):
                 pass
+        written = self._write_meshes(folder, self._meshes)
+        _remove_meshes(folder, stale - self._meshes.keys() - {None})
+        document = _with_files(self.document, lambda file: _relative(file, directory))
+        environment = document.pop("environment")
+        document["cache"] = cache
+        for name, value in (
+            ("scene_manifest.json", document),
+            ("environment.json", environment),
+        ):
+            _write_json(os.path.join(directory, name), value)
+        return written
+
+    def _write_meshes(self, folder, names):
+        """Writes the meshes of these digests that are not in the folder yet, and returns
+        how many those were."""
         written = 0
-        for name, held in self._meshes.items():
+        for name in names:
             path = os.path.join(folder, name + ".bin")
-            stale.discard(name)
             if os.path.exists(path):
                 continue
+            held = self._meshes[name]
             if isinstance(held, str):
                 with open(held, "rb") as file:
                     data = file.read()
@@ -248,19 +264,28 @@ class SceneState:
                 )
             _write(path, data)
             written += 1
-        for name in stale - {None}:
-            path = os.path.join(folder, name + ".bin")
-            if os.path.exists(path):
-                os.remove(path)
-        document = _with_files(self.document, lambda file: _relative(file, directory))
-        environment = document.pop("environment")
-        document["cache"] = cache
-        for name, value in (
-            ("scene_manifest.json", document),
-            ("environment.json", environment),
-        ):
-            _write_json(os.path.join(directory, name), value)
         return written
+
+    @staticmethod
+    def after(before, told, folder):
+        """The state a patch's `told` leads to from `before`, with its meshes in `folder`."""
+        document, meshes = dict(told["document"]), {}
+        for part in ("objects", "materials"):
+            document[part] = dict(before.document[part]) if told["before"] is not None else {}
+            for name in told["gone"][part]:
+                del document[part][name]
+            document[part].update(told[part])
+        if told["before"] is not None:
+            meshes.update(before._meshes)
+        for name in told["gone"]["meshes"]:
+            meshes.pop(name, None)
+        for entry in told["objects"].values():
+            if entry["mesh"] is not None:
+                meshes[entry["mesh"]] = os.path.join(folder, entry["mesh"] + ".bin")
+        state = SceneState(document, meshes, before)
+        if state.revision != told["after"]:
+            raise ValueError("the scene is not the one the patch was made to lead to")
+        return state
 
     @classmethod
     def read(cls, directory):
@@ -277,6 +302,13 @@ class SceneState:
         )
         names = {entry["mesh"] for entry in document["objects"].values()} - {None}
         return cls(document, {name: os.path.join(folder, name + ".bin") for name in names})
+
+
+def _remove_meshes(folder, names):
+    for name in names:
+        path = os.path.join(folder, name + ".bin")
+        if os.path.exists(path):
+            os.remove(path)
 
 
 def _write(path, data):
@@ -314,14 +346,17 @@ class ScenePatch:
     `on` is `material` — and what is now true of it. `before` and `after` are the two
     states' revisions, and `state` is the second of them, where the meshes are.
 
-    A patch is for a scene at `before`. One that is at `after` has had it already; one at
-    anything else is not the scene it was made for, and has to be made to match `state`
-    from whatever it is.
+    A patch is for a scene at `before`. One that is at `after` has had it already.
+    `was` is the state at `before`, if it is known. The patches of one `SceneManager` say
+    in `order` whose they are and which of them: of two, the one made later has the higher
+    number, whatever the revisions are, and one that was missed can be told from one that
+    is out of date.
     """
 
-    def __init__(self, before, after, operations, state):
+    def __init__(self, before, after, operations, state, was=None, order=None):
         self.before, self.after = before, after
         self.operations, self.state = operations, state
+        self.was, self.order = was, order
 
     def __bool__(self):
         return bool(self.operations)
@@ -343,6 +378,31 @@ class ScenePatch:
         """The patch as plain values, for a log: its meshes by their digests."""
         return {"before": self.before, "after": self.after, "operations": self.operations}
 
+    def told(self):
+        """The patch as plain values, for a scene in another process: the objects and
+        materials that are not as they were, which of them and of the meshes are gone, and
+        the rest of the document. `SceneState.after` has the state again."""
+        rest, parts = dict(self.state.document), {}
+        gone = {"meshes": []}
+        if self.was is not None:
+            gone["meshes"] = list(self.was._meshes.keys() - self.state._meshes.keys())
+        for part in ("objects", "materials"):
+            old, new = {} if self.was is None else self.was.document[part], rest.pop(part)
+            gone[part] = [name for name in old if name not in new]
+            parts[part] = {
+                name: held
+                for name, held in new.items()
+                if old.get(name) is not held and old.get(name) != held
+            }
+        return {
+            "before": self.before,
+            "after": self.after,
+            "operations": self.operations,
+            "gone": gone,
+            **parts,
+            "document": rest,
+        }
+
     def __repr__(self):
         held = ", ".join("%s=%d" % item for item in self.counts().items())
         return "ScenePatch(%s)" % (held or "nothing")
@@ -352,7 +412,7 @@ class ScenePatch:
         """The patch from one `SceneState` to another. `before` may be `None`: nothing."""
         operations = []
         if before is not None and before.revision == after.revision:
-            return cls(before.revision, after.revision, operations, after)
+            return cls(before.revision, after.revision, operations, after, before)
         old = before.objects if before is not None else {}
         add = operations.append
         for name in old:
@@ -374,9 +434,8 @@ class ScenePatch:
                 operations.extend(_changes(name, was, entry))
         if before is None or before.around != after.around:
             add({"op": "UPDATE_ENVIRONMENT", "id": "environment"})
-        return cls(
-            before.revision if before is not None else None, after.revision, operations, after
-        )
+        revision = before.revision if before is not None else None
+        return cls(revision, after.revision, operations, after, before)
 
 
 def _changes(name, was, entry):
@@ -503,6 +562,8 @@ class SceneManager:
         self.looks = {}
         self.overlays = {}
         self.state = None
+        # Whose its patches are, and how many there have been.
+        self._name, self._count = uuid.uuid4().hex, 0
         self.cache = cache
         self._files = {}
         self._joined = {}
@@ -659,8 +720,15 @@ class SceneManager:
         if road_map is not None and road_map is not self.map:
             self.map = road_map
             self._joined = {}
-        patch = ScenePatch.between(self.state, self.look())
-        self.state = patch.state
+        return self.advance(self.look())
+
+    def advance(self, state):
+        """Has `state` as the last one seen, and returns the patch to it from the one
+        before."""
+        patch = ScenePatch.between(self.state, state)
+        self._count += 1
+        patch.order = self._name, self._count
+        self.state = state
         return patch
 
     def look(self):
@@ -674,14 +742,16 @@ class SceneManager:
             self._textures(),
         )
         seen, state = self._seen
+        last = self.state or state
         if seen != told or any(_written(file) != was for file, was in self._read.items()):
             # Nothing was, should this one not come to an end.
             self._seen, self._read = (None, None), {}
-            state = self._look()
+            state = self._look(last)
             self._seen = told, state
         return state
 
-    def _look(self):
+    def _look(self, last):
+        """The scene as a `SceneState`, with what is as it was in the `last`."""
         from ._roadgen import mesh_materials, semantic_classes
 
         road_map = self.map
@@ -783,12 +853,12 @@ class SceneManager:
             "materials": materials,
             **_under_sky(self.environment, self._hash),
         }
-        if self.state is not None:
+        if last is not None:
             # An asset that is as it was is the entry it had, whose digest is known.
-            for name, was in self.state.objects.items():
+            for name, was in last.objects.items():
                 if name in objects and objects[name] is not was and objects[name] == was:
                     objects[name] = was
-        return SceneState(document, meshes, self.state)
+        return SceneState(document, meshes, last)
 
     def _textures(self):
         """What `fetch_textures` left in the folder, and when."""
@@ -982,16 +1052,18 @@ class SceneManager:
         return DependencyGraph(self.state)
 
     def affected_cameras(self, patch, cameras, before=None):
-        """Those of `cameras`, `roadgen.frames.Camera`s, whose picture `patch` may have
-        changed: with anything it changed in the view, or the shadow of it, as it was in
-        `before`, the state it was made from, or is. A light or a material that changed
-        may show anywhere, and is all of them.
+        """Those of `cameras`, `roadgen.frames.Camera`s or `blender.bev_camera`s, whose
+        picture `patch` may have changed: with anything it changed in the view, or the
+        shadow of it, as it is or as it was in `before`, which is the state the patch was
+        made from unless another is given. The sky shows everywhere, and is all of them.
 
         Light that reaches the view by way of something that is not in it is not looked
         for: a white wall behind the camera makes a road a little lighter, and this does
         not say so."""
         if not patch:
             return []
+        if before is None:
+            before = patch.was
         if any(held["op"] == "UPDATE_ENVIRONMENT" for held in patch.operations):
             return list(cameras)
         touched = {held["id"] for held in patch.operations if held.get("on") == "material"}
@@ -1077,28 +1149,53 @@ def _shadow(environment):
     return (-x / fall, -y / fall)
 
 
+def _camera(held):
+    """A `Camera` again from its plain values; a view from above stays those."""
+    from .frames import Camera
+
+    return held if "metres_per_pixel" in held else Camera.from_dict(held)
+
+
 def _planes(camera):
-    """The camera's four sides, its near plane and its far one, each as a function that
+    """The camera's near plane, its far one and its four sides, each as a function that
     is negative outside."""
-    back = camera.pose.inverse()
+    from .frames import Transform
+
+    if isinstance(camera, dict):
+        camera = _camera(camera)
+    flat = isinstance(camera, dict)
+    if flat:
+        pose = Transform(camera["position"], camera["orientation"])
+        near, far = camera.get("near", 0.05), camera.get("far", 5000.0)
+    else:
+        pose, near, far = camera.pose, camera.near, camera.far
+    back = pose.inverse()
     rows, at = back.rotation(), back.position
 
     def seen(point):
         return [sum(a * b for a, b in zip(row, point)) + o for row, o in zip(rows, at)]
 
+    def of(function):
+        return lambda point: function(*seen(point))
+
+    ends = [of(lambda x, y, z: z - near), of(lambda x, y, z: far - z)]
+    if flat:
+        wide = camera["metres_per_pixel"] * camera["width"] / 2.0
+        high = camera["metres_per_pixel"] * camera["height"] / 2.0
+        return ends + [
+            of(lambda x, y, z: x + wide),
+            of(lambda x, y, z: wide - x),
+            of(lambda x, y, z: y + high),
+            of(lambda x, y, z: high - y),
+        ]
     left = (-0.5 - camera.cx) / camera.fx
     right = (camera.width - 0.5 - camera.cx) / camera.fx
     top = (-0.5 - camera.cy) / camera.fy
     bottom = (camera.height - 0.5 - camera.cy) / camera.fy
 
-    def of(function):
-        return lambda point: function(*seen(point))
-
-    return [
+    return ends + [
         of(lambda x, y, z: x - left * z),
         of(lambda x, y, z: right * z - x),
         of(lambda x, y, z: y - top * z),
         of(lambda x, y, z: bottom * z - y),
-        of(lambda x, y, z: z - camera.near),
-        of(lambda x, y, z: camera.far - z),
     ]
