@@ -8,10 +8,14 @@
 //! invariant the IR states is that every segment of a breakline is an edge of its
 //! surface, and this is the one place that can make it so.
 
+use std::sync::Arc;
+
 use roadgen_core::geometry::{Point3, Polyline3};
-use roadgen_core::terrain::{Tin, TinError};
+use roadgen_core::terrain::{Patch, Tin, TinError};
 use spade::handles::FixedVertexHandle;
 use spade::{ConstrainedDelaunayTriangulation, HasPosition, Point2, Triangulation};
+
+use crate::blocks::{each, place, rim, Bare, Block, Held, Key, Keyed, Place, Seams, Within};
 
 /// A line the land breaks along, before it is triangulated.
 pub struct Constraint {
@@ -45,6 +49,125 @@ impl HasPosition for Vertex {
     }
 }
 
+/// One block of the land, triangulated.
+#[derive(Debug)]
+pub struct Triangulated {
+    patch: Arc<Patch>,
+    /// Each stretch of a constraint in the block: its nodes, and of every segment between
+    /// two of them whether it is an edge.
+    runs: Vec<(Vec<Point3>, Vec<bool>)>,
+}
+
+/// [`build`], a block at a time, each a function of what is in it and on its edges: the
+/// blocks `kept` has of the same are not worked out again.
+///
+/// `constraints` are thinned already and cut where they cross a seam, and `bare` is every
+/// block's, in the order of [`Seams::blocks`].
+pub(crate) fn build_in_blocks(
+    seams: &Seams,
+    constraints: &[Constraint],
+    bare: &[Arc<Bare>],
+    kept: &Held<Place, Result<Triangulated, TinError>>,
+) -> Result<(Tin, Vec<Breakline>), TinError> {
+    /// All that a block is triangulated from, and which stretch of which line each run is.
+    struct Input<'a> {
+        bounds: [f64; 4],
+        rim: Vec<Point3>,
+        free: &'a [Point3],
+        runs: Vec<Vec<Point3>>,
+        of: Vec<(usize, usize)>,
+    }
+    let shared = seams.share(constraints.iter().map(|constraint| &constraint.points[..]));
+    let blocks: Vec<(Block, &Arc<Bare>)> = seams.blocks().zip(bare).collect();
+    let inputs: Vec<(Input, Key)> = each(&blocks, |&(block, bare)| {
+        let bounds = seams.bounds(block);
+        let nothing = Within::default();
+        let within = shared.get(&block).unwrap_or(&nothing);
+        let of = within.runs.iter().map(|(line, run)| (*line, run.first));
+        let runs = within.runs.iter().map(|(_, run)| run.points.clone());
+        let mut runs: Vec<Vec<Point3>> = runs.collect();
+        let rim = rim(bounds, bare.corners, &bare.stops, &within.marks, &mut runs);
+        let mut key = Keyed::new();
+        key.points(&rim).points(&bare.free);
+        for run in &runs {
+            key.points(run);
+        }
+        let input = Input {
+            bounds,
+            rim,
+            free: &bare.free,
+            runs,
+            of: of.collect(),
+        };
+        (input, key.done())
+    });
+    let wanted: Vec<(Place, Key)> = inputs
+        .iter()
+        .map(|(input, key)| (place(input.bounds), *key))
+        .collect();
+    let made = kept.renew(&wanted, |index| {
+        let input = &inputs[index].0;
+        triangulate(input.bounds, &input.rim, input.free, &input.runs)
+    });
+
+    let mut patches = Vec::with_capacity(made.len());
+    // Every constraint's stretches, from its start.
+    let mut stretches: Vec<Vec<_>> = constraints.iter().map(|_| Vec::new()).collect();
+    for (block, (input, _)) in made.iter().zip(&inputs) {
+        let block = block.as_ref().as_ref().map_err(Clone::clone)?;
+        patches.push(block.patch.clone());
+        for (&(line, first), run) in input.of.iter().zip(&block.runs) {
+            stretches[line].push((first, run));
+        }
+    }
+    let mut breaklines = Vec::new();
+    for (constraint, mut stretches) in constraints.iter().zip(stretches) {
+        stretches.sort_by_key(|&(first, _)| first);
+        let (mut points, mut segments): (Vec<Point3>, Vec<bool>) = Default::default();
+        for (_, (own, edges)) in stretches {
+            // Where one ends the next begins.
+            let joined = points.last().is_some_and(|last| own.first() == Some(last));
+            if !joined && !points.is_empty() {
+                segments.push(false);
+            }
+            points.extend(&own[usize::from(joined)..]);
+            segments.extend(edges);
+        }
+        let closed = constraint.closed && points.len() > 1 && points.last() == points.first();
+        if closed {
+            points.pop();
+        }
+        publish(
+            constraint,
+            pieces(&points, &segments, closed),
+            &mut breaklines,
+        );
+    }
+    Ok((Tin::of_patches(patches)?, breaklines))
+}
+
+fn triangulate(
+    bounds: [f64; 4],
+    rim: &[Point3],
+    free: &[Point3],
+    runs: &[Vec<Point3>],
+) -> Result<Triangulated, TinError> {
+    let points = rim.iter().chain(free).map(|&at| Vertex { at }).collect();
+    let mut cdt = ConstrainedDelaunayTriangulation::<Vertex>::bulk_load(points).unwrap_or_default();
+    let handles = insert(&mut cdt, runs);
+    let kept = constrain(&mut cdt, &handles, |_| false);
+    let (nodes, triangles) = faces(&cdt);
+    let runs = handles
+        .iter()
+        .zip(kept)
+        .map(|(own, segments)| (own.iter().map(|h| nodes[h.index()]).collect(), segments))
+        .collect();
+    let patch = Arc::new(Patch::new(bounds, nodes, triangles)?);
+    // Validation asks, and here there are threads to find out on.
+    patch.flaws();
+    Ok(Triangulated { patch, runs })
+}
+
 /// Triangulates `free` and `constraints` into one TIN, and says which stretches of
 /// each constraint are edges of it.
 pub fn build(
@@ -66,10 +189,30 @@ pub fn build(
             ..constraint
         })
         .collect();
-    let mut handles: Vec<Vec<FixedVertexHandle>> = Vec::with_capacity(constraints.len());
-    for constraint in &constraints {
-        let mut own = Vec::with_capacity(constraint.points.len());
-        for &at in &constraint.points {
+    let lines: Vec<&[Point3]> = constraints.iter().map(|c| &c.points[..]).collect();
+    let handles = insert(&mut cdt, &lines);
+    let kept = constrain(&mut cdt, &handles, |index| constraints[index].closed);
+    let (nodes, triangles) = faces(&cdt);
+
+    let mut breaklines = Vec::new();
+    for ((constraint, own), segments) in constraints.iter().zip(&handles).zip(&kept) {
+        let pieces = pieces(own, segments, constraint.closed)
+            .into_iter()
+            .map(|piece| piece.iter().map(|h| nodes[h.index()]).collect())
+            .collect();
+        publish(constraint, pieces, &mut breaklines);
+    }
+    Ok((Tin::new(nodes, triangles)?, breaklines))
+}
+
+type Triangles = ConstrainedDelaunayTriangulation<Vertex>;
+
+/// Puts every line's vertices in, and says which vertex of the triangulation each is.
+fn insert(cdt: &mut Triangles, lines: &[impl AsRef<[Point3]>]) -> Vec<Vec<FixedVertexHandle>> {
+    let mut handles: Vec<Vec<FixedVertexHandle>> = Vec::with_capacity(lines.len());
+    for line in lines {
+        let mut own = Vec::with_capacity(line.as_ref().len());
+        for &at in line.as_ref() {
             if let Ok(handle) = cdt.insert(Vertex { at }) {
                 if own.last() != Some(&handle) {
                     own.push(handle);
@@ -78,13 +221,20 @@ pub fn build(
         }
         handles.push(own);
     }
+    handles
+}
 
-    // Each constraint's segments, and whether each became a constraint edge.
-    let mut kept: Vec<Vec<bool>> = Vec::with_capacity(constraints.len());
-    for (constraint, own) in constraints.iter().zip(&handles) {
+/// Constrains every line's segments, and says of each whether it is an edge.
+fn constrain(
+    cdt: &mut Triangles,
+    handles: &[Vec<FixedVertexHandle>],
+    closed: impl Fn(usize) -> bool,
+) -> Vec<Vec<bool>> {
+    let mut kept: Vec<Vec<bool>> = Vec::with_capacity(handles.len());
+    for (index, own) in handles.iter().enumerate() {
         let mut segments = Vec::new();
         let count = own.len();
-        let pairs = if constraint.closed && count > 2 {
+        let pairs = if closed(index) && count > 2 {
             count
         } else {
             count.saturating_sub(1)
@@ -107,8 +257,12 @@ pub fn build(
             }
         }
     }
+    kept
+}
 
-    // The nodes in the triangulation's own order, so a handle's index is its node.
+/// The nodes in the triangulation's own order, so a handle's index is its node, and the
+/// triangles that are more than a sliver.
+fn faces(cdt: &Triangles) -> (Vec<Point3>, Vec<[u32; 3]>) {
     let nodes: Vec<Point3> = cdt.vertices().map(|vertex| vertex.data().at).collect();
     let triangles: Vec<[u32; 3]> = cdt
         .inner_faces()
@@ -118,28 +272,26 @@ pub fn build(
             ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs() / 2.0 >= Tin::MIN_AREA
         })
         .collect();
+    (nodes, triangles)
+}
 
-    let mut breaklines = Vec::new();
-    for ((constraint, own), segments) in constraints.iter().zip(&handles).zip(&kept) {
-        let pieces = pieces(own, segments, constraint.closed);
-        let several = pieces.len() > 1;
-        for (index, piece) in pieces.into_iter().enumerate() {
-            let points = piece.iter().map(|handle| nodes[handle.index()]);
-            let Ok(line) = Polyline3::new(points) else {
-                continue;
-            };
-            breaklines.push(Breakline {
-                kind: constraint.kind.clone(),
-                key: if several {
-                    format!("{}/{index}", constraint.key)
-                } else {
-                    constraint.key.clone()
-                },
-                line,
-            });
-        }
+/// Adds the breaklines a constraint came out as.
+fn publish(constraint: &Constraint, pieces: Vec<Vec<Point3>>, breaklines: &mut Vec<Breakline>) {
+    let several = pieces.len() > 1;
+    for (index, piece) in pieces.into_iter().enumerate() {
+        let Ok(line) = Polyline3::new(piece) else {
+            continue;
+        };
+        breaklines.push(Breakline {
+            kind: constraint.kind.clone(),
+            key: if several {
+                format!("{}/{index}", constraint.key)
+            } else {
+                constraint.key.clone()
+            },
+            line,
+        });
     }
-    Ok((Tin::new(nodes, triangles)?, breaklines))
 }
 
 /// Two vertices of one line nearer each other than this are one, metres.
@@ -156,7 +308,7 @@ pub const CLOSEST: f64 = 1.0;
 /// `points` with every vertex nearer than [`CLOSEST`] to the one kept before it
 /// left out. A line's ends are its ends still: the vertex before the last gives
 /// way to it, and on a closed line the last gives way to the first.
-fn thinned(points: &[Point3], closed: bool) -> Vec<Point3> {
+pub(crate) fn thinned(points: &[Point3], closed: bool) -> Vec<Point3> {
     let mut out: Vec<Point3> = Vec::with_capacity(points.len());
     for (index, &point) in points.iter().enumerate() {
         let Some(&last) = out.last() else {
@@ -188,11 +340,7 @@ fn thinned(points: &[Point3], closed: bool) -> Vec<Point3> {
 
 /// The runs of consecutive kept segments, as the vertices along each. A closed
 /// constraint kept whole comes back as one run whose last vertex is its first.
-fn pieces(
-    own: &[FixedVertexHandle],
-    segments: &[bool],
-    closed: bool,
-) -> Vec<Vec<FixedVertexHandle>> {
+fn pieces<T: Copy>(own: &[T], segments: &[bool], closed: bool) -> Vec<Vec<T>> {
     let count = own.len();
     if segments.is_empty() {
         return Vec::new();
@@ -213,7 +361,7 @@ fn pieces(
         0
     };
     let mut runs = Vec::new();
-    let mut current: Vec<FixedVertexHandle> = Vec::new();
+    let mut current: Vec<T> = Vec::new();
     for step in 0..segments.len() {
         let index = (start + step) % segments.len();
         if segments[index] {

@@ -14,7 +14,7 @@
 //! The road and the land already meet, vertex to vertex: the land is triangulated
 //! round the roads' edges. This is about what the generator knows nothing of.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use roadgen_buildings::plane::convex_hull;
 use roadgen_core::asset::{Asset, Attachment, JoinMode, JoinTarget, Placement};
@@ -34,8 +34,8 @@ const CELL: f64 = 8.0;
 #[derive(Debug)]
 pub struct Ground {
     meshes: Vec<Arc<SceneMesh>>,
-    /// `(mesh, triangle)` by the squares their boxes touch.
-    cells: Grid<(u32, u32)>,
+    /// The meshes' places in that by the squares their boxes touch.
+    places: Grid<u32>,
 }
 
 impl Default for Ground {
@@ -58,32 +58,26 @@ impl Ground {
             .filter(|entry| JoinTarget::Ground.takes(entry.class))
             .cloned()
             .collect();
-        let mut cells = Grid::new(CELL);
+        let mut places = Grid::new(CELL * 4.0);
         for (index, entry) in meshes.iter().enumerate() {
-            for (number, triangle) in entry.mesh.triangles.iter().enumerate() {
-                let corners = triangle.map(|corner| entry.mesh.positions[corner as usize]);
-                // A kerb's face is no place to stand.
-                if area(corners.map(plan)).abs() < 1e-12 {
-                    continue;
-                }
-                let [west, south, east, north] = bounds(&corners.map(plan));
-                cells.insert([west, south], [east, north], (index as u32, number as u32));
-            }
+            let [low, high] = entry.bounds;
+            places.insert([low[0], low[1]], [high[0], high[1]], index as u32);
         }
-        Ground { meshes, cells }
+        Ground { meshes, places }
     }
 
     /// The ground at `at`: of the surfaces over that spot, the one nearest `near` in
     /// height, which is what tells a bridge's deck from the road under it.
     pub fn at(&self, at: [f64; 2], near: f64, target: JoinTarget) -> Option<Footing<'_>> {
         let mut best: Option<Footing> = None;
-        for &(index, number) in self.cells.at(at[0], at[1]) {
-            let entry = &self.meshes[index as usize];
-            if !target.takes(entry.class) {
-                continue;
-            }
-            let corners = entry.mesh.triangles[number as usize]
-                .map(|corner| entry.mesh.positions[corner as usize]);
+        let over = self
+            .places
+            .at(at[0], at[1])
+            .map(|&index| &self.meshes[index as usize]);
+        let triangles = over
+            .filter(|entry| target.takes(entry.class))
+            .flat_map(|entry| entry.under(at).map(move |corners| (entry, corners)));
+        for (entry, corners) in triangles {
             let Some(height) = height_in(corners, at) else {
                 continue;
             };
@@ -95,6 +89,54 @@ impl Ground {
             }
         }
         best
+    }
+}
+
+/// A mesh's triangles by the squares their boxes touch, once somebody has asked: whoever
+/// has the same mesh the next time has them too.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Squares(OnceLock<Grid<u32>>);
+
+/// It says nothing of a mesh that the mesh does not.
+impl PartialEq for Squares {
+    fn eq(&self, _: &Squares) -> bool {
+        true
+    }
+}
+
+impl SceneMesh {
+    fn corners(&self, index: u32) -> [Point3; 3] {
+        self.mesh.triangles[index as usize].map(|corner| self.mesh.positions[corner as usize])
+    }
+
+    /// The triangles by where they are, but for those that stand on edge: a kerb's face is
+    /// no place to stand.
+    fn squares(&self) -> &Grid<u32> {
+        self.squares.0.get_or_init(|| {
+            let mut squares = Grid::new(CELL);
+            for index in 0..self.mesh.triangles.len() as u32 {
+                let corners = self.corners(index).map(plan);
+                if area(corners).abs() >= 1e-12 {
+                    let [west, south, east, north] = bounds(&corners);
+                    squares.insert([west, south], [east, north], index);
+                }
+            }
+            squares
+        })
+    }
+
+    /// The triangles that may be over a place in plan.
+    fn under(&self, at: [f64; 2]) -> impl Iterator<Item = [Point3; 3]> + '_ {
+        let found = self.squares().at(at[0], at[1]);
+        found.map(|&index| self.corners(index))
+    }
+
+    /// The triangles that may be in a box, once each.
+    fn across(&self, low: [f64; 2], high: [f64; 2]) -> impl Iterator<Item = [Point3; 3]> + '_ {
+        let mut found: Vec<u32> = self.squares().covering(low, high).copied().collect();
+        found.sort_unstable();
+        found.dedup();
+        found.into_iter().map(|index| self.corners(index))
     }
 }
 
@@ -477,14 +519,16 @@ impl Ground {
     fn crossings(&self, from: [f64; 2], to: [f64; 2], target: JoinTarget) -> Vec<f64> {
         let [west, south, east, north] = bounds(&[from, to]);
         let mut out: Vec<f64> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for &(index, number) in self.cells.covering([west, south], [east, north]) {
-            let entry = &self.meshes[index as usize];
-            if !target.takes(entry.class) || !seen.insert((index, number)) {
-                continue;
-            }
-            let corners = entry.mesh.triangles[number as usize]
-                .map(|corner| plan(entry.mesh.positions[corner as usize]));
+        let (low, high) = ([west, south], [east, north]);
+        let mut over: Vec<u32> = self.places.covering(low, high).copied().collect();
+        over.sort_unstable();
+        over.dedup();
+        let taken = over.iter().map(|&index| &self.meshes[index as usize]);
+        let triangles = taken
+            .filter(|entry| target.takes(entry.class))
+            .flat_map(|entry| entry.across(low, high));
+        for corners in triangles {
+            let corners = corners.map(plan);
             for side in 0..3 {
                 let (c, d) = (corners[side], corners[(side + 1) % 3]);
                 let (p, q) = (area([from, to, c]), area([from, to, d]));

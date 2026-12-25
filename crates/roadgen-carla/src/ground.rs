@@ -12,9 +12,15 @@
 //! vertex sits above the road at that vertex, and the land would come up through
 //! the road there.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use roadgen_core::geometry::plan::{bounds as box_of, overlap};
 use roadgen_core::geometry::{Curve3, Point3};
 use roadgen_core::map::Map;
+use roadgen_core::terrain::Patch;
 
+use crate::blocks::{corners, place, Bare, Keyed, Place, Seams};
 use crate::mesh::Mesh;
 use crate::surfaces::SurfaceConfig;
 use crate::tags::Role;
@@ -68,6 +74,8 @@ pub struct Field {
     x0: f64,
     y0: f64,
     cell: f64,
+    /// The whole cells from the origin to where it begins, if it is fixed there.
+    whole: Option<[f64; 2]>,
     columns: usize,
     rows: usize,
     /// Row-major from the south-west corner, `(columns + 1) * (rows + 1)` of them.
@@ -201,6 +209,7 @@ impl Field {
             x0,
             y0,
             cell,
+            whole: fixed.then(|| [(x0 / cell).round(), (y0 / cell).round()]),
             columns,
             rows,
             heights,
@@ -219,10 +228,29 @@ impl Field {
     /// that a point between vertices reads a height between theirs. Beyond the
     /// grid, the edge's height.
     pub fn height(&self, x: f64, y: f64) -> f64 {
-        let fx = ((x - self.x0) / self.cell).clamp(0.0, self.columns as f64 - 1e-9);
-        let fy = ((y - self.y0) / self.cell).clamp(0.0, self.rows as f64 - 1e-9);
-        let (i, j) = (fx.floor() as usize, fy.floor() as usize);
-        let (u, v) = (fx - i as f64, fy - j as f64);
+        let (i, j, u, v) = match self.whole {
+            None => {
+                let fx = ((x - self.x0) / self.cell).clamp(0.0, self.columns as f64 - 1e-9);
+                let fy = ((y - self.y0) / self.cell).clamp(0.0, self.rows as f64 - 1e-9);
+                let (i, j) = (fx.floor() as usize, fy.floor() as usize);
+                (i, j, fx - i as f64, fy - j as f64)
+            }
+            // Measured from the origin, so that it is the same to the last bit wherever
+            // the grid begins.
+            Some([west, south]) => {
+                let within = |value: f64, start: f64, count: usize| {
+                    let (whole, part) = ((value / self.cell).floor(), value / self.cell);
+                    match whole - start {
+                        at if at < 0.0 => (0, 0.0),
+                        at if at >= count as f64 => (count - 1, 1.0),
+                        at => (at as usize, part - whole),
+                    }
+                };
+                let (i, u) = within(x, west, self.columns);
+                let (j, v) = within(y, south, self.rows);
+                (i, j, u, v)
+            }
+        };
         // The cell is split along the diagonal from its north-west corner to its
         // south-east one.
         let (sw, se, nw, ne) = (
@@ -238,6 +266,19 @@ impl Field {
             // North-east of it: the triangle ne, nw, se.
             ne + (nw - ne) * (1.0 - u) + (se - ne) * (1.0 - v)
         }
+    }
+
+    /// The heights that [`Field::height`] reads anywhere in `[west, south, east, north]`.
+    pub(crate) fn over(&self, bounds: [f64; 4]) -> impl Iterator<Item = f64> + '_ {
+        let span = |low: f64, high: f64, start: f64, count: usize| {
+            let at = |value: f64| ((value - start) / self.cell).clamp(0.0, count as f64);
+            let first = (at(low) - 0.5).floor().max(0.0) as usize;
+            first..=((at(high) + 1.5).floor() as usize).min(count)
+        };
+        let columns = span(bounds[0], bounds[2], self.x0, self.columns);
+        let rows = span(bounds[1], bounds[3], self.y0, self.rows);
+        let stride = self.columns + 1;
+        rows.flat_map(move |j| columns.clone().map(move |i| self.heights[j * stride + i]))
     }
 
     /// Every vertex of the grid, at its height, row by row from the south-west.
@@ -257,6 +298,8 @@ pub const STATED_VERGE: f64 = 1.0;
 pub struct Stated<'a> {
     locators: Vec<roadgen_core::terrain::TinLocator<'a>>,
     nodes: Vec<Point3>,
+    /// The one surface there is, if it is of patches, and the seams between them.
+    patches: Option<(Seams, HashMap<Place, Arc<Patch>>)>,
     /// Every breakline but the roads' edges, which the land takes from the roads
     /// themselves, and the outline of every land cover.
     breaklines: Vec<Vec<Point3>>,
@@ -278,6 +321,8 @@ impl<'a> Stated<'a> {
                 (ring, cover_material(&cover.kind))
             })
             .collect();
+        let mut surfaces = map.tin_surfaces.iter().map(|surface| &surface.tin);
+        let only = surfaces.next().filter(|_| surfaces.next().is_none());
         Some(Stated {
             locators: map
                 .tin_surfaces
@@ -289,6 +334,11 @@ impl<'a> Stated<'a> {
                 .iter()
                 .flat_map(|surface| surface.tin.nodes().iter().copied())
                 .collect(),
+            patches: only.and_then(|tin| {
+                let patches = tin.patches().iter();
+                let placed = patches.map(|patch| (place(patch.bounds()), patch.clone()));
+                Some((Seams::of(tin)?, placed.collect()))
+            }),
             breaklines: map
                 .tin_breaklines
                 .iter()
@@ -321,9 +371,15 @@ impl<'a> Stated<'a> {
         Stated {
             locators: Vec::new(),
             nodes,
+            patches: None,
             breaklines,
             covers: Vec::new(),
         }
+    }
+
+    fn patch(&self, bounds: [f64; 4]) -> Option<&Patch> {
+        let (_, patches) = self.patches.as_ref()?;
+        patches.get(&place(bounds)).map(|patch| &**patch)
     }
 
     pub fn height(&self, x: f64, y: f64) -> Option<f64> {
@@ -394,6 +450,77 @@ impl Ground<'_> {
         match self {
             Ground::Field(field) => field.height(x, y),
             Ground::Stated(stated) => stated.height(x, y).unwrap_or(fallback),
+        }
+    }
+
+    /// Where the land is cut into blocks, if its points stay where they are and it can be.
+    pub(crate) fn seams(&self) -> Option<Seams> {
+        match self {
+            Ground::Field(field) => {
+                field.whole?;
+                let end = field.vertex(field.columns, field.rows);
+                Some(Seams::over([field.x0, field.y0, end.x, end.y], field.cell))
+            }
+            Ground::Stated(stated) => stated.patches.as_ref().map(|(seams, _)| seams.clone()),
+        }
+    }
+
+    /// Adds up all that is asked of the ground inside a block.
+    pub(crate) fn read(&self, bounds: [f64; 4], key: &mut Keyed) {
+        match self {
+            Ground::Field(field) => field.over(bounds).for_each(|height| {
+                key.value(height);
+            }),
+            Ground::Stated(stated) => {
+                if let Some(patch) = stated.patch(bounds) {
+                    key.points(patch.nodes());
+                    for corner in patch.triangles().iter().flatten() {
+                        key.number(u64::from(*corner));
+                    }
+                }
+                for (ring, material) in &stated.covers {
+                    if overlap(box_of(ring), bounds) {
+                        key.plan(ring).number(*material as u64);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The ground's own points in a block.
+    pub(crate) fn within(&self, seams: &Seams, block: (usize, usize)) -> Bare {
+        let bounds = seams.bounds(block);
+        let [west, south, east, north] = bounds;
+        match self {
+            Ground::Field(field) => {
+                let at = |x: f64, y: f64| Point3::new(x, y, field.height(x, y));
+                let free = seams.inner(block, field.cell).map(|[x, y]| at(x, y));
+                let stop = |x: f64, y: f64, whole: bool| whole.then(|| at(x, y));
+                Bare::of(bounds, field.cell, free.collect(), stop, at)
+            }
+            Ground::Stated(stated) => {
+                let nodes = stated.patch(bounds).map_or(&[][..], |patch| patch.nodes());
+                let on = |side: usize, p: &Point3| match side {
+                    0 => p.y == south,
+                    1 => p.x == east,
+                    2 => p.y == north,
+                    _ => p.x == west,
+                };
+                let edge = |p: &Point3| (0..4).filter(|&side| on(side, p)).count();
+                let along = |side| -> Vec<Point3> {
+                    let nodes = nodes.iter().filter(|p| on(side, p) && edge(p) == 1);
+                    nodes.copied().collect()
+                };
+                let corner = |[x, y]: [f64; 2]| {
+                    let node = nodes.iter().find(|p| p.x == x && p.y == y);
+                    *node.expect("a patch has a node at each of its corners")
+                };
+                Bare {
+                    free: nodes.iter().filter(|p| edge(p) == 0).copied().collect(),
+                    stops: [0, 1, 2, 3].map(along),
+                    corners: corners(bounds).map(corner),
+                }
+            }
         }
     }
 

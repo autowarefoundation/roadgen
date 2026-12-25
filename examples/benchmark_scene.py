@@ -4,9 +4,12 @@
 
 A square town of `blocks` by `blocks` crossroads 250 m apart, with a light, a stop line and
 a sign at every approach, land, and `assets` models of five kinds joined to the ground. Each
-line is one edit, brought into Blender: `map` is the edit itself, `scene` is
-`Scene.update`, which makes again what depends on it and changes that in Blender, and
-`whole` is how many times longer it would be to build the scene anew.
+line is one edit, brought into Blender: `map` is the edit itself; `look` is what it takes
+to make again what depends on it and find what is different; `blender` is the changing of
+that in Blender; and the last is how many times longer it would be to build the scene
+anew. The file `--out` names has more of each: how long every stage of the generation took,
+how many blocks of the land and how many meshes were made again and how many there are,
+and how many bytes of mesh went to Blender.
 
 Times are of the machine it is run on, which is written with them.
 """
@@ -25,6 +28,7 @@ from roadgen import blender
 from roadgen.environment import Environment
 from roadgen.frames import Camera, Transform
 from roadgen.modeling import Model
+from roadgen.scene import SceneManager
 
 BLOCK = 250.0
 KINDS = 5
@@ -97,7 +101,22 @@ def town(blocks, assets, root):
     return m
 
 
-def measure(blocks, assets, tile, render):
+class Unseen:
+    """In place of Blender's scene: it is looked at and nobody draws it."""
+
+    def __init__(self, road_map, tile):
+        self.manager = SceneManager(road_map, tile_size=tile)
+        self.manager.update()
+
+    @property
+    def state(self):
+        return self.manager.state
+
+    def apply(self, patch):
+        return patch
+
+
+def measure(blocks, assets, tile, render, drawn):
     out = {"blocks": blocks, "assets": assets, "tile_size": tile}
     root = tempfile.mkdtemp(prefix="roadgen-benchmark-")
     clock = time.perf_counter
@@ -110,11 +129,12 @@ def measure(blocks, assets, tile, render):
     out["first_meshes_s"] = clock() - start
     out["meshes"] = len(meshes)
     out["triangles"] = sum(mesh.triangle_count for mesh in meshes)
+    out["first_stages_ms"] = stages(m)
     out["road_km"] = (
         sum(m.reference_line(r)[-1][0] for r in m.road_ids() if not r.startswith("road/x")) / 1000
     )
     start = clock()
-    scene = blender.import_map(m, clear=True, tile_size=tile)
+    scene = blender.import_map(m, clear=True, tile_size=tile) if drawn else Unseen(m, tile)
     out["first_scene_s"] = clock() - start
     out["objects"] = len(scene.state.objects)
     whole = out["first_meshes_s"] + out["first_scene_s"]
@@ -125,15 +145,22 @@ def measure(blocks, assets, tile, render):
         start = clock()
         change()
         changed = clock()
-        patch = scene.update()
+        seen = scene.manager.update()
+        looked = clock()
+        patch = scene.apply(seen)
         done = clock()
-        out["edits"][name] = {
+        held = out["edits"][name] = {
             "map_ms": 1e3 * (changed - start),
-            "scene_ms": 1e3 * (done - changed),
+            "look_ms": 1e3 * (looked - changed),
+            "blender_ms": 1e3 * (done - looked),
             "whole": whole / (done - start),
             "surface_built": m.surface_revision != made,
             "operations": patch.counts(),
+            "mesh_bytes": sent(patch),
         }
+        if held["surface_built"]:
+            held["stages_ms"] = stages(m)
+            held["made"] = m.timings()["kept"]
 
     middle = "a%d" % (assets // 2 + 1 - (assets // 2 + 1) % 4 + 1)
     at = m.asset("asset/" + middle)["position"]
@@ -159,15 +186,33 @@ def measure(blocks, assets, tile, render):
             elevation=[(0, low), (length / 2, (low + high) / 2 + 0.5), (length, high)],
         ),
     )
+    before = m.snapshot()
+    edit("another road", lambda: m.add_road(lanes(), start=(40, 60, 6), end=(90, 95, 6), name="new"))
+    edit("back again", lambda: m.restore(before))
     edit("a hill", lambda: m.add_hill([(100, 125, 0), (150, 125, 0)], 60.0, 4.0))
     out["peak_memory_mb"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
-    if render:
+    if render and drawn:
         camera = Camera("c", 640, 400, 420, pose=Transform.looking_at((40, -2, 9), (120, 0, 6)))
         for name, passes in (("rgb", ("rgb",)), ("masks", ("depth", "semantic", "instance"))):
             start = clock()
             scene.render(os.path.join(root, "out"), [camera], passes=passes)
             out["render_%s_s" % name] = clock() - start
     return out
+
+
+def stages(m):
+    return {name: 1e3 * seconds for name, seconds in m.timings()["seconds"].items()}
+
+
+def sent(patch):
+    """The bytes of the meshes that a patch has Blender read, each once."""
+    meshes = {}
+    for held in patch.operations:
+        entry = patch.state.objects.get(held["id"])
+        if held["op"] in ("CREATE_OBJECT", "UPDATE_MESH") and entry and entry["mesh"]:
+            meshes[entry["mesh"]] = held["id"]
+    arrays = (patch.state.arrays(name) for name in meshes.values())
+    return sum(array.nbytes for held in arrays for array in held.values())
 
 
 def machine():
@@ -177,14 +222,18 @@ def machine():
             name = next(line.split(":")[1].strip() for line in file if "model name" in line)
     except (OSError, StopIteration):
         pass
-    import bpy
+    try:
+        from bpy import app
 
+        version = app.version_string
+    except ImportError:
+        version = None
     return {
         "cpu": name,
         "cores": os.cpu_count(),
         "gpu": None,  # rendered with the processor
         "python": platform.python_version(),
-        "blender": bpy.app.version_string,
+        "blender": version,
     }
 
 
@@ -194,12 +243,13 @@ def main():
     parser.add_argument("--assets", type=int, nargs="+", default=[200])
     parser.add_argument("--tile", type=float, default=100.0)
     parser.add_argument("--render", action="store_true")
+    parser.add_argument("--no-blender", action="store_true", help="the map's side alone")
     parser.add_argument("--out")
     args = parser.parse_args()
     runs = []
     for blocks in args.blocks:
         for assets in args.assets:
-            run = measure(blocks, assets, args.tile, args.render)
+            run = measure(blocks, assets, args.tile, args.render, not args.no_blender)
             runs.append(run)
             print(
                 "%.1f km of road, %d objects (%d assets), %d triangles: meshes %.2f s, scene %.2f s"
@@ -214,8 +264,16 @@ def main():
             )
             for name, held in run["edits"].items():
                 print(
-                    "  %-18s map %7.1f ms, scene %7.1f ms, %5.0fx  %s"
-                    % (name, held["map_ms"], held["scene_ms"], held["whole"], held["operations"])
+                    "  %-18s map %6.1f ms, look %6.1f ms, blender %6.1f ms, %5.0fx  %5d kB  %s"
+                    % (
+                        name,
+                        held["map_ms"],
+                        held["look_ms"],
+                        held["blender_ms"],
+                        held["whole"],
+                        held["mesh_bytes"] // 1000,
+                        held["operations"],
+                    )
                 )
     if args.out:
         with open(args.out, "w", encoding="utf-8") as file:

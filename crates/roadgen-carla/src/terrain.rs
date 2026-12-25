@@ -31,6 +31,8 @@
 //! the pavement round the corner, and is nearer than a verge to that; a grid
 //! vertex just past a kerb would make the slope down from it a step.
 
+mod patchwork;
+
 use roadgen_core::geometry::{Grid, Point3};
 use spade::{ConstrainedDelaunayTriangulation, HasPosition, Point2, Triangulation};
 
@@ -40,6 +42,8 @@ use crate::mesh::Mesh;
 use crate::structures::{Bore, Deck};
 use crate::surfaces::Ordinals;
 use crate::tags::{mesh_name, Role};
+
+pub(crate) use patchwork::Patchwork;
 
 /// One side of one road section, as the land sees it.
 pub struct Flank {
@@ -190,7 +194,9 @@ impl Land {
             .chain(mouths.iter())
             .collect();
         let roads = Index::new(&footprints);
-        let edges = Edges::new(&self.sections, verge.max(0.0));
+        let sections: Vec<&Section> = self.sections.iter().collect();
+        let edges = Edges::new(&sections, verge.max(0.0));
+        let clear = |p: &Point3| !roads.contains(p.x, p.y) && !edges.within(p, None);
 
         // The free points first, in bulk, and the outlines inserted after them,
         // so that an outline vertex that lands on the same spot as a grid or toe
@@ -198,22 +204,12 @@ impl Land {
         // is not negotiable.
         let mut points: Vec<Point3> = Vec::new();
         if let Some(field) = field {
-            points.extend(
-                field
-                    .vertices()
-                    .filter(|point| !roads.contains(point.x, point.y) && !edges.within(point, None))
-                    .map(fit),
-            );
+            points.extend(field.vertices().filter(clear).map(fit));
         }
-        for (index, section) in self.sections.iter().enumerate() {
-            for &(vertex, toe) in &section.toes {
-                if roads.contains(toe.x, toe.y) || edges.within(&toe, Some((index, vertex))) {
-                    continue;
-                }
-                let z = field.map_or(toe.z, |field| field.height(toe.x, toe.y, toe.z));
-                points.push(fit(Point3::new(toe.x, toe.y, z)));
-            }
-        }
+        points.extend(toes(&sections, &roads, &edges).map(|toe| {
+            let z = field.map_or(toe.z, |field| field.height(toe.x, toe.y, toe.z));
+            fit(Point3::new(toe.x, toe.y, z))
+        }));
         // The lines the land is built along: every road's outline, every bore's
         // outline and mouths, every deck's outline, and the lines a stated terrain
         // breaks along — the
@@ -261,139 +257,178 @@ impl Land {
         let closed = lines.len();
         if let Some(ground) = field {
             for line in ground.breaklines() {
-                let mut run = Vec::new();
-                for &point in line {
-                    if !roads.contains(point.x, point.y) && !edges.within(&point, None) {
-                        run.push(fit(point));
-                    } else if !run.is_empty() {
-                        lines.push(std::mem::take(&mut run));
-                    }
-                }
-                if !run.is_empty() {
-                    lines.push(run);
-                }
+                let runs = line.split(|point| !clear(point));
+                let runs = runs.filter(|run| !run.is_empty());
+                lines.extend(runs.map(|run| run.iter().copied().map(fit).collect()));
             }
         }
-        knit(&mut lines, closed, &mut points);
-        let (rings, breaklines) = lines.split_at(closed);
-        let (road_rings, structure_rings) = rings.split_at(self.sections.len());
-        let mut cdt: ConstrainedDelaunayTriangulation<Vertex> =
-            ConstrainedDelaunayTriangulation::bulk_load(
-                points.into_iter().map(Vertex::free).collect(),
-            )
-            .ok()?;
-
+        let mut lines = Lines {
+            lines,
+            roads: closed,
+            looped: true,
+        };
+        knit(&mut lines, &[], &mut points);
         // The structures' lines before the roads': where a road's outline crosses
         // one (a road over the hill a tunnel goes through, or under a bridge), the
         // crossing takes the height of the line added last, and the road's is the
         // one that matters.
-        for ring in structure_rings.iter().chain(road_rings) {
-            let mut handles = Vec::with_capacity(ring.len());
-            for &point in ring {
-                if let Ok(handle) = cdt.insert(Vertex::on_road(point)) {
-                    handles.push((handle, point));
-                }
-            }
-            for pair in handles.windows(2).chain(
-                handles
-                    .last()
-                    .zip(handles.first())
-                    .map(|(a, b)| [*a, *b])
-                    .as_ref()
-                    .map(|end| end.as_slice()),
-            ) {
-                let ((from, start), (to, end)) = (pair[0], pair[1]);
-                if from == to {
-                    continue;
-                }
-                // Outlines of different roads cross inside a junction; where they
-                // do, both are split at the crossing, which takes the height of
-                // the outline being added at that point.
-                cdt.add_constraint_and_split(from, to, |at| {
-                    let t = fraction_along(start, end, [at.x, at.y]);
-                    Vertex::on_road(Point3::new(at.x, at.y, start.lerp(end, t).z))
-                });
-            }
-        }
-        for line in breaklines {
-            let mut previous = None;
-            for &point in line {
-                let handle = cdt.insert(Vertex::free(point)).ok();
-                if let (Some(from), Some(to)) = (previous, handle) {
-                    // A stretch of one that would cross another constraint is
-                    // left out rather than split: two lines of a stated terrain
-                    // cross only where it already has a node, and splitting a
-                    // near-parallel pair is where the triangulation's arithmetic
-                    // gives out.
-                    if from != to && cdt.can_add_constraint(from, to) {
-                        cdt.add_constraint(from, to);
-                    }
-                }
-                previous = handle;
-            }
-        }
-
-        // Every triangle outside the roads, with the vertices it needs and no other.
-        // A triangle with a free corner is outside every road already: a free
-        // point is, and no triangle crosses an outline.
-        // Grouped by what each triangle is surfaced with: grass, unless a stated
-        // terrain says the land there is a pit, a heap or a yard.
-        let mut groups: Vec<Group> = Vec::new();
-        for face in cdt.inner_faces() {
-            let corners = face.vertices();
-            let centre = corners.iter().fold([0.0, 0.0], |sum, corner| {
-                let at = corner.position();
-                [sum[0] + at.x / 3.0, sum[1] + at.y / 3.0]
-            });
-            if corners.iter().all(|corner| corner.data().on_road)
-                && roads.contains(centre[0], centre[1])
-            {
-                continue;
-            }
-            let material = field.map_or(materials::GRASS, |ground| {
-                ground.material_at(centre[0], centre[1])
-            });
-            let group = match groups.iter().position(|group| group.0 == material) {
-                Some(index) => index,
-                None => {
-                    groups.push((
-                        material,
-                        Vec::new(),
-                        vec![u32::MAX; cdt.num_vertices()],
-                        Vec::new(),
-                    ));
-                    groups.len() - 1
-                }
-            };
-            let (_, positions, renumbered, triangles) = &mut groups[group];
-            // Spade winds an inner face anticlockwise in the plane, which is
-            // anticlockwise seen from above: the face is up.
-            let triangle = corners.map(|corner| {
-                let slot = &mut renumbered[corner.fix().index()];
-                if *slot == u32::MAX {
-                    *slot = positions.len() as u32;
-                    positions.push(corner.data().at);
-                }
-                *slot
-            });
-            triangles.push(triangle);
-        }
+        lines.lines[..closed].rotate_left(self.sections.len());
+        let groups = sheets(points, &[], &lines, &roads, |x, y| {
+            field.map_or(materials::GRASS, |ground| ground.material_at(x, y))
+        });
         if groups.is_empty() {
             return None;
         }
-        // Grass first, so a map with no stated terrain writes exactly what it did.
-        groups.sort_by_key(|group| group.0 != materials::GRASS);
-        let mut mesh = Mesh::new(
-            mesh_name(map_name, Role::Terrain, ordinals.take(Role::Terrain)),
-            Role::Terrain,
-            groups[0].0,
-        );
-        for (material, positions, _, triangles) in &groups {
+        let mut mesh = named(map_name, ordinals);
+        mesh.materials = vec![groups[0].0];
+        for (material, positions, triangles) in &groups {
             let slot = mesh.slot_for(*material);
             mesh.sheet(positions, triangles, slot);
         }
         Some(mesh)
     }
+}
+
+/// The toes the land slopes down to that are on no road and nearer none than their own.
+fn toes<'s>(
+    sections: &'s [&Section],
+    roads: &'s Index,
+    edges: &'s Edges,
+) -> impl Iterator<Item = Point3> + 's {
+    let all = sections.iter().enumerate();
+    all.flat_map(move |(index, section)| {
+        let own = section.toes.iter();
+        own.filter(move |&&(vertex, toe)| {
+            !roads.contains(toe.x, toe.y) && !edges.within(&toe, Some((index, vertex)))
+        })
+        .map(|&(_, toe)| toe)
+    })
+}
+
+/// The land's mesh with nothing in it yet.
+pub(crate) fn named(map_name: &str, ordinals: &mut Ordinals) -> Mesh {
+    let name = mesh_name(map_name, Role::Terrain, ordinals.take(Role::Terrain));
+    Mesh::new(name, Role::Terrain, materials::GRASS)
+}
+
+/// The land's triangles of one material: the material, their vertices, and them.
+pub(crate) type Sheet = (usize, Vec<Point3>, Vec<[u32; 3]>);
+
+/// The land triangulated through `free` and along `lines`, without what is in `roads`;
+/// empty when there is none. `rim`, on the edge of a block, goes in as it is.
+fn sheets(
+    free: Vec<Point3>,
+    rim: &[Point3],
+    lines: &Lines,
+    roads: &Index,
+    material_at: impl Fn(f64, f64) -> usize,
+) -> Vec<Sheet> {
+    let free = free.into_iter().map(Vertex::free);
+    // A corner of a block may be on a road, for all that a free point never is.
+    let points = free.chain(rim.iter().copied().map(Vertex::on_road));
+    let Ok(mut cdt) = ConstrainedDelaunayTriangulation::<Vertex>::bulk_load(points.collect())
+    else {
+        return Vec::new();
+    };
+    let (rings, breaklines) = lines.lines.split_at(lines.roads);
+    for ring in rings {
+        let mut handles = Vec::with_capacity(ring.len());
+        for &point in ring {
+            if let Ok(handle) = cdt.insert(Vertex::on_road(point)) {
+                handles.push((handle, point));
+            }
+        }
+        for pair in handles.windows(2).chain(
+            handles
+                .last()
+                .filter(|_| lines.looped)
+                .zip(handles.first())
+                .map(|(a, b)| [*a, *b])
+                .as_ref()
+                .map(|end| end.as_slice()),
+        ) {
+            let ((from, start), (to, end)) = (pair[0], pair[1]);
+            if from == to {
+                continue;
+            }
+            // Outlines of different roads cross inside a junction; where they
+            // do, both are split at the crossing, which takes the height of
+            // the outline being added at that point.
+            cdt.add_constraint_and_split(from, to, |at| {
+                let t = fraction_along(start, end, [at.x, at.y]);
+                Vertex::on_road(Point3::new(at.x, at.y, start.lerp(end, t).z))
+            });
+        }
+    }
+
+    for line in breaklines {
+        let mut previous = None;
+        for &point in line {
+            let handle = cdt.insert(Vertex::free(point)).ok();
+            if let (Some(from), Some(to)) = (previous, handle) {
+                // A stretch of one that would cross another constraint is
+                // left out rather than split: two lines of a stated terrain
+                // cross only where it already has a node, and splitting a
+                // near-parallel pair is where the triangulation's arithmetic
+                // gives out.
+                if from != to && cdt.can_add_constraint(from, to) {
+                    cdt.add_constraint(from, to);
+                }
+            }
+            previous = handle;
+        }
+    }
+
+    // Every triangle outside the roads, with the vertices it needs and no other.
+    // A triangle with a free corner is outside every road already: a free
+    // point is, and no triangle crosses an outline.
+    // Grouped by what each triangle is surfaced with: grass, unless a stated
+    // terrain says the land there is a pit, a heap or a yard.
+    let mut groups: Vec<Group> = Vec::new();
+    for face in cdt.inner_faces() {
+        let corners = face.vertices();
+        let centre = corners.iter().fold([0.0, 0.0], |sum, corner| {
+            let at = corner.position();
+            [sum[0] + at.x / 3.0, sum[1] + at.y / 3.0]
+        });
+        if corners.iter().all(|corner| corner.data().on_road)
+            && roads.contains(centre[0], centre[1])
+        {
+            continue;
+        }
+        let material = material_at(centre[0], centre[1]);
+        let group = match groups.iter().position(|group| group.0 == material) {
+            Some(index) => index,
+            None => {
+                groups.push((
+                    material,
+                    Vec::new(),
+                    vec![u32::MAX; cdt.num_vertices()],
+                    Vec::new(),
+                ));
+                groups.len() - 1
+            }
+        };
+        let (_, positions, renumbered, triangles) = &mut groups[group];
+        // Spade winds an inner face anticlockwise in the plane, which is
+        // anticlockwise seen from above: the face is up.
+        let triangle = corners.map(|corner| {
+            let slot = &mut renumbered[corner.fix().index()];
+            if *slot == u32::MAX {
+                *slot = positions.len() as u32;
+                positions.push(corner.data().at);
+            }
+            *slot
+        });
+        triangles.push(triangle);
+    }
+
+    // Grass first, so a map with no stated terrain writes exactly what it did.
+    groups.sort_by_key(|group| group.0 != materials::GRASS);
+    groups
+        .into_iter()
+        .map(|(material, positions, _, triangles)| (material, positions, triangles))
+        .collect()
 }
 
 /// How near two points are to be one point, metres: the same point worked out
@@ -408,6 +443,15 @@ const NEAR: f64 = 0.05;
 /// The share of a line's length a point off it is nearer than to be taken for one
 /// on it, when that is less than [`NEAR`].
 const SLIVER: f64 = 0.01;
+
+/// The lines the land is triangulated along, the roads' first.
+struct Lines {
+    lines: Vec<Vec<Point3>>,
+    /// How many of them are a road's or a structure's.
+    roads: usize,
+    /// Whether those are rings, each to be closed.
+    looped: bool,
+}
 
 /// A point [`knit`] files: one of the lines' points, or a free one.
 #[derive(Clone, Copy)]
@@ -446,11 +490,21 @@ enum Node {
 /// What is left is two roads' points within [`NEAR`] of one another and not the
 /// same: each road keeps its own, and the land between them is as thin as the
 /// gap between the roads is.
-fn knit(lines: &mut [Vec<Point3>], closed: usize, free: &mut Vec<Point3>) {
+///
+/// Points of the `rim` of a block come before all of those, and stay where they are; the
+/// block's sides are no lines, and go through nothing.
+fn knit(of: &mut Lines, rim: &[Point3], free: &mut Vec<Point3>) {
+    let (looped, closed) = (of.looped, of.roads);
+    let lines = &mut of.lines;
     // Every point of the lines once, and each line's points as the point they
     // are taken for.
     let mut kept: Vec<Point3> = Vec::new();
     let mut index: Grid<Node> = Grid::new(1.0);
+    for &point in rim {
+        let at = [point.x, point.y];
+        index.insert(at, at, Node::Line(kept.len()));
+        kept.push(point);
+    }
     for (number, line) in lines.iter_mut().enumerate() {
         let near = if number < closed { SAME } else { NEAR };
         for point in line.iter_mut() {
@@ -490,7 +544,8 @@ fn knit(lines: &mut [Vec<Point3>], closed: usize, free: &mut Vec<Point3>) {
     // order along it, and every free point it all but passes through left out.
     for (number, line) in lines.iter_mut().enumerate() {
         let count = line.len();
-        let stretches = if number < closed {
+        let around = looped && number < closed;
+        let stretches = if around {
             count
         } else {
             count.saturating_sub(1)
@@ -534,7 +589,7 @@ fn knit(lines: &mut [Vec<Point3>], closed: usize, free: &mut Vec<Point3>) {
             on.dedup_by_key(|(_, j)| *j);
             knitted.extend(on.into_iter().map(|(_, j)| kept[j]));
         }
-        if number >= closed {
+        if !around {
             knitted.extend(line.last());
         }
         *line = knitted;
@@ -625,7 +680,7 @@ struct Edges {
 }
 
 impl Edges {
-    fn new(sections: &[Section], reach: f64) -> Edges {
+    fn new(sections: &[&Section], reach: f64) -> Edges {
         // Cells no smaller than the reach, so that a query never has to look past
         // the cells round its own. No reach, no index: nothing is ever within it.
         let mut grid = Grid::new(reach);
@@ -773,7 +828,7 @@ mod tests {
         // The toes stand a hair under the verge from the rail, as they do from the
         // chords of a bend.
         land.section(flank(rail(4.0), rail(11.9)), flank(rail(-4.0), Vec::new()));
-        let edges = Edges::new(&land.sections, 8.0);
+        let edges = Edges::new(&land.sections.iter().collect::<Vec<_>>(), 8.0);
         assert!(edges.within(&Point3::new(50.0, 11.9, 0.0), None));
         assert!(!edges.within(&Point3::new(50.0, 12.1, 0.0), None));
         assert!(

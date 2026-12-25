@@ -999,13 +999,13 @@ fn tin_surface(message: &v1::TinSurface) -> Result<TinSurface> {
             )))
             .within("triangles");
         }
-        Tin::new(
-            points(&tin.nodes),
-            tin.triangles
-                .chunks_exact(3)
-                .map(|corners| [corners[0], corners[1], corners[2]])
-                .collect(),
-        )
+        let corners = tin.triangles.chunks_exact(3);
+        let triangles = corners.map(|held| [held[0], held[1], held[2]]).collect();
+        let nodes = points(&tin.nodes);
+        match tin.seams_x.is_empty() && tin.seams_y.is_empty() {
+            true => Tin::new(nodes, triangles),
+            false => Tin::along_seams(nodes, triangles, [&tin.seams_x, &tin.seams_y]),
+        }
         .map_err(invalid)
     })?;
     Ok(TinSurface {

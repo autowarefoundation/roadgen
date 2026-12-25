@@ -75,6 +75,7 @@ use crate::facades;
 use crate::materials;
 use crate::mesh::Mesh;
 use crate::tags::{mesh_name, Role};
+use crate::terrain::Patchwork;
 
 /// How a road network is turned into a surface. Every distance is in metres.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -150,6 +151,21 @@ impl Default for SurfaceConfig {
 /// renamed by Unreal on import, and a renamed mesh is one the classifier no longer
 /// agrees with this crate about.
 pub fn build(map: &Map, map_name: &str, config: &SurfaceConfig) -> Vec<Mesh> {
+    let (mut meshes, land) = build_with(map, map_name, config, &crate::Kept::default());
+    if let Some((at, land)) = land {
+        land.fill(&mut meshes[at]);
+    }
+    meshes
+}
+
+/// [`build`], with what came of building before. Where the land is in blocks they come by
+/// themselves, with the place among the others of the land's mesh, which has nothing in it.
+pub(crate) fn build_with(
+    map: &Map,
+    map_name: &str,
+    config: &SurfaceConfig,
+    kept: &crate::Kept,
+) -> (Vec<Mesh>, Option<(usize, Patchwork)>) {
     let mut meshes = Vec::new();
     let mut ordinal = Ordinals::default();
     // The roads first, then the land round them: the land is one surface built
@@ -243,7 +259,16 @@ pub fn build(map: &Map, map_name: &str, config: &SurfaceConfig) -> Vec<Mesh> {
     };
     land.bores(crate::structures::bores(map));
     land.decks(crate::structures::decks(map));
-    if let Some(mut terrain) = land.mesh(ground.as_ref(), verge, map_name, &mut ordinal) {
+    let in_blocks = ground
+        .as_ref()
+        .and_then(|ground| Patchwork::of(&land, ground, verge, &kept.pieces));
+    let whole = match in_blocks {
+        Some(_) => Some(crate::terrain::named(map_name, &mut ordinal)),
+        None => land.mesh(ground.as_ref(), verge, map_name, &mut ordinal),
+    };
+    meshes.retain(|mesh| !mesh.is_empty());
+    let at = meshes.len();
+    if let Some(mut terrain) = whole {
         // One mesh over every surface the map states, so it is the first's only
         // where there is no other.
         if let [surface] = map.tin_surfaces.iter().collect::<Vec<_>>()[..] {
@@ -254,6 +279,7 @@ pub fn build(map: &Map, map_name: &str, config: &SurfaceConfig) -> Vec<Mesh> {
         }
         meshes.push(terrain);
     }
+    let in_blocks = in_blocks.map(|land| (at, land));
     meshes.extend(crate::water::meshes(map, map_name, &mut ordinal));
     meshes.extend(puddles(map, map_name, &mut ordinal));
     meshes.extend(crate::structures::meshes(
@@ -263,8 +289,10 @@ pub fn build(map: &Map, map_name: &str, config: &SurfaceConfig) -> Vec<Mesh> {
         &mut ordinal,
     ));
     meshes.extend(crate::barriers::berms(map, map_name, &mut ordinal));
-    meshes.retain(|mesh| !mesh.is_empty());
-    meshes
+    let mut index = 0..;
+    let its_own = |index| in_blocks.as_ref().is_some_and(|&(at, _)| Some(at) == index);
+    meshes.retain(|mesh| its_own(index.next()) || !mesh.is_empty());
+    (meshes, in_blocks)
 }
 
 /// The runs of `within` that are on the ground, each with at least two rungs: the

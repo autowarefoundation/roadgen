@@ -409,6 +409,7 @@ class Map:
         `classes` and touching `region`, `(west, south, east, north)`; cut into tiles;
         with the assets' own. Kept until the map is edited."""
     surface_revision: int
+    revision: int
     editable: bool
     def roads(self) -> list[Road]:
         """Every road that was put on the map, as `add_road` returned it: what to
@@ -471,6 +472,10 @@ class Map:
         """States the ground as it was measured: the land goes through these."""
     def fix_ground(self, fixed: bool = True) -> None:
         """Keeps the land's points where they are when the map grows or shrinks."""
+    def timings(self) -> dict[str, Any]:
+        """How long each stage of generating the map took the last time: `seconds` by the
+        stage's name. `kept` is how many `parts` each thing that is kept in parts has, and
+        how many were `made` anew then."""
     def element_digests(self) -> dict[str, str]:
         """A digest of every element by its ID, to compare two states of a map by."""
     def set_surface(self, **settings: float) -> None:

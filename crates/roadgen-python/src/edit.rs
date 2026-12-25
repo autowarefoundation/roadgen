@@ -432,6 +432,25 @@ impl PyMap {
         matches!(self.source, Source::Built(_))
     }
 
+    /// How long each stage of generating the map took the last time, in seconds, and of
+    /// what is kept from one time to the next how many parts there are and how many were
+    /// `made` then.
+    fn timings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let (stages, parts, out) = (PyDict::new(py), PyDict::new(py), PyDict::new(py));
+        for (stage, spent) in self.kept.spent() {
+            stages.set_item(stage, spent.as_secs_f64())?;
+        }
+        for (name, count, made) in self.kept.renewed() {
+            let part = PyDict::new(py);
+            part.set_item("parts", count)?;
+            part.set_item("made", made)?;
+            parts.set_item(name, part)?;
+        }
+        out.set_item("seconds", stages)?;
+        out.set_item("kept", parts)?;
+        Ok(out)
+    }
+
     /// A digest of every element of the map as it is, by its ID: two maps' or one map's
     /// before and after an edit, for `compare` to say what changed between them.
     fn element_digests<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {

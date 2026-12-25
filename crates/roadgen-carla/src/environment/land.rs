@@ -19,21 +19,26 @@
 //! The result goes into the IR as a [`TinSurface`] with its breaklines, so every
 //! format reads the same land.
 
+use std::collections::HashMap;
+
 use roadgen_core::buildings::Footprint;
 use roadgen_core::error::GeometryError;
 use roadgen_core::geometry::plan::{
-    bounds, polyline_distance, ring_contains, within_bounds, PlanPoint, Segments,
+    bounds as box_of, grown, overlap, polyline_distance, ring_contains, within_bounds, PlanPoint,
+    Segments,
 };
-use roadgen_core::geometry::Point3;
+use roadgen_core::geometry::{Grid, Point3};
 use roadgen_core::id::{LandCoverId, SiteId, TinBreaklineId, TinSurfaceId};
 use roadgen_core::land_cover::LandCover;
 use roadgen_core::map::Map;
-use roadgen_core::terrain::{TinBreakline, TinError, TinSurface};
+use roadgen_core::terrain::{Tin, TinBreakline, TinError, TinSurface};
 use roadgen_core::validation::UnvalidatedMap;
 
 use super::noise;
 use super::tin::{self, Constraint};
+use crate::blocks::{corners, each, place, Bare, Block, Key, Keyed, Place, Seams};
 use crate::ground::{grid_start, with_reference_lines, Field};
+use crate::Kept;
 
 /// Clearance past a road's edge inside which no line of the land runs, metres.
 pub const ROAD_CLEARANCE: f64 = 3.0;
@@ -288,7 +293,7 @@ impl<'a> Rings<'a> {
         Rings {
             rings: rings
                 .iter()
-                .map(|ring| (bounds(ring), ring.as_slice()))
+                .map(|ring| (box_of(ring), ring.as_slice()))
                 .collect(),
         }
     }
@@ -490,7 +495,7 @@ impl Roads {
             .into_iter()
             .chain(plan_of(&right).into_iter().rev())
             .collect();
-        self.outlines.push((bounds(&ring), ring));
+        self.outlines.push((box_of(&ring), ring));
         if road.is_connector() {
             return;
         }
@@ -632,10 +637,11 @@ pub(crate) fn base_field(
 
 /// Builds the land round every road on `map` and `forms`, and puts it on the map as
 /// one TIN surface with its breaklines.
-pub fn generate(
+pub(crate) fn generate(
     map: &mut UnvalidatedMap,
     land: &Land,
     forms: Landforms,
+    kept: &Kept,
 ) -> Result<(TinSurfaceId, Report), Error> {
     land.ground.check().map_err(Error::Spec)?;
     let surface_id = TinSurfaceId::new(&land.name);
@@ -652,6 +658,14 @@ pub fn generate(
     let ground = &land.ground;
     let source = map.as_map();
     let roads = Roads::of(source, land.ground.cell);
+    // Where the land's own points stay put it is triangulated in blocks, so that what is
+    // done again after an edit is what the edit reaches. Not where something digs or
+    // heaps it, or a structure is over or under it: those shape it from side to side.
+    let in_blocks = ground.fixed
+        && forms.holes.is_empty()
+        && forms.levels.is_empty()
+        && forms.floating.is_empty()
+        && source.structures.is_empty();
 
     let Landforms {
         lines,
@@ -762,7 +776,7 @@ pub fn generate(
     let columns = ((bounds[2] + margin - x0) / cell).ceil() as usize;
     let rows = ((bounds[3] + margin - y0) / cell).ceil() as usize;
     let off_lines = |p: PlanPoint, reach: f64| lines.within(p, reach).is_none();
-    let mut free = Vec::new();
+    let mut free: Vec<Point3> = Vec::new();
     // The measured points, one to a square a tenth of a cell across, and the country's
     // own only where none was measured near.
     let fine = cell / 10.0;
@@ -784,17 +798,77 @@ pub fn generate(
         let [x, y] = square(p, cell);
         (-1..=1).any(|i| (-1..=1).any(|j| known.contains(&[x + i, y + j])))
     };
+    // The country's own point at a place, where it has one.
+    let own = |p: PlanPoint| -> Option<Point3> {
+        let taken = in_hole.contain(p)
+            || roads.near(p, cell * 0.5)
+            || !off_lines(p, cell * 0.45)
+            || (!known.is_empty() && measured_near(p));
+        (!taken).then(|| Point3::new(p[0], p[1], height(p[0], p[1])))
+    };
+    let node = |i: usize, j: usize| [x0 + cell * i as f64, y0 + cell * j as f64];
+    if in_blocks {
+        let seams = Seams::over(
+            [x0, y0, node(columns, rows)[0], node(columns, rows)[1]],
+            cell,
+        );
+        // Everything `own` and `height` read of what is within a box, and of what is
+        // everywhere the same.
+        let mut same = Keyed::new();
+        same.value(cell)
+            .value(ground.relief)
+            .value(ground.wavelength);
+        same.number(land.seed);
+        if let Base::Level(z) = land.base {
+            same.value(z);
+        }
+        let same = same.done();
+        let crests: Vec<[f64; 4]> = rises
+            .iter()
+            .map(|rise| grown(box_of(&rise.crest), rise.half_width))
+            .collect();
+        let outlines = roads.outlines.iter().map(|(b, _)| grown(*b, cell));
+        let outlines = seams.filed(outlines);
+        let read = |block: Block, key: &mut Keyed| {
+            let bounds = seams.bounds(block);
+            key.key(same);
+            // How near they are is how much the country rolls.
+            if ground.relief != 0.0 {
+                for segment in features.around(grown(bounds, ROLLING)) {
+                    key.plan(segment);
+                }
+            }
+            key.number(0);
+            for ring in flats.iter().filter(|ring| overlap(box_of(ring), bounds)) {
+                key.plan(ring);
+            }
+            key.number(0);
+            for (rise, crest) in rises.iter().zip(&crests) {
+                if overlap(*crest, bounds) {
+                    key.plan(&rise.crest)
+                        .value(rise.half_width)
+                        .value(rise.height);
+                }
+            }
+            key.number(0);
+            for height in field.iter().flat_map(|field| field.over(bounds)) {
+                key.value(height);
+            }
+            for &index in outlines.get(&block).into_iter().flatten() {
+                key.plan(&roads.outlines[index].1);
+            }
+        };
+        let country = Country {
+            own: &own,
+            height: &height,
+            read: &read,
+        };
+        let (tin, breaklines) = in_blocks_of(&seams, cell, constraints, &free, country, kept)?;
+        return put(map, land, surface_id, tin, breaklines);
+    }
     for j in 0..=rows {
         for i in 0..=columns {
-            let p = [x0 + cell * i as f64, y0 + cell * j as f64];
-            if in_hole.contain(p)
-                || roads.near(p, cell * 0.5)
-                || !off_lines(p, cell * 0.45)
-                || (!known.is_empty() && measured_near(p))
-            {
-                continue;
-            }
-            free.push(Point3::new(p[0], p[1], height(p[0], p[1])));
+            free.extend(own(node(i, j)));
         }
     }
     let step = (cell / 2.0).max(ground.spacing);
@@ -831,6 +905,135 @@ pub fn generate(
     }
 
     let (tin, breaklines) = tin::build(free, constraints)?;
+    put(map, land, surface_id, tin, breaklines)
+}
+
+/// The country, wherever it is asked about.
+struct Country<'a> {
+    /// Its own point at a place, where it has one.
+    own: &'a (dyn Fn(PlanPoint) -> Option<Point3> + Sync),
+    height: &'a (dyn Fn(f64, f64) -> f64 + Sync),
+    /// Adds up all that those two are worked out from inside a block.
+    read: &'a (dyn Fn(Block, &mut Keyed) + Sync),
+}
+
+/// The land triangulated in blocks, through what is `measured` of it.
+fn in_blocks_of(
+    seams: &Seams,
+    cell: f64,
+    constraints: Vec<Constraint>,
+    measured: &[Point3],
+    country: Country,
+    kept: &Kept,
+) -> Result<(Tin, Vec<tin::Breakline>), TinError> {
+    let Country { own, height, read } = country;
+    let constraints: Vec<Constraint> = constraints
+        .into_iter()
+        .map(|constraint| {
+            let mut points = tin::thinned(&constraint.points, constraint.closed);
+            if constraint.closed {
+                points.extend(points.first().copied());
+            }
+            Constraint {
+                points: seams.crossed(&points, tin::CLOSEST),
+                ..constraint
+            }
+        })
+        .collect();
+
+    // What was measured near a seam says how high it is there.
+    let mut near: Grid<Point3> = Grid::new(cell);
+    let mut within: HashMap<Block, Vec<Point3>> = HashMap::new();
+    for &point in measured {
+        near.insert([point.x, point.y], [point.x, point.y], point);
+        let block = seams.block_at(point.x, point.y);
+        let [west, south, east, north] = seams.bounds(block);
+        let inside = [
+            point.x - west,
+            point.y - south,
+            east - point.x,
+            north - point.y,
+        ];
+        if inside.into_iter().fold(f64::INFINITY, f64::min) > cell / 20.0 {
+            within.entry(block).or_default().push(point);
+        }
+    }
+    let measured_at = |x: f64, y: f64| {
+        let at = Point3::new(x, y, 0.0);
+        let mut sum = [0.0, 0.0];
+        for point in near.around(x, y) {
+            let distance = point.horizontal_distance_to(at);
+            if distance < cell {
+                let weight = (1.0 - distance / cell).powi(2) / (distance * distance + 1e-6);
+                sum = [sum[0] + weight * point.z, sum[1] + weight];
+            }
+        }
+        (sum[1] > 0.0).then(|| sum[0] / sum[1])
+    };
+    // Every cell along a seam: finer than that where the land is known to be.
+    let stop = &|x: f64, y: f64, whole: bool| match measured_at(x, y) {
+        Some(z) => Some(Point3::new(x, y, z)),
+        None => whole.then(|| own([x, y])).flatten(),
+    };
+    // A corner cannot be left out, and near a line of the land is at the line's height.
+    let mut lines: Grid<(Point3, Point3)> = Grid::new(cell);
+    for pair in constraints.iter().flat_map(|c| c.points.windows(2)) {
+        let (a, b) = (pair[0], pair[1]);
+        let (low, high) = ([a.x.min(b.x), a.y.min(b.y)], [a.x.max(b.x), a.y.max(b.y)]);
+        lines.insert(low, high, (a, b));
+    }
+    let corner = |x: f64, y: f64| {
+        let z = measured_at(x, y).unwrap_or_else(|| height(x, y));
+        let nearest = lines
+            .around(x, y)
+            .map(|&(a, b)| {
+                let (dx, dy) = (b.x - a.x, b.y - a.y);
+                let along = (x - a.x) * dx + (y - a.y) * dy;
+                let on = a.lerp(b, (along / (dx * dx + dy * dy).max(1e-18)).clamp(0.0, 1.0));
+                (on.horizontal_distance_to(Point3::new(x, y, 0.0)), on.z)
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let z = match nearest {
+            Some((distance, line)) => line + (z - line) * smoothstep(0.0, cell, distance),
+            None => z,
+        };
+        Point3::new(x, y, z)
+    };
+
+    let blocks: Vec<Block> = seams.blocks().collect();
+    let wanted: Vec<(Place, Key)> = each(&blocks, |&block| {
+        let bounds = seams.bounds(block);
+        let mut key = Keyed::new();
+        read(block, &mut key);
+        let [west, south, east, north] = grown(bounds, 2.0 * cell);
+        for point in near.covering([west, south], [east, north]) {
+            key.points(&[*point]);
+        }
+        key.number(0);
+        for [x, y] in corners(bounds) {
+            for &(a, b) in lines.around(x, y) {
+                key.points(&[a, b]);
+            }
+        }
+        (place(bounds), key.done())
+    });
+    let bare = kept.bare.renew(&wanted, |index| {
+        let block = blocks[index];
+        let mut free = within.get(&block).cloned().unwrap_or_default();
+        free.extend(seams.inner(block, cell).filter_map(own));
+        Bare::of(seams.bounds(block), cell, free, stop, corner)
+    });
+    tin::build_in_blocks(seams, &constraints, &bare, &kept.tin)
+}
+
+/// Puts the land on the map, as a surface and its breaklines.
+fn put(
+    map: &mut UnvalidatedMap,
+    land: &Land,
+    surface_id: TinSurfaceId,
+    tin: Tin,
+    breaklines: Vec<tin::Breakline>,
+) -> Result<(TinSurfaceId, Report), Error> {
     let report = Report {
         nodes: tin.nodes().len(),
         triangles: tin.triangles().len(),

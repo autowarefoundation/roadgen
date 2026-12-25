@@ -196,6 +196,7 @@ impl PyMap {
     /// is moved many times.
     pub(crate) fn note(&mut self, note: Note) {
         self.fingerprint = None;
+        self.revision = crate::next_revision();
         if matches!(note, Note::MarkingStyle(_)) {
             self.redraw();
         }
@@ -353,7 +354,10 @@ impl PyMap {
     #[setter]
     fn set_asset_root(&mut self, directory: PathBuf) {
         // The assets themselves are the map's and have not changed.
-        self.asset_root = directory;
+        if self.asset_root != directory {
+            self.asset_root = directory;
+            self.revision = crate::next_revision();
+        }
     }
 
     /// Puts a 3D model on the map: a `.glb`, `.gltf` or `.obj`, modelled in metres
