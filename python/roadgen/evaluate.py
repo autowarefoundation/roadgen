@@ -101,6 +101,69 @@ class Surface:
             "under": numpy.frombuffer(under, "<i4"),
         }
 
+    def normals(self, triangles):
+        """The unit normals of some of its triangles, zero for one with no area."""
+        numpy = _numpy()
+        a, b, c = self.vertices[self.triangles[triangles]].transpose(1, 0, 2)
+        normals = numpy.cross(b - a, c - a)
+        size = numpy.linalg.norm(normals, axis=1)[:, None]
+        return numpy.divide(normals, size, out=numpy.zeros_like(normals), where=size > 0)
+
+    def beyond(self, points, triangles):
+        """How far each point is on the outer side of the plane of its triangle."""
+        first = self.vertices[self.triangles[triangles][:, 0]]
+        return ((points - first) * self.normals(triangles)).sum(axis=1)
+
+    def samples(self, spacing, low, high, where=None, at_once=1000000):
+        """Points spread evenly over what of it is in a box, about `spacing` metres apart;
+        the same ones every time. `where` says of points, at most `at_once` of them, which
+        are kept."""
+        numpy = _numpy()
+        corners = self.vertices[self.triangles]
+        near = ((corners.min(axis=1) <= high) & (corners.max(axis=1) >= low)).all(axis=1)
+        if where is not None and near.any():
+            near[near] = self._columns(corners[near], low, high, where)
+        a, b, c = corners[near].transpose(1, 0, 2)
+        area = numpy.linalg.norm(numpy.cross(b - a, c - a), axis=1) / 2.0
+        if not area.sum() > 0:
+            return numpy.zeros((0, 3))
+        # The area so far, a sample at each so much of it, and where in its triangle by a
+        # sequence that leaves no two of them near each other.
+        ends = numpy.cumsum(area)
+        count = int(ends[-1] / spacing**2) + 1
+        out = []
+        for start in range(0, count, at_once):
+            number = numpy.arange(start, min(start + at_once, count))
+            which = numpy.searchsorted(ends, (number + 0.5) * ends[-1] / count)
+            which = numpy.minimum(which, len(ends) - 1)
+            place = (number[:, None] + 1) * [0.7548776662466927, 0.5698402909980532]
+            u, v = (place % 1.0).T
+            u, v = numpy.where(u + v > 1.0, (1.0 - u, 1.0 - v), (u, v))[..., None]
+            points = a[which] * (1.0 - u - v) + b[which] * u + c[which] * v
+            points = points[((points >= low) & (points <= high)).all(axis=1)]
+            out.append(points if where is None else points[where(points)])
+        return numpy.concatenate(out)
+
+    @staticmethod
+    def _columns(corners, low, high, where):
+        """Which triangles have any place in the box round them, in plan, that `where` has
+        something at: so that the land between two scans is not walked over."""
+        numpy = _numpy()
+        size = numpy.ceil(high - low).astype(int)
+        if size[0] * size[1] > 4000000:
+            return numpy.ones(len(corners), bool)
+        grid = numpy.stack(numpy.meshgrid(*(numpy.arange(n) + 0.5 for n in size)), axis=-1)
+        cells = grid.reshape(-1, 3) + low
+        # How many there are up to each corner of a square, and so in any box of them.
+        there = numpy.zeros(size[:2] + 1, int)
+        kept = numpy.floor(cells[where(cells)] - low).astype(int)
+        there[kept[:, 0] + 1, kept[:, 1] + 1] = 1
+        there = there.cumsum(axis=0).cumsum(axis=1)
+        square = lambda at: numpy.floor(at - low).astype(int)[:, :2]  # noqa: E731
+        i, j = numpy.clip(square(corners.min(axis=1)), 0, size[:2]).T
+        k, m = numpy.clip(square(corners.max(axis=1)) + 1, 0, size[:2]).T
+        return there[k, m] - there[i, m] - there[k, j] + there[i, j] > 0
+
     def element_of(self, triangle):
         """The IR element a triangle draws, or `None`."""
         if triangle < 0 or self.element[triangle] < 0:
@@ -151,6 +214,65 @@ def cloud(of, points, farthest=None, worst=10):
         },
         "worst": [{"element": name, **statistics(held)} for name, held in elements[:worst]],
     }
+
+
+def _nearest(points, others, joined=False):
+    """How far each point is from the nearest of some others; or, `joined`, from the
+    nearest of some lines through them."""
+    numpy = _numpy()
+    if joined:
+        # Each stretch of a line, and a line of one point, is a triangle with no area.
+        lines, starts = others, numpy.cumsum([0] + [len(line) for line in others])
+        others = numpy.concatenate([numpy.asarray(line, float) for line in lines])
+        corners = numpy.concatenate(
+            [
+                start + numpy.minimum(numpy.arange(max(len(line) - 1, 1))[:, None] + [0, 1, 1],
+                                      len(line) - 1)
+                for line, start in zip(lines, starts)
+            ]
+        ).astype("<u4")  # fmt: skip
+    else:
+        corners = numpy.repeat(numpy.arange(len(others), dtype="<u4"), 3)
+    data = numpy.ascontiguousarray(others, dtype="<f8").tobytes()
+    points = numpy.ascontiguousarray(points, dtype="<f8").tobytes()
+    return numpy.frombuffer(_roadgen.measure(data, corners.tobytes(), points)[0], "<f8")
+
+
+def chamfer(of, points, spacing=0.1, farthest=2.0):
+    """How far apart two clouds are: the scan's points and as many as it takes of the
+    surface, one each `spacing` metres. `to_surface`, from the scan's to the nearest of the
+    surface's; `to_scan`, from the surface's to the nearest of the scan's; and `chamfer`,
+    the two means together.
+
+    Of the surface only what the scan looked at counts, which is what is in a metre's cube
+    with a point of it, or over or under one; and nothing counts that is farther than `farthest`.
+    Even of a perfect scan none of it is 0, but about half of how far apart points are."""
+    numpy = _numpy()
+    surface, points = _surface(of), _points(points)
+    empty = {"to_surface": {"count": 0}, "to_scan": {"count": 0}, "chamfer": None}
+    if not len(points):
+        return {**empty, "spacing": spacing}
+    low, high = points.min(axis=0) - 1.0, points.max(axis=0) + 1.0
+    size = numpy.ceil(high - low).astype("i8") + 3
+    cube = lambda at: numpy.ravel_multi_index(  # noqa: E731
+        (numpy.floor(at - low).astype("i8") + 1).T, size
+    )
+    # The last of the three axes goes up, so the cubes over and under are the next ones.
+    seen = numpy.unique(numpy.unique(cube(points))[:, None] + [-1, 0, 1])
+    seen = lambda at, held=seen: numpy.isin(cube(at), held)  # noqa: E731
+    samples = surface.samples(spacing, low, high, where=seen)
+    if not len(samples):
+        return {**empty, "spacing": spacing}
+    out, both = {"spacing": spacing}, 0.0
+    for name, off in (
+        ("to_surface", _nearest(points, samples)),
+        ("to_scan", _nearest(samples, points)),
+    ):
+        off = off[off <= farthest]
+        out[name] = statistics(off)
+        both += out[name].get("mean", math.nan)
+    out["chamfer"] = both if both == both else None
+    return out
 
 
 def elevation(of, points, reach=1.0, classes=GROUND):
@@ -292,9 +414,7 @@ def scene(of, contacts=None, gap=0.5, closed=1e-3):
         out["assets"] = {
             "contacts": contacts,
             "off_the_ground": sorted(
-                name
-                for name, held in contacts.items()
-                if not held["joined"] and _off(held) > 0.05
+                name for name, held in contacts.items() if not held["joined"] and _off(held) > 0.05
             ),
             "over_none": sorted(n for n, held in contacts.items() if held["gap"] is None),
         }
@@ -420,10 +540,34 @@ def _blurred(image, sigma=1.5, reach=5):
     return image
 
 
+def color_difference(photo, render):
+    """How different two colours look at each pixel, as CIE 1976 has it: 2 or so can just be
+    told, and 100 is black from white. Pictures in sRGB."""
+    numpy = _numpy()
+
+    def lab(image):
+        image = numpy.broadcast_to(image, image.shape[:2] + (3,))
+        linear = numpy.where(image <= 0.04045, image / 12.92, ((image + 0.055) / 1.055) ** 2.4)
+        xyz = linear @ numpy.transpose(
+            [
+                [0.4124564 / 0.95047, 0.3575761 / 0.95047, 0.1804375 / 0.95047],
+                [0.2126729, 0.7151522, 0.0721750],
+                [0.0193339 / 1.08883, 0.1191920 / 1.08883, 0.9503041 / 1.08883],
+            ]
+        )
+        x, y, z = numpy.where(
+            xyz > (6 / 29) ** 3, numpy.cbrt(xyz), xyz * (29 / 6) ** 2 / 3 + 4 / 29
+        ).transpose(2, 0, 1)
+        return numpy.stack([116 * y - 16, 500 * (x - y), 200 * (y - z)], axis=2)
+
+    return numpy.linalg.norm(lab(_picture(photo)) - lab(_picture(render)), axis=2)
+
+
 def images(photo, render, mask=None, lpips=False):
-    """How alike two pictures are: `psnr` in decibels, higher the more, and `ssim`, 1 for
-    the same. Files or arrays, one size. `mask` is true where they are to be compared: not
-    at the car's own bonnet, or somebody else's car. `lpips` too, if asked for."""
+    """How alike two pictures are: `psnr` in decibels, higher the more, `ssim`, 1 for the
+    same, and `color`, the mean `color_difference`. Files or arrays, one size. `mask` is
+    true where they are to be compared: not at the car's own bonnet, or somebody else's
+    car. `lpips` too, if asked for."""
     numpy = _numpy()
     a, b = _picture(photo), _picture(render)
     if a.shape != b.shape:
@@ -436,6 +580,7 @@ def images(photo, render, mask=None, lpips=False):
         "mse": error,
         # None is no difference at all, which JSON has no number for.
         "psnr": 10 * math.log10(1.0 / error) if error else None,
+        "color": float(color_difference(a, b)[kept].mean()),
         "pixels": int(kept.sum()),
     }
     if min(a.shape[:2]) >= 11:
@@ -495,6 +640,24 @@ def masks(truth, render, classes=None, ignore=()):
     }
 
 
+def depths(truth, render, mask=None):
+    """How much farther a render has things than they were measured to be, in metres along
+    the camera's axis: files or arrays. 0 and what is no number in `truth` was not
+    measured, and where the render sees nothing is `unseen`."""
+    numpy = _numpy()
+    truth, render = (
+        numpy.asarray(m if not isinstance(m, (str, os.PathLike)) else _numbers(m), float)
+        for m in (truth, render)
+    )
+    if truth.shape != render.shape:
+        raise ValueError("the depths are not one size: %s and %s" % (truth.shape, render.shape))
+    kept = numpy.isfinite(truth) & (truth > 0.0)
+    if mask is not None:
+        kept &= numpy.asarray(mask, bool)
+    seen = kept & numpy.isfinite(render)
+    return {**statistics((render - truth)[seen]), "unseen": int((kept & ~seen).sum())}
+
+
 def _numbers(path):
     numpy = _numpy()
     if os.fspath(path).endswith(".npy"):
@@ -540,16 +703,19 @@ def project_line(camera, points, spacing=0.25):
 # Against the HD maps
 
 
-def hd_map(road_map, tolerance=0.05):
+def hd_map(road_map, tolerance=0.05, surface=None):
     """Whether the OpenDRIVE, the Lanelet2 and the 3D scene written from the map are of one
     map: each is written, read back from its file and compared through the traces.
 
     `connectivity`: the movements between lanes, by OpenDRIVE's links and by the points
     Lanelet2's lanelets share. `boundaries`: Lanelet2's against the IR's. `centrelines`:
-    OpenDRIVE's lanes read back against the IR's. `surface`: how far each lane's middle
-    is from the road that is drawn for it. `rules`: the lights, signs and stop lines, and
-    that each still is what controls its lanes. `ok` is that nothing is over `tolerance`
-    and nothing missing; `problems` says what is, in words."""
+    OpenDRIVE's lanes read back against the IR's, with their `width`. `surface`: how far
+    each lane's middle is from the road that is drawn for it, and its `bank`, how far the
+    lane is tilted from what is drawn, in degrees. `rules`: the regulatory elements, and
+    that each still is what controls its lanes. `objects`: the stop lines, crosswalks,
+    signs and lights, where each file has them, and whether each is drawn. `ok` is that
+    nothing is over `tolerance` and nothing missing; `problems` says what is, in words.
+    `surface` is the map's as a `Surface`, assets and all, if there is one already."""
     problems = []
     with tempfile.TemporaryDirectory() as folder:
         at = lambda name: os.path.join(folder, name)  # noqa: E731
@@ -570,7 +736,13 @@ def hd_map(road_map, tolerance=0.05):
         "centrelines": _centrelines(road_map, trace, read, read_trace, tolerance, problems),
         "surface": _drawn(road_map, tolerance, problems),
         "rules": _rules(trace, osm, problems),
+        "objects": _objects(road_map, trace, osm, read, read_trace, tolerance, problems),
     }
+    meshes = road_map.meshes(assets=True) if surface is None else surface.meshes
+    drawn = {element for mesh in meshes for element in mesh.elements}
+    out["objects"]["not_drawn"] = [
+        held["id"] for held in road_map.objects() if held["id"] not in drawn
+    ]
     return {"ok": not problems, "problems": problems, **out}
 
 
@@ -720,7 +892,7 @@ def _local(road_map, osm, nodes):
 
 def _centrelines(road_map, trace, read, read_trace, tolerance, problems):
     numpy = _numpy()
-    off, names = [], _read_names(read, read_trace, trace)
+    off, wide, names = [], [], _read_names(read, read_trace, trace)
     for lane, source in names.items():
         points = numpy.asarray(read.lane_centerline(lane))
         line = numpy.asarray(road_map.lane_centerline(source))
@@ -730,11 +902,63 @@ def _centrelines(road_map, trace, read, read_trace, tolerance, problems):
         off.append(error)
         if error.max() > tolerance:
             problems.append("OpenDRIVE: the middle of %s is %.3f m off" % (source, error.max()))
+        theirs, ours = _widths(read, lane), _widths(road_map, source)
+        error = numpy.interp(ours[0], *theirs) - ours[1]
+        wide.append(error)
+        if numpy.abs(error).max() > tolerance:
+            problems.append(
+                "OpenDRIVE: %s is %.3f m off its width" % (source, numpy.abs(error).max())
+            )
     lost = sorted(set(road_map.lane_ids()) - set(names.values()))
     return {
         "lanes": len(names),
         "not_read_back": lost,
+        "width": statistics(numpy.concatenate(wide) if wide else []),
         **statistics(numpy.concatenate(off) if off else []),
+    }
+
+
+def _widths(road_map, lane):
+    """How wide a lane is, by how far along its left edge, as a share of all of it."""
+    numpy = _numpy()
+    left, right = (numpy.asarray(edge) for edge in road_map.lane_boundaries(lane))
+    along = _chain(left)
+    return along / max(along[-1], 1e-9), _between(left, right)
+
+
+def _objects(road_map, trace, osm, read, read_trace, tolerance, problems):
+    """Where Lanelet2 and OpenDRIVE have what stands along the road, and is painted on it."""
+    numpy = _numpy()
+    theirs = {}
+    for held in read.objects():
+        for ref in read_trace.from_ir(held["id"], "opendrive"):
+            for source in trace.to_ir("opendrive", ref["ref"]):
+                theirs.setdefault(source["ir"], held["lines"])
+    off, kinds = {"lanelet2": [], "opendrive": []}, {}
+    for held in road_map.objects():
+        name, kind = held["id"], held["kind"]
+        kinds[kind] = kinds.get(kind, 0) + 1
+        lines = {"opendrive": theirs.get(name)}
+        ways = [
+            ref["ref"].partition(":")[2]
+            for ref in trace.from_ir(name, "lanelet2")
+            if ref["ref"].startswith("linestring:") and ref["role"] is None
+        ]
+        lines["lanelet2"] = [_local(road_map, osm, osm["ways"][way][0]) for way in ways]
+        ours = numpy.concatenate([numpy.asarray(line) for line in held["lines"]])
+        for where, found in lines.items():
+            word = "OpenDRIVE" if where == "opendrive" else "Lanelet2"
+            if not found:
+                if kind != "barrier":
+                    problems.append("%s: %s is not there" % (word, name))
+                continue
+            error = _nearest(ours, found, joined=True)
+            off[where].append(error)
+            if error.max() > tolerance:
+                problems.append("%s: %s is %.3f m off" % (word, name, error.max()))
+    return {
+        "kinds": kinds,
+        **{where: statistics(numpy.concatenate(held or [[]])) for where, held in off.items()},
     }
 
 
@@ -762,6 +986,7 @@ def _drawn(road_map, tolerance, problems):
     whole = numpy.concatenate(off) if off else numpy.zeros(0)
     out = {
         **statistics(whole),
+        "bank": _banks(road_map, surface, [name for name in names if name not in set(bare)]),
         "pavements": statistics(numpy.concatenate(raised) if raised else []),
         "lanes": len(off),
         "lanes_not_drawn": bare,
@@ -773,6 +998,32 @@ def _drawn(road_map, tolerance, problems):
     if len(whole) and out["median"] > tolerance:
         problems.append("3D: the ground is %.3f m off the lanes" % out["median"])
     return out
+
+
+def _banks(road_map, surface, lanes):
+    """How far lanes are tilted from the ground that is drawn, in degrees: both looked at
+    a fifth in from either edge."""
+    numpy = _numpy()
+    sides, tilted = [], []
+    for lane in lanes:
+        left, right = (numpy.asarray(edge) for edge in road_map.lane_boundaries(lane))
+        share = _along(right, left)[1]
+        along = _chain(right)
+        right = numpy.stack([numpy.interp(share, along, right[:, k]) for k in range(3)], axis=1)
+        sides += [left * 0.8 + right * 0.2, left * 0.2 + right * 0.8]
+    if not sides:
+        return statistics([])
+    heights = numpy.split(
+        surface.measure(numpy.concatenate(sides))["height"],
+        numpy.cumsum([len(side) for side in sides])[:-1],
+    )
+    for k in range(0, len(sides), 2):
+        a, b = sides[k], sides[k + 1]
+        far = numpy.hypot(*(a - b)[:, :2].T)
+        drawn, meant = heights[k] - heights[k + 1], a[:, 2] - b[:, 2]
+        kept = numpy.isfinite(drawn) & (far > 0.5)
+        tilted.append(numpy.degrees(numpy.arctan2(drawn, far) - numpy.arctan2(meant, far))[kept])
+    return statistics(numpy.concatenate(tilted), within=(0.1, 0.5, 1))
 
 
 def _rules(trace, osm, problems):

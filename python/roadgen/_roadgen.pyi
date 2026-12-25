@@ -277,6 +277,18 @@ class Map:
         verge_width: Optional[float] = None,
         ground_extent: Optional[float] = None,
     ) -> list[str]: ...
+    def carla_notices(
+        self,
+        name: Optional[str] = None,
+        package: Optional[str] = None,
+        buildings: Optional[str] = None,
+        use_carla_materials: Optional[bool] = None,
+        kerb_height: Optional[float] = None,
+        verge_width: Optional[float] = None,
+        ground_extent: Optional[float] = None,
+        furniture: Optional[bool] = None,
+    ) -> list[dict[str, Any]]:
+        """`carla_warnings`, each as its `code`, `severity`, `about` and `message`."""
     def osm_warnings(self) -> list[str]: ...
     def sumo_warnings(self) -> list[str]: ...
     def sumo_lane_ids(self) -> list[tuple[str, str]]: ...
@@ -392,6 +404,8 @@ class Map:
         sun_altitude: Optional[float] = None,
         sun_azimuth: Optional[float] = None,
         trace: bool = True,
+        levels: bool = False,
+        dressing: Optional[str] = None,
     ) -> dict[str, Any]: ...
     def meshes(
         self,
@@ -496,7 +510,10 @@ class Map:
         ground_extent: Optional[float] = None,
         spacing: Optional[float] = None,
         cell_size: Optional[float] = None,
-    ) -> dict[str, Any]: ...
+        scope: str = "scene",
+    ) -> dict[str, Any]:
+        """Autoware's divided point-cloud map, of the whole `scene`, or of the `road` with
+        its kerbs and pavements alone."""
     def to_gpudrive_json(
         self,
         scenario: Optional[str] = None,
@@ -611,13 +628,21 @@ class Map:
         component: Optional[str] = None,
         collision: Optional[str] = None,
         attachment: Optional[Union[Attachment, Sequence[Attachment]]] = None,
+        version: Optional[str] = None,
+        method: Optional[str] = None,
+        source: Optional[str] = None,
+        observations: Optional[Sequence[str]] = None,
+        levels: Optional[dict[str, str]] = None,
+        parts: Optional[dict[str, str]] = None,
     ) -> str:
         """Puts a 3D model on the map: a .glb, .gltf or .obj in metres, its foot at
         the origin, z up, +x the way it faces. `mode` is `replace` — nothing is
         generated for `elements` — or `add`. The pose of the model of one element
         is `brief`'s where it is left out. `component` is the part of it the model is
         of: `pole`, `arm`, `head` or `lamps` of a light, `pole` or `plate` of a sign.
-        `attachment` is how it meets the ground."""
+        `attachment` is how it meets the ground. The last four say where it came from. `levels` has
+        the files of plainer models of it, by `middle`, `low` and `proxy`. `parts` says which
+        of `elements` a part of it is, by `material:` or `node:` and its name in the file."""
     def update_asset(
         self,
         asset_id: str,
@@ -632,10 +657,18 @@ class Map:
         component: Optional[str] = None,
         collision: Optional[str] = None,
         attachment: Optional[Union[Attachment, Sequence[Attachment]]] = None,
+        version: Optional[str] = None,
+        method: Optional[str] = None,
+        source: Optional[str] = None,
+        observations: Optional[Sequence[str]] = None,
+        levels: Optional[dict[str, str]] = None,
+        parts: Optional[dict[str, str]] = None,
     ) -> None: ...
     def remove_asset(self, asset_id: str) -> None: ...
     def assets(self) -> list[dict[str, Any]]: ...
     def asset(self, asset_id: str) -> dict[str, Any]: ...
+    def asset_model(self, asset_id: str) -> dict[str, Any]:
+        """What the asset's file has: `files`, `materials`, `triangles` and `bounds`."""
     def asset_meshes(self, assets: Optional[Sequence[str]] = None) -> list[Mesh]:
         """The assets' meshes, where they stand, each followed by the one that joins
         it to the ground if one does: what completes `meshes`."""
@@ -831,6 +864,9 @@ class Map:
     def building_part_kind(self, part: str) -> Optional[str]: ...
     def building_shell(self, part: str) -> list[list[Point]]: ...
     def road_ids(self) -> list[str]: ...
+    def objects(self) -> list[dict[str, Any]]:
+        """The stop lines, crosswalks, signs, lights and barriers: `id`, `kind`, `code`,
+        `lanes`, and `lines`, of points: one point, one line, or a crosswalk's two edges."""
     def lane_ids(self) -> list[str]: ...
     def connections(self) -> list[tuple[str, str]]: ...
     def successors(self, lane: str) -> list[str]: ...
@@ -904,6 +940,9 @@ class Mesh:
         """`material_indices` as little-endian int32."""
     def element_bytes(self) -> bytes:
         """`element_indices` as little-endian int32: -1 where no element is stated."""
+    def simplified(self, share: float, error: float, edges: bool = True) -> Mesh:
+        """With no more than `share` of its triangles, or as few as leave its surface
+        within about `error` metres; with `edges`, its open edges as they are."""
 
 class Trace:
     """The IR dump and trace files of one map, joined.
@@ -944,6 +983,13 @@ def seen(
 ) -> tuple[bytes, bytes]:
     """Which triangle is seen at each pixel of a picture, and how far away it is:
     what `roadgen.appearance` is made with."""
+
+def model_digest(file: str) -> str:
+    """The digest of a model, of all the files it is in: what `Map.add_asset` keeps."""
+
+def model_files(file: str) -> list[dict[str, Any]]:
+    """The files a model is in, `file` first and then those it names, each with its
+    `name`, `path` and whether it is `there`."""
 
 def building_presets() -> list[str]:
     """The names of the built-in building rule sets."""

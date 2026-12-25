@@ -36,7 +36,7 @@
 //! [`Placement`] takes that frame to the map's: scale, then turn, then move. Nothing
 //! else moves it, and whoever draws it applies this and applies it once.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::arena::Arena;
 use crate::geometry::Point3;
@@ -235,7 +235,8 @@ pub struct Asset {
     /// folders; or an absolute path.
     pub uri: String,
     /// The file's SHA-256 in lower-case hex, when whoever put it here took one, so
-    /// that a model changed since can be told from the one that was meant.
+    /// that a model changed since can be told from the one that was meant. Of a model in
+    /// several files, a `.gltf` and its pictures, it is of all of them.
     pub sha256: Option<String>,
     /// What it is the model of. Empty for something the IR has no element for.
     pub elements: Vec<IrRef>,
@@ -256,6 +257,60 @@ pub struct Asset {
         serde(alias = "attachment", default, deserialize_with = "one_or_many")
     )]
     pub attachments: Vec<Attachment>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub provenance: Provenance,
+    /// Files of the same model with less to it, for whoever sees it from far away, each as
+    /// `uri` is and in the same frame: those that somebody has made.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub levels: BTreeMap<Level, String>,
+    /// Which of `elements` the parts of the model are, for a model of several: by
+    /// `material:` or `node:` and its name in the file. What is under a node is the
+    /// node's, and a surface in such a material is the material's before that.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub parts: BTreeMap<String, IrRef>,
+}
+
+/// How much there is of a thing to be seen from far away, the most first; all there is of
+/// it is none of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+pub enum Level {
+    Middle,
+    Low,
+    /// Hardly more than how large it is and what colour.
+    Proxy,
+}
+
+impl Level {
+    pub const ALL: [Level; 3] = [Level::Middle, Level::Low, Level::Proxy];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::Middle => "middle",
+            Level::Low => "low",
+            Level::Proxy => "proxy",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Level> {
+        Level::ALL.into_iter().find(|level| level.as_str() == text)
+    }
+}
+
+/// Where a model came from, in the words of whoever put it here. How sure anybody is of
+/// it is its [`Evidence`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Provenance {
+    /// Which version of the model it is.
+    pub version: Option<String>,
+    /// How it was made: `photogrammetry`, `modelled by hand`, a program's name.
+    pub method: Option<String>,
+    /// What it was made from or taken from: a survey, a catalogue, a licence.
+    pub source: Option<String>,
+    /// What it was seen in: frames of a log, by whatever they are called there.
+    pub observations: Vec<String>,
 }
 
 /// An asset had one attachment or none before it had a list, and is read from what was
@@ -944,6 +999,9 @@ mod tests {
             component: None,
             collision: None,
             attachments: Vec::new(),
+            provenance: Provenance::default(),
+            levels: BTreeMap::new(),
+            parts: BTreeMap::new(),
         }
     }
 

@@ -262,12 +262,12 @@ def test_an_object_that_comes_back_has_its_number(town, scene):  # noqa: F811
 def test_whoever_saves_the_file_the_scene_is_in_it(town, scene, tmp_path):  # noqa: F811
     town.update_asset("a", position=(31, 10, 0))
     scene.update()
-    numbers, count = dict(scene._numbers), held()
+    numbers, count = dict(scene.numbers.objects), held()
     bpy.ops.wm.save_as_mainfile(filepath=str(tmp_path / "theirs.blend"))
     blender._clear(bpy)
     assert blender._live(bpy) is None
     again = blender.open_scene(tmp_path / "theirs.blend", town)
-    assert again.revision == scene.revision and again._numbers == numbers
+    assert again.revision == scene.revision and again.numbers.objects == numbers
     assert not again.update() and held() == count
     # A second asset of a file that was read before the file was saved: the same mesh.
     town.add_asset("twin", tmp_path / "assets" / "a.glb", position=(50, 30, 0))
@@ -307,13 +307,13 @@ def test_a_project_is_worked_on(project):
     session.apply(project.update())
     project.commit(blend=True)
     assert session.object("asset/b").location.x == 41, "the session is still there"
-    numbers = dict(session._numbers)
+    numbers = dict(session.numbers.objects)
 
     # Another process, which has the file.
     blender._clear(bpy)
     again = Project.open(project.directory)
     taken = again.open_blender_session()
-    assert taken.revision == session.revision and taken._numbers == numbers
+    assert taken.revision == session.revision and taken.numbers.objects == numbers
     assert taken.state.document["objects"].keys() == session.state.objects.keys()
     # And once more in the same one: not everything twice.
     count = held()
@@ -345,8 +345,8 @@ def test_a_worker_is_the_same_scene(project, tmp_path):
             assert files[0] == files[1], name
 
         # An error over there is one here, and both are as they were.
-        with pytest.raises(blender.BlenderError, match="no-such-engine"):
-            session.render(tmp_path / "there", "down", engine="no-such-engine")
+        with pytest.raises(blender.BlenderError, match="CyclesRenderSettings.seed"):
+            session.render(tmp_path / "there", "down", seed="no-such-seed")
         revision = session.revision
         lost = tmp_path / "none.blend"
         lost.write_bytes(b"nothing")

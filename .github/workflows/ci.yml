@@ -28,9 +28,7 @@ jobs:
       # installed, skipping" into a failure, so losing the install cannot quietly stop
       # those checks running.
       - name: Install SUMO
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends sumo
+        run: .github/apt-install.sh sumo
       # The version is in three files. The release workflow stamps the tag's version
       # into all three at build time, but every `--locked` build here relies on them
       # agreeing on main too, so a lock file that lags is caught here.
@@ -71,9 +69,7 @@ jobs:
       # own Python library, reads what it built. ROADGEN_REQUIRE_SUMO below turns the
       # tests' "not installed, skipping" into a failure.
       - name: Install netconvert
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends sumo
+        run: .github/apt-install.sh sumo
       - name: Install
         run: |
           python -m pip install --upgrade pip
@@ -113,18 +109,19 @@ jobs:
           python-version: "3.13"
       - name: Install
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgl1 libegl1 libsm6 libxi6 libxfixes3 libxkbcommon0 libxrender1 libxxf86vm1
+          .github/apt-install.sh libgl1 libegl1 libsm6 libxi6 libxfixes3 libxkbcommon0 libxrender1 libxxf86vm1
           pip install maturin pytest numpy pillow "bpy==5.3.1"
           maturin build --release --out dist
           pip install dist/*.whl
           python -c "import bpy"
       - name: Test
-        run: python -m pytest tests/python -q -k "blender or session or scene or project or evaluate or joins or appearance"
+        run: python -m pytest tests/python -q -k "blender or session or scene or project or evaluate or joins or appearance or detail or renders or parts or evaluation or lens or environment"
       - name: A place rebuilt, start to end
         run: python examples/digital_twin.py /tmp/twin
       - name: A place improved, edit by edit
-        run: python examples/edit_loop.py /tmp/loop
+        run: |
+          python examples/edit_loop.py /tmp/loop
+          python examples/from_log.py /tmp/log
       - name: A Blender that stays open, here and in a process of its own
         run: |
           python examples/blender_session.py /tmp/session

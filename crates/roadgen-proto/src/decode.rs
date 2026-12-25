@@ -10,8 +10,8 @@ use std::hash::Hash;
 
 use roadgen_core::arena::{Arena, DuplicateId};
 use roadgen_core::asset::{
-    Asset, AssetMode, Attachment, Evidence, EvidenceKind, JoinMode, JoinTarget, MarkingStyle,
-    Placement,
+    Asset, AssetMode, Attachment, Evidence, EvidenceKind, JoinMode, JoinTarget, Level,
+    MarkingStyle, Placement, Provenance,
 };
 use roadgen_core::buildings::{
     Building, BuildingPart, Footprint, Frontage, Roof, RoofShape, Solid,
@@ -522,6 +522,32 @@ fn asset(message: &v1::Asset) -> Result<Asset> {
             .chain(&message.further_attachments)
             .map(|held| attachment(held).within("attachment"))
             .collect::<Result<_>>()?,
+        provenance: message
+            .provenance
+            .clone()
+            .map(|held| Provenance {
+                version: held.version,
+                method: held.method,
+                source: held.source,
+                observations: held.observations,
+            })
+            .unwrap_or_default(),
+        levels: message
+            .levels
+            .iter()
+            .map(|(word, uri)| {
+                let level = Level::parse(word);
+                let level = level.ok_or_else(|| invalid(format!("{word:?} is no level")))?;
+                Ok((level, uri.clone()))
+            })
+            .collect::<Result<_>>()
+            .within("levels")?,
+        parts: message
+            .parts
+            .iter()
+            .map(|(part, text)| Ok((part.clone(), element(text)?)))
+            .collect::<Result<_>>()
+            .within("parts")?,
     })
 }
 

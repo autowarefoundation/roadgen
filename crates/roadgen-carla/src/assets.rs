@@ -15,9 +15,10 @@
 //! reader to convert first, and is refused here with that advice rather than left out
 //! in silence: an asset that replaces an element and cannot be read is a hole.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
@@ -27,11 +28,15 @@ use roadgen_core::geometry::{Point3, Vector3};
 use roadgen_core::id::AssetId;
 use roadgen_core::semantics::SemanticClass;
 
+use crate::dressing::{self, Look};
 use crate::error::ExportError;
 use crate::fbx::{self, Paint};
 use crate::furniture::{Furniture, Placed};
 use crate::materials::{self, TEXTURE_DIRECTORY};
 use crate::mesh::Mesh;
+use crate::package::PaintEntry;
+use crate::parts::{self, Files};
+use crate::props::{besides, Others};
 use crate::scene::{bounds_of, SceneAsset};
 use crate::tags::{self, Role};
 
@@ -42,8 +47,49 @@ pub struct ModelMaterial {
     /// Linear RGB, 0 to 1.
     pub color: [f64; 3],
     pub roughness: f64,
-    /// The picture that colours it, if any: an index into [`Model::images`].
+    pub metallic: f64,
+    /// Linear RGB, any strength.
+    pub emission: [f64; 3],
+    /// Its own share of what is behind it, 1 for none, and how its picture's is taken.
+    pub opacity: f64,
+    pub alpha: Alpha,
+    pub two_sided: bool,
+    /// The pictures that say it texel by texel, each an index into [`Model::images`]: the
+    /// colour, the normals, the roughness in green and the metal in blue, and the light.
     pub image: Option<usize>,
+    pub normal: Option<usize>,
+    pub surface: Option<usize>,
+    pub light: Option<usize>,
+}
+
+/// What a glTF does with the alpha of a surface.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Alpha {
+    #[default]
+    Opaque,
+    /// It is there where it has more than this, and otherwise not.
+    Mask(f64),
+    Blend,
+}
+
+impl Default for ModelMaterial {
+    /// Light grey, dull and solid.
+    fn default() -> Self {
+        ModelMaterial {
+            name: "Default".into(),
+            color: [0.8; 3],
+            roughness: 0.8,
+            metallic: 0.0,
+            emission: [0.0; 3],
+            opacity: 1.0,
+            alpha: Alpha::Opaque,
+            two_sided: false,
+            image: None,
+            normal: None,
+            surface: None,
+            light: None,
+        }
+    }
 }
 
 /// A picture a model carries: its bytes, as the file has them.
@@ -54,6 +100,17 @@ pub struct Image {
     pub bytes: Vec<u8>,
 }
 
+impl Image {
+    /// What its bytes say it is, whatever the file it is from called it.
+    pub(crate) fn mime(&self) -> &'static str {
+        match &self.bytes {
+            held if held.starts_with(&[0xff, 0xd8]) => "image/jpeg",
+            held if held.get(8..12) == Some(b"WEBP") => "image/webp",
+            _ => "image/png",
+        }
+    }
+}
+
 /// A model, in its asset's own frame: metres, `z` up.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Model {
@@ -62,13 +119,19 @@ pub struct Model {
     pub mesh: Mesh,
     pub materials: Vec<ModelMaterial>,
     pub images: Vec<Image>,
-    /// The file's digest, as [`Asset::sha256`] holds it.
-    pub sha256: String,
+    /// The files it is in. The digest of the whole is what [`Asset::sha256`] holds.
+    pub files: Files,
     /// The corners of the box round it.
     pub bounds: [[f64; 3]; 2],
+    /// The names in it that an asset's `parts` may have, `node:` or `material:` before
+    /// each.
+    pub names: BTreeSet<String>,
+    /// Its nodes that have a name, each with the one it is under. Until the mesh is an
+    /// asset's, the owners of its triangles are these.
+    pub nodes: Vec<(String, Option<usize>)>,
 }
 
-fn wrong(path: &Path, detail: impl std::fmt::Display) -> ExportError {
+pub(crate) fn wrong(path: &Path, detail: impl std::fmt::Display) -> ExportError {
     ExportError::Asset(format!("{}: {detail}", path.display()))
 }
 
@@ -115,22 +178,30 @@ pub fn path_of(asset: &Asset, root: &Path) -> PathBuf {
 pub fn load(path: &Path) -> Result<Model, ExportError> {
     let bytes = fs::read(path)
         .map_err(|error| wrong(path, format!("the model could not be read: {error}")))?;
-    let mut model = read(path, &bytes)?;
-    model.sha256 = digest(&bytes);
+    let mut model = read_whole(path, &bytes)?;
+    model.files = Files::of(path, &bytes);
+    Ok(model)
+}
+
+/// [`read`], and how large the model is.
+pub(crate) fn read_whole(path: &Path, bytes: &[u8]) -> Result<Model, ExportError> {
+    let mut model = read(path, bytes)?;
     model.bounds = bounds_of(model.mesh.positions.iter().copied());
     Ok(model)
 }
 
 /// Whether the file is the one the asset was put on the map with, if it says which.
 pub(crate) fn check(asset: &Asset, model: &Model, path: &Path) -> Result<(), ExportError> {
+    let Files { own, whole, .. } = &model.files;
     match &asset.sha256 {
-        Some(stated) if *stated != model.sha256 => Err(wrong(
+        // A map made before a model was all of its files has the digest of the one.
+        Some(stated) if stated != whole && stated != own => Err(wrong(
             path,
             format!(
-                "it is not the file {} was put on the map with: its SHA-256 is {}, and \
-                 {stated} was stated. Put the asset on the map again to take the file as \
-                 it is now",
-                asset.id, model.sha256
+                "it, or a file it names, is not the one {} was put on the map with: the \
+                 SHA-256 is {whole}, and {stated} was stated. Put the asset on the map \
+                 again to take the file as it is now",
+                asset.id
             ),
         )),
         _ => Ok(()),
@@ -139,9 +210,19 @@ pub(crate) fn check(asset: &Asset, model: &Model, path: &Path) -> Result<(), Exp
 
 /// Says of a model's mesh that it is the asset's: its name, its role and whose its
 /// triangles are.
-pub(crate) fn claim(mesh: &mut Mesh, asset: &Asset) {
+pub(crate) fn claim(mesh: &mut Mesh, asset: &Asset, model: &Model) {
     mesh.role = role_of(asset.class);
     mesh.name = asset.id.to_string();
+    if asset.parts.is_empty() {
+        mesh.owners.fill(None);
+    } else {
+        let mut found = HashMap::new();
+        for (owner, &slot) in mesh.owners.iter_mut().zip(&mesh.slots) {
+            *owner = *found
+                .entry((*owner, slot))
+                .or_insert_with(|| part_of(asset, model, mesh.materials[slot], *owner));
+        }
+    }
     for element in &asset.elements {
         mesh.also(element);
     }
@@ -150,6 +231,57 @@ pub(crate) fn claim(mesh: &mut Mesh, asset: &Asset) {
     if let [element] = &asset.elements[..] {
         mesh.belongs_to(element);
     }
+}
+
+/// Which of the asset's elements what is in a material and at a node of its model is of:
+/// the material's, or else that of the nearest node it is under that is one's.
+fn part_of(asset: &Asset, model: &Model, material: usize, node: Option<usize>) -> Option<usize> {
+    let above = |at: &usize| model.nodes[*at].1;
+    let nodes = std::iter::successors(node, above).map(|at| format!("node:{}", model.nodes[at].0));
+    let mut parts = model
+        .materials
+        .get(material)
+        .map(|held| format!("material:{}", held.name))
+        .into_iter()
+        .chain(nodes);
+    let element = parts.find_map(|part| asset.parts.get(&part))?;
+    asset.elements.iter().position(|held| held == element)
+}
+
+/// Whether a model has parts of these names, each told from the others by anything that
+/// reads it: Blender puts a number after a name that is there already, and cuts long ones.
+pub fn check_parts(asset: &Asset, model: &Model, path: &Path) -> Result<(), ExportError> {
+    fn plain(name: &str) -> &str {
+        match name.rsplit_once('.') {
+            Some((base, end)) if end.len() >= 3 && end.bytes().all(|b| b.is_ascii_digit()) => base,
+            _ => name,
+        }
+    }
+    for (part, element) in &asset.parts {
+        if !asset.elements.contains(element) {
+            let said = format!("{part} is said to be {element}, which it is not a model of");
+            return Err(wrong(path, said));
+        }
+        if !model.names.contains(part) {
+            let known = model.names.iter().cloned().collect::<Vec<_>>().join(", ");
+            return Err(wrong(path, format!("it has no {part}, but {known}")));
+        }
+        let same = |name: &&String| *name != part && plain(name) == plain(part);
+        if let Some(other) = model.names.iter().find(same) {
+            let said = format!("{part} and {other} cannot be told apart in Blender: rename one");
+            return Err(wrong(path, said));
+        }
+        if part
+            .split_once(':')
+            .is_some_and(|(_, name)| name.len() > 63)
+        {
+            return Err(wrong(
+                path,
+                format!("{part} is too long a name for Blender"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The SHA-256 of a file's bytes in lower-case hex, as [`Asset::sha256`] holds it.
@@ -162,13 +294,15 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// What a file's name says it is, in lower case, without the dot.
+pub(crate) fn extension_of(path: &Path) -> String {
+    let extension = path.extension().unwrap_or_default();
+    extension.to_string_lossy().to_ascii_lowercase()
+}
+
 /// Reads a model from a file's bytes, in the format its name says it is.
 pub fn read(path: &Path, bytes: &[u8]) -> Result<Model, ExportError> {
-    let extension = path
-        .extension()
-        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    let model = match extension.as_str() {
+    let model = match extension_of(path).as_str() {
         "glb" | "gltf" => gltf_model(path, bytes)?,
         "obj" => obj_model(path, bytes)?,
         _ => {
@@ -194,8 +328,10 @@ fn empty() -> Model {
         mesh: Mesh::new("", Role::Structure, 0),
         materials: Vec::new(),
         images: Vec::new(),
-        sha256: String::new(),
+        files: Files::default(),
         bounds: [[0.0; 3]; 2],
+        names: BTreeSet::new(),
+        nodes: Vec::new(),
     }
 }
 
@@ -204,17 +340,17 @@ fn gltf_model(path: &Path, bytes: &[u8]) -> Result<Model, ExportError> {
     let document = gltf::Gltf::from_slice(bytes).map_err(|error| wrong(path, error))?;
     let folder = path.parent().unwrap_or(Path::new(""));
     let outside = |uri: &str| -> Result<Vec<u8>, ExportError> {
-        match uri.strip_prefix("data:") {
-            Some(data) => {
-                let (_, data) = data
+        match parts::outside(uri) {
+            None => {
+                let (_, data) = uri
                     .split_once(";base64,")
                     .ok_or_else(|| wrong(path, "a data URI in it is not base64"))?;
                 base64::engine::general_purpose::STANDARD
                     .decode(data)
                     .map_err(|error| wrong(path, error))
             }
-            None => {
-                let file = folder.join(uri.replace("%20", " "));
+            Some(name) => {
+                let file = folder.join(name);
                 fs::read(&file).map_err(|error| wrong(&file, error))
             }
         }
@@ -256,7 +392,12 @@ fn gltf_model(path: &Path, bytes: &[u8]) -> Result<Model, ExportError> {
     }
     for material in document.materials() {
         let surface = material.pbr_metallic_roughness();
-        let [r, g, b, _] = surface.base_color_factor();
+        let [r, g, b, opacity] = surface.base_color_factor();
+        let strength = f64::from(material.emissive_strength().unwrap_or(1.0));
+        let of = |texture: gltf::Texture| texture.source().index();
+        if let Some(name) = material.name() {
+            model.names.insert(format!("material:{name}"));
+        }
         model.materials.push(ModelMaterial {
             name: material.name().map_or_else(
                 || format!("Material_{}", model.materials.len()),
@@ -264,9 +405,21 @@ fn gltf_model(path: &Path, bytes: &[u8]) -> Result<Model, ExportError> {
             ),
             color: [r, g, b].map(f64::from),
             roughness: f64::from(surface.roughness_factor()),
-            image: surface
-                .base_color_texture()
-                .map(|texture| texture.texture().source().index()),
+            metallic: f64::from(surface.metallic_factor()),
+            emission: material.emissive_factor().map(|v| f64::from(v) * strength),
+            opacity: f64::from(opacity),
+            alpha: match material.alpha_mode() {
+                gltf::material::AlphaMode::Opaque => Alpha::Opaque,
+                gltf::material::AlphaMode::Blend => Alpha::Blend,
+                gltf::material::AlphaMode::Mask => {
+                    Alpha::Mask(f64::from(material.alpha_cutoff().unwrap_or(0.5)))
+                }
+            },
+            two_sided: material.double_sided(),
+            image: surface.base_color_texture().map(|held| of(held.texture())),
+            normal: material.normal_texture().map(|held| of(held.texture())),
+            surface: (surface.metallic_roughness_texture()).map(|held| of(held.texture())),
+            light: material.emissive_texture().map(|held| of(held.texture())),
         });
     }
     model.mesh.materials = (0..model.materials.len()).collect();
@@ -275,11 +428,23 @@ fn gltf_model(path: &Path, bytes: &[u8]) -> Result<Model, ExportError> {
         .default_scene()
         .or_else(|| document.scenes().next())
         .ok_or_else(|| wrong(path, "it has no scene"))?;
-    let mut nodes: Vec<(gltf::Node, Matrix)> = scene.nodes().map(|node| (node, IDENTITY)).collect();
+    let mut nodes: Vec<(gltf::Node, Matrix, Option<usize>)> =
+        scene.nodes().map(|node| (node, IDENTITY, None)).collect();
     nodes.reverse();
-    while let Some((node, parent)) = nodes.pop() {
+    while let Some((node, parent, mut under)) = nodes.pop() {
+        // Blender calls one that has no name what its mesh is called.
+        let of_mesh = || node.mesh().and_then(|mesh| mesh.name());
+        if let Some(name) = node.name().or_else(of_mesh) {
+            model.names.insert(format!("node:{name}"));
+            model.nodes.push((name.to_owned(), under));
+            under = Some(model.nodes.len() - 1);
+        }
+        model.mesh.of(under);
         let matrix = times(&parent, &node.transform().matrix());
-        let children: Vec<_> = node.children().map(|child| (child, matrix)).collect();
+        let children: Vec<_> = node
+            .children()
+            .map(|child| (child, matrix, under))
+            .collect();
         nodes.extend(children.into_iter().rev());
         for primitive in node.mesh().iter().flat_map(|mesh| mesh.primitives()) {
             add_primitive(path, &mut model, &primitive, &matrix, &buffers)?;
@@ -396,16 +561,11 @@ fn add_primitive(
 
 /// The material of a surface that names none: light grey.
 fn plain(model: &mut Model) -> usize {
-    const NAME: &str = "Default";
-    match model.materials.iter().position(|held| held.name == NAME) {
+    let plain = ModelMaterial::default();
+    match (model.materials.iter()).position(|held| held.name == plain.name) {
         Some(index) => index,
         None => {
-            model.materials.push(ModelMaterial {
-                name: NAME.into(),
-                color: [0.8; 3],
-                roughness: 0.8,
-                image: None,
-            });
+            model.materials.push(plain);
             model.materials.len() - 1
         }
     }
@@ -444,12 +604,20 @@ fn obj_model(path: &Path, bytes: &[u8]) -> Result<Model, ExportError> {
                 _ => return Err(malformed()),
             },
             "mtllib" => {
-                let file = folder.join(line[keyword.len()..].trim());
+                let file = folder.join(parts::picture(&line.trim_start()[keyword.len()..]));
                 // A library that is not there leaves its materials grey, as every
                 // reader of the format does.
-                if let Ok(text) = fs::read_to_string(&file) {
+                if let Ok(text) = fs::read(&file) {
+                    let text = String::from_utf8_lossy(&text);
+                    let folder = file.parent().unwrap_or(folder);
                     mtl(&text, folder, &mut model, &mut library);
                 }
+            }
+            "o" => {
+                let name = line[keyword.len()..].trim();
+                model.names.insert(format!("node:{name}"));
+                model.nodes.push((name.to_owned(), None));
+                model.mesh.of(Some(model.nodes.len() - 1));
             }
             "usemtl" => {
                 let name = line[keyword.len()..].trim();
@@ -512,13 +680,12 @@ fn mtl(text: &str, folder: &Path, model: &mut Model, library: &mut HashMap<Strin
         };
         let rest = line.trim_start()[keyword.len()..].trim();
         if keyword == "newmtl" {
+            model.names.insert(format!("material:{rest}"));
             library.insert(rest.to_owned(), model.materials.len());
             current = Some(model.materials.len());
             model.materials.push(ModelMaterial {
                 name: rest.to_owned(),
-                color: [0.8; 3],
-                roughness: 0.8,
-                image: None,
+                ..ModelMaterial::default()
             });
             continue;
         }
@@ -538,7 +705,7 @@ fn mtl(text: &str, folder: &Path, model: &mut Model, library: &mut HashMap<Strin
                 }
             }
             "map_Kd" => {
-                if let Ok(bytes) = fs::read(folder.join(rest)) {
+                if let Ok(bytes) = fs::read(folder.join(parts::picture(rest))) {
                     let jpeg = bytes.starts_with(&[0xff, 0xd8]);
                     model.materials[index].image = Some(model.images.len());
                     model.images.push(Image {
@@ -557,17 +724,29 @@ fn mtl(text: &str, folder: &Path, model: &mut Model, library: &mut HashMap<Strin
 #[derive(Debug, Clone)]
 pub struct Palette {
     paints: Vec<Paint>,
-    /// Where each asset's own materials begin.
-    begins: HashMap<AssetId, usize>,
+    /// Which paint each material of a model is.
+    used: HashMap<*const Model, Vec<usize>>,
+    /// Which paint has a name.
+    names: HashMap<String, usize>,
     pictures: Vec<(String, Vec<u8>)>,
+    /// Where each picture is, by its digest.
+    held: HashMap<[u8; 32], usize>,
+    /// And by the file it was read from.
+    files: HashMap<PathBuf, String>,
+    /// Which paint a look of a surface is, by all that is said of both.
+    looks: HashMap<String, usize>,
 }
 
 impl Default for Palette {
     fn default() -> Self {
         Palette {
             paints: fbx::paints(),
-            begins: HashMap::new(),
+            used: HashMap::new(),
+            names: HashMap::new(),
             pictures: Vec::new(),
+            held: HashMap::new(),
+            files: HashMap::new(),
+            looks: HashMap::new(),
         }
     }
 }
@@ -584,34 +763,139 @@ impl Palette {
             .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
     }
 
-    /// Where the asset's materials begin, adding them if they are not here yet.
-    fn begin(&mut self, entry: &SceneAsset) -> usize {
-        if let Some(&begin) = self.begins.get(&entry.asset.id) {
-            return begin;
+    /// Which paint this is, among them from now if it was not.
+    fn add(&mut self, mut paint: Paint) -> usize {
+        // Two of one name are one material to Unreal, so they had better be the same.
+        let first = paint.name.clone();
+        let mut again = 1;
+        loop {
+            match self.names.get(&paint.name) {
+                None => {
+                    self.names.insert(paint.name.clone(), self.paints.len());
+                    self.paints.push(paint);
+                    return self.paints.len() - 1;
+                }
+                Some(&at) if self.paints[at] == paint => return at,
+                Some(_) => {
+                    again += 1;
+                    paint.name = format!("{first}_{again}");
+                    if let Some(whole) = &mut paint.whole {
+                        whole.name.clone_from(&paint.name);
+                    }
+                }
+            }
         }
-        let begin = self.paints.len();
-        let name = tags::sanitize(entry.asset.id.as_str());
-        let path = |index: usize| {
-            let extension = entry.model.images[index].extension;
-            format!("{TEXTURE_DIRECTORY}/{name}_{index}.{extension}")
-        };
-        for material in &entry.model.materials {
-            let picture = material.image.filter(|&at| at < entry.model.images.len());
-            self.paints.push(Paint {
-                name: format!("M_{name}_{}", tags::sanitize(&material.name)),
+    }
+
+    /// The path in the map's folder of a picture that is put there; one that is there is
+    /// not put there again.
+    fn keep(&mut self, bytes: &[u8], stem: &str, extension: &str) -> String {
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        let at = *self.held.entry(digest).or_insert_with(|| {
+            let mut path = format!("{TEXTURE_DIRECTORY}/{stem}.{extension}");
+            if self.pictures.iter().any(|(held, _)| *held == path) {
+                let count = self.pictures.len();
+                path = format!("{TEXTURE_DIRECTORY}/{stem}_n{count}.{extension}");
+            }
+            self.pictures.push((path, bytes.to_vec()));
+            self.pictures.len() - 1
+        });
+        self.pictures[at].0.clone()
+    }
+
+    /// `under` with a look, as a paint of that name; which it is. What FBX can say of it is
+    /// its colour.
+    pub fn look(
+        &mut self,
+        name: &str,
+        look: &Look,
+        under: PaintEntry,
+    ) -> Result<usize, ExportError> {
+        // The same look of the same surface is one material, whoever has it.
+        let key = format!("{look:?} {under:?}");
+        if let Some(&at) = self.looks.get(&key) {
+            return Ok(at);
+        }
+        let name = format!("M_Look_{}", tags::sanitize(name));
+        let whole = look.on(under, |file| {
+            if let Some(path) = self.files.get(file) {
+                return Ok(path.clone());
+            }
+            let bytes = dressing::read(file)?;
+            let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+            let stem = format!("look_{}", tags::sanitize(&stem));
+            let path = self.keep(&bytes, &stem, &extension_of(file));
+            self.files.insert(file.clone(), path.clone());
+            Ok(path)
+        })?;
+        let at = self.add(Paint {
+            name: name.clone(),
+            color: whole.color,
+            roughness: whole.roughness,
+            pictures: Vec::new(),
+            whole: Some(PaintEntry { name, ..whole }),
+        });
+        self.looks.insert(key, at);
+        Ok(at)
+    }
+
+    /// Which paint each material of a model is. Every asset of one model has the same, and
+    /// they are called after the first.
+    pub(crate) fn of(&mut self, asset: &AssetId, model: &Arc<Model>) -> Vec<usize> {
+        let key = Arc::as_ptr(model);
+        if let Some(held) = self.used.get(&key) {
+            return held.clone();
+        }
+        let id = tags::sanitize(asset.as_str());
+        let mut paths = Vec::new();
+        for (index, image) in model.images.iter().enumerate() {
+            let stem = format!("{id}_{index}");
+            paths.push(self.keep(&image.bytes, &stem, image.extension));
+        }
+        let path = |at: Option<usize>| at.and_then(|at| paths.get(at)).cloned();
+        let mut used = Vec::new();
+        for material in &model.materials {
+            let name = format!("M_{id}_{}", tags::sanitize(&material.name));
+            let picture = path(material.image);
+            let stem = |path: &String| {
+                let file = path.rsplit('/').next().unwrap_or_default();
+                file.split('.').next().unwrap_or_default().to_owned()
+            };
+            let paint = Paint {
+                name: name.clone(),
                 color: material.color,
                 roughness: material.roughness,
-                pictures: picture
-                    .map(|index| (format!("{name}_{index}"), path(index), "DiffuseColor"))
-                    .into_iter()
+                pictures: (picture.iter())
+                    .map(|path| (stem(path), path.clone(), "DiffuseColor"))
                     .collect(),
-            });
+                whole: Some(PaintEntry {
+                    name,
+                    color: material.color,
+                    opacity: material.opacity,
+                    blend: match material.alpha {
+                        Alpha::Opaque => "opaque",
+                        Alpha::Mask(_) => "mask",
+                        Alpha::Blend => "blend",
+                    },
+                    cutoff: match material.alpha {
+                        Alpha::Mask(cutoff) => cutoff,
+                        _ => 0.0,
+                    },
+                    two_sided: material.two_sided,
+                    roughness: material.roughness,
+                    metallic: material.metallic,
+                    emission: material.emission,
+                    base: picture,
+                    normal: path(material.normal),
+                    surface: path(material.surface),
+                    light: path(material.light),
+                    ..PaintEntry::default()
+                }),
+            };
+            used.push(self.add(paint));
         }
-        for (index, image) in entry.model.images.iter().enumerate() {
-            self.pictures.push((path(index), image.bytes.clone()));
-        }
-        self.begins.insert(entry.asset.id.clone(), begin);
-        begin
+        self.used.insert(key, used.clone());
+        used
     }
 }
 
@@ -624,17 +908,21 @@ pub fn local_mesh(
     name: String,
     palette: &mut Palette,
 ) -> Mesh {
-    let begin = palette.begin(entry);
-    let mut mesh = entry.mesh();
+    let paints = palette.of(&entry.asset.id, &entry.model);
+    let mut mesh = seen_from(entry.mesh(), origin, heading);
+    mesh.name = name;
+    for material in &mut mesh.materials {
+        *material = paints[*material];
+    }
+    mesh
+}
+
+/// A mesh on the map, seen from `origin` in a frame turned `heading`.
+pub(crate) fn seen_from(mut mesh: Mesh, origin: Point3, heading: f64) -> Mesh {
     for point in &mut mesh.positions {
         *point = Point3::ORIGIN + (*point - origin);
     }
-    let mut mesh = mesh.placed(Point3::ORIGIN, -heading);
-    mesh.name = name;
-    for material in &mut mesh.materials {
-        *material += begin;
-    }
-    mesh
+    mesh.placed(Point3::ORIGIN, -heading)
 }
 
 /// The mesh made where an asset meets the ground, about the asset's own position, if
@@ -667,6 +955,7 @@ pub fn local_join(entry: &SceneAsset, name: String, palette: &mut Palette) -> Op
             color: paint.color,
             roughness: paint.roughness,
             pictures: Vec::new(),
+            whole: None,
         });
     }
     Some(mesh)
@@ -698,6 +987,7 @@ fn lamp_of(name: &str) -> Option<usize> {
 pub fn dress<'a>(
     furniture: &mut Furniture,
     models: &'a [SceneAsset],
+    others: &HashMap<AssetId, Others>,
     palette: &mut Palette,
 ) -> Vec<&'a SceneAsset> {
     let mut standing = Vec::new();
@@ -714,6 +1004,7 @@ pub fn dress<'a>(
         let all = furniture.lights.iter_mut().chain(&mut furniture.signs);
         for placed in all.filter(|placed| replaces(placed)) {
             let whole = entry.asset.component.is_none();
+            placed.asset = Some(entry.asset.id.clone());
             if whole {
                 let heading = entry.asset.placement.heading();
                 placed.position = entry.asset.placement.position;
@@ -734,8 +1025,11 @@ pub fn dress<'a>(
                 continue;
             }
             worn = true;
-            let begin = palette.begin(entry);
-            let lamp = |material: usize| lamp_of(&entry.model.materials[material - begin].name);
+            let paints = palette.of(&entry.asset.id, &entry.model);
+            let lamp = |material: usize| {
+                let own = paints.iter().position(|&paint| paint == material)?;
+                lamp_of(&entry.model.materials[own].name)
+            };
             let mesh = local_mesh(
                 entry,
                 placed.position,
@@ -750,6 +1044,29 @@ pub fn dress<'a>(
             match whole {
                 true => placed.mesh = post,
                 false => placed.mesh.absorb(&post),
+            }
+            placed.besides = besides(
+                &entry.asset,
+                &others[&entry.asset.id],
+                placed.position,
+                placed.heading,
+                &placed.mesh.name,
+                palette,
+            );
+            if lamps.is_some() {
+                // They are a mesh of their own, there from anywhere.
+                for (level, model) in placed
+                    .besides
+                    .levels
+                    .iter_mut()
+                    .zip(&others[&entry.asset.id].levels)
+                {
+                    let own: Vec<bool> = (model.mesh.materials.iter())
+                        .map(|&material| lamp_of(&model.materials[material].name).is_some())
+                        .collect();
+                    level.retain(|mesh, index| !own[mesh.slots[index]]);
+                }
+                placed.besides.levels.retain(|level| !level.is_empty());
             }
             if let Some(lamps) = lamps {
                 match &mut placed.lamps {

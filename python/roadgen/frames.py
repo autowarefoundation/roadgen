@@ -34,7 +34,10 @@ nothing after that needs to know.
 
 import math
 
-__all__ = ["Camera", "Transform", "from_unreal", "to_unreal"]
+__all__ = ["LENSES", "Camera", "Transform", "from_unreal", "to_unreal"]
+
+#: The models a camera's lens may be of, and how many numbers each may have.
+LENSES = {"pinhole": 0, "brown_conrady": 8, "fisheye": 4}
 
 
 class Transform:
@@ -163,15 +166,18 @@ class Transform:
 
 
 class Camera:
-    """A pinhole camera in the map: its size in pixels, its focal lengths and principal
+    """A camera in the map: its size in pixels, its focal lengths and principal
     point in pixels, and `pose`, the `Transform` from its own frame to the map's. `time`
     is when that was where it was, in the log's own seconds, if it was from one.
 
-    A real lens distorts and this does not, so a photograph is undistorted before it is
-    compared with a render: `cv2.undistort`, with the new camera matrix given here.
+    It is a pinhole, unless `model` says which lens it has and `distortion` the numbers of
+    that: `roadgen.lens` has them, and makes a photograph what a pinhole would have taken.
     """
 
-    __slots__ = ("name", "width", "height", "fx", "fy", "cx", "cy", "pose", "near", "far", "time")
+    __slots__ = (
+        *("name", "width", "height", "fx", "fy", "cx", "cy", "pose", "near", "far", "time"),
+        *("model", "distortion"),
+    )
 
     def __init__(
         self,
@@ -186,6 +192,8 @@ class Camera:
         near=0.05,
         far=5000.0,
         time=None,
+        model="pinhole",
+        distortion=(),
     ):
         self.name = str(name)
         self.width, self.height = int(width), int(height)
@@ -199,6 +207,14 @@ class Camera:
         self.time = None if time is None else float(time)
         if min(self.width, self.height) < 1 or not (self.fx > 0 and self.fy > 0):
             raise ValueError("a camera has pixels and a positive focal length")
+        self.model, self.distortion = str(model), tuple(float(value) for value in distortion)
+        if self.model not in LENSES:
+            raise ValueError("no lens %r: %s" % (model, ", ".join(LENSES)))
+        if len(self.distortion) > LENSES[self.model]:
+            what = "a %s lens has no more than %d numbers"
+            raise ValueError(what % (self.model, LENSES[self.model]))
+        if not all(map(math.isfinite, self.distortion)):
+            raise ValueError("a lens's numbers are finite")
 
     def along(self, poses, mount=None):
         """This camera at each of a log's `poses`, `(time, Transform)` pairs: the
@@ -214,16 +230,28 @@ class Camera:
         return out
 
     def project(self, point):
-        """`(u, v, depth)` of a point of the map, or `None` for one behind the camera.
-        It may fall outside the picture."""
+        """`(u, v, depth)` of a point of the map, or `None` for one behind the camera, or
+        that its lens does not see. It may fall outside the picture."""
         x, y, z = self.pose.inverse().apply(point)
+        if self.model != "pinhole":
+            from . import lens
+
+            u, v = lens.pixels(self, (x, y, z)).tolist()
+            return None if math.isnan(u) else (u, v, z)
         if z <= 0.0:
             return None
         return (self.fx * x / z + self.cx, self.fy * y / z + self.cy, z)
 
     def ray(self, u, v):
         """The camera's centre and the unit direction, in the map, seen at a pixel."""
-        direction = _unit([(u - self.cx) / self.fx, (v - self.cy) / self.fy, 1.0])
+        if self.model != "pinhole":
+            from . import lens
+
+            direction = lens.rays(self, (u, v)).tolist()
+            if math.isnan(direction[2]):
+                raise ValueError("nothing is seen at (%g, %g) through that lens" % (u, v))
+        else:
+            direction = _unit([(u - self.cx) / self.fx, (v - self.cy) / self.fy, 1.0])
         rotation = self.pose.rotation()
         return self.pose.position, tuple(
             sum(a * b for a, b in zip(row, direction)) for row in rotation
@@ -231,7 +259,10 @@ class Camera:
 
     def to_dict(self):
         """What `roadgen.blender` and the JSON files take."""
-        out = {name: getattr(self, name) for name in self.__slots__ if name != "pose"}
+        kept = [name for name in self.__slots__ if name not in ("pose", "model", "distortion")]
+        out = {name: getattr(self, name) for name in kept}
+        if self.model != "pinhole":
+            out["model"], out["distortion"] = self.model, list(self.distortion)
         out["position"] = list(self.pose.position)
         out["orientation"] = list(self.pose.orientation)
         return out

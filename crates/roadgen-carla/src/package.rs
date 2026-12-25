@@ -28,6 +28,8 @@
 //! OpenDrive/<name>.xodr` so the level and its road network agree, and
 //! `UOpenDrive::LoadXODR` finds the file by the level's own name at runtime.
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 
 use crate::materials;
@@ -200,6 +202,13 @@ pub struct FurnitureManifest {
     /// package that has none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub assets: Vec<StoodAsset>,
+    /// What the models' surfaces are made of, for the script to make materials of.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub materials: Vec<PaintEntry>,
+    /// Which of them other meshes than the models' wear, or a model instead of its own:
+    /// by the mesh's name, and by the slot's.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub looks: BTreeMap<String, BTreeMap<String, String>>,
     /// The lamps of the map's lit tunnels, for the script to hang as lights.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tunnel_lamps: Vec<TunnelLampEntry>,
@@ -221,6 +230,61 @@ pub struct StoodAsset {
     /// The IR's asset.
     pub id: String,
     pub position: [f64; 3],
+    /// The IR's elements it is the model of.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub elements: Vec<String>,
+    #[serde(flatten)]
+    pub besides: BesidesEntry,
+    /// Whether it is a picture laid on something, which nothing runs into.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub picture: bool,
+}
+
+/// What a prop has besides the mesh that is drawn near by.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct BesidesEntry {
+    /// Whether the file has solids for it to collide as, instead of as it is drawn.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub solids: bool,
+    /// The meshes it is drawn as from farther and farther off.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub levels: Vec<String>,
+}
+
+/// A surface of a model, whole: what glTF says of it and FBX cannot. Colours are linear,
+/// and the pictures are paths in the map's folder.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PaintEntry {
+    /// The material slot it is of.
+    pub name: String,
+    pub color: [f64; 3],
+    pub opacity: f64,
+    /// `opaque`, `mask`, being there where its alpha is over `cutoff`, or `blend`.
+    pub blend: &'static str,
+    pub cutoff: f64,
+    pub two_sided: bool,
+    pub roughness: f64,
+    pub metallic: f64,
+    pub emission: [f64; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normal: Option<String>,
+    /// Roughness in green and metal in blue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    /// Or each in a picture of its own, in red unless `#g` or `#b` after the path says
+    /// otherwise; and so how much of it there is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rough: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
+    /// How often its pictures are where they would be once.
+    pub tiling: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light: Option<String>,
 }
 
 /// One building, as a prop for the script to stand in the level.
@@ -261,6 +325,36 @@ pub struct Placement {
     pub carla_state: Option<String>,
     /// How far a light's arm reaches, for a report; zero for a sign.
     pub arm_length: f64,
+    /// The IR's asset, when it is one's model or has a part that is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(flatten)]
+    pub besides: BesidesEntry,
+}
+
+impl Default for PaintEntry {
+    /// White, dull and solid, with no pictures.
+    fn default() -> Self {
+        PaintEntry {
+            name: String::new(),
+            color: [1.0; 3],
+            opacity: 1.0,
+            blend: "opaque",
+            cutoff: 0.0,
+            two_sided: false,
+            roughness: 0.8,
+            metallic: 0.0,
+            emission: [0.0; 3],
+            base: None,
+            normal: None,
+            surface: None,
+            rough: None,
+            metal: None,
+            cover: None,
+            light: None,
+            tiling: 1.0,
+        }
+    }
 }
 
 impl FurnitureManifest {

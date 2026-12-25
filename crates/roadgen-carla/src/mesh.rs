@@ -91,6 +91,22 @@ pub(crate) fn between(from: Corner, to: Corner, t: f64) -> Corner {
     (from.0.lerp(to.0, t), [0, 1].map(along))
 }
 
+/// What of a convex piece is where `inside` is not less than nothing.
+pub(crate) fn clip(piece: &[Corner], inside: impl Fn(&Corner) -> f64) -> Vec<Corner> {
+    let mut out = Vec::with_capacity(piece.len() + 1);
+    for (index, &corner) in piece.iter().enumerate() {
+        let next = piece[(index + 1) % piece.len()];
+        let (here, there) = (inside(&corner), inside(&next));
+        if here >= 0.0 {
+            out.push(corner);
+        }
+        if (here < 0.0) != (there < 0.0) {
+            out.push(between(corner, next, here / (here - there)));
+        }
+    }
+    out
+}
+
 impl Mesh {
     pub fn new(name: impl Into<String>, role: Role, material: usize) -> Mesh {
         Mesh {
@@ -120,6 +136,11 @@ impl Mesh {
             }
         };
         self.owner = Some(index);
+    }
+
+    /// From here on, every triangle added is this owner's, or nobody's.
+    pub(crate) fn of(&mut self, owner: Option<usize>) {
+        self.owner = owner;
     }
 
     /// From here on, every triangle added is this part of its element.

@@ -7,6 +7,7 @@ import math
 import pytest
 
 import roadgen
+from roadgen.detail import Detail
 from roadgen.frames import Camera, Transform
 from roadgen.modeling import Model, attach
 
@@ -96,6 +97,83 @@ def test_assets_of_one_file_are_one_mesh(town, tmp_path):
     scene = blender.import_map(town, clear=True)
     meshes = {scene._parts("asset/tree%d" % n)[0].data.name for n in range(5)}
     assert len(meshes) == 1
+
+
+def test_a_scene_has_the_picture_of_a_model_as_it_is_now(town, tmp_path):
+    folder = tmp_path / "wall"
+    folder.mkdir()
+    (folder / "wall.obj").write_text(
+        "mtllib wall.mtl\nusemtl Wall\nv 0 0 0\nv 1 0 0\nv 1 0 1\n"
+        "vt 0 0\nvt 1 0\nvt 1 1\nf 1/1 2/2 3/3\n"
+    )
+    (folder / "wall.mtl").write_text("newmtl Wall\nKd 1 1 1\nmap_Kd wall.png\n")
+
+    def paint(color):
+        blender._write_png(folder / "wall.png", numpy.full((2, 2, 3), color) * 255)
+
+    def shown():
+        material = scene._parts("asset/wall")[0].material_slots[0].material
+        (image,) = [n.image for n in material.node_tree.nodes if n.type == "TEX_IMAGE"]
+        return tuple(round(value) for value in image.pixels[:3])
+
+    paint((1, 0, 0))
+    town.add_asset("wall", "wall/wall.obj", position=(5, 20, 0))
+    scene = blender.import_map(town, clear=True)
+    assert shown() == (1, 0, 0)
+    paint((0, 0, 1))
+    town.update_asset("wall", file="wall/wall.obj")
+    assert set(scene.update().ids()) == {"asset/wall"}
+    assert shown() == (0, 0, 1)
+
+
+def test_a_scene_has_what_its_cameras_need_and_all_of_it_when_asked(town, tmp_path):
+    blender._write_png(tmp_path / "wall.png", numpy.full((64, 32, 3), 200))
+    model = Model("wall")
+    paint = model.material("Paint", image=tmp_path / "wall.png")
+    model.box((-1, -1, 0), (1, 1, 3), paint)
+    for number in range(4):
+        model.cylinder((0, 0, 3 + number), 1.0, 1.0, paint, segments=96)
+    attach(town, "far", model, directory=tmp_path, position=(90, 20, 0), heading=0.0)
+    near = Transform((0, 1.75, 1.5), (0.5, -0.5, 0.5, -0.5))
+    view = Camera("front", 200, 100, 200.0, 200.0, 99.5, 49.5, near)
+    detail = Detail(reach=200.0, distances=(100, 200, 1e6), texture_size=16)
+    scene = blender.import_map(town, clear=True, tile_size=50.0, detail=detail)
+    whole = set(scene.state.objects)
+    numbers = dict(scene.numbers.objects)
+
+    def drawn():
+        part = scene._parts("asset/far")[0]
+        nodes = part.material_slots[0].material.node_tree.nodes
+        (image,) = [n.image for n in nodes if n.type == "TEX_IMAGE"]
+        return len(part.data.polygons), tuple(image.size)
+
+    faces, size = drawn()
+    assert size == (8, 16)
+    scene.set_camera("front", camera=view)
+    scene.update()
+    assert scene.state.objects["asset/far"]["level"] == "low"
+    assert drawn()[0] < faces / 3
+    with scene.whole():
+        assert drawn() == (faces, (32, 64))
+        assert set(scene.state.objects) == whole
+        assert scene.manager.detail is detail and not scene.update()
+    assert drawn()[0] < faces / 3 and drawn()[1] == (8, 16)
+    # The levels of a model have one picture between them.
+    assert len([i for i in bpy.data.images if i.get("roadgen_picture")]) == 1
+    # The other way, there is nothing of it; and then it has its number again.
+    away = Transform((-150, 1.75, 1.5), (0.5, -0.5, -0.5, 0.5))
+    scene.set_camera("front", camera=Camera("front", 200, 100, 200, 200, 99.5, 49.5, away))
+    scene.update()
+    assert "asset/far" not in scene.state.objects
+    assert not [t for t in bpy.data.objects if t.get("roadgen_id") == "asset/far"]
+    scene.set_camera("front", camera=view)
+    scene.update()
+    assert scene.numbers.objects["asset/far"] == numbers["asset/far"]
+    # In a file it is what it was.
+    scene.save(tmp_path / "town.blend")
+    again = blender.open_scene(tmp_path / "town.blend", town)
+    assert again.manager.detail == detail
+    assert not again.update()
 
 
 def test_an_update_touches_what_changed_and_nothing_else(town, scene):
@@ -414,3 +492,60 @@ def test_every_kind_of_picture_is_laid_on(town, tmp_path):
     scene.render(tmp_path, [down()], passes=("rgb",), samples=4)
     seen = scene._pixels(str(tmp_path / "down_rgb.png"))
     assert at(36, -1.5) > 0.6
+
+
+def test_the_light_the_fog_and_the_picture_are_each_changed_alone(town, scene, tmp_path):
+    def seen(name, **settings):
+        scene.set_environment("clear", **{"sun": False, **settings})
+        scene.render(tmp_path / name, [camera], passes=("rgb", "instance"), samples=32)
+        rgb = scene._pixels(str(tmp_path / name / "eye_rgb.png"))[..., :3]
+        numbers = numpy.load(tmp_path / name / "eye_instance.npy")
+        return rgb[:40][numbers[:40] == 0].mean(axis=0), rgb[140:].mean(axis=(0, 1))
+
+    camera = Camera("eye", 160, 160, 100, pose=Transform.looking_at((0, 0, 3), (30, 0, 1)))
+    # Blender works out where things are when it is asked to.
+    bpy.context.view_layer.update()
+    before, revision = fingerprint(), town.surface_revision
+    blue = tmp_path / "blue.png"
+    blender._write_png(blue, numpy.full((8, 16, 3), (0, 0, 255)))
+    sky, ground = seen("plain")
+    lit_sky, lit = seen("lit", hdri=blue)
+    assert numpy.abs(lit_sky - sky).max() < 0.02
+    assert lit[2] > 5 * lit[0] and ground[2] < 2 * ground[0]
+    back, ground_too = seen("back", skybox=blue, hdri=blue, ambient_strength=0.5)
+    assert back[2] > 0.9 and ground_too[2] < lit[2]
+    # A colder white makes all of it bluer.
+    cold = seen("cold", white_balance_k=3500)[1]
+    assert cold[2] / cold[0] > 1.3 * ground[2] / ground[0]
+    soft = seen("soft", view_transform="AgX")[1]
+    assert numpy.abs(soft - ground).max() > 0.02
+    assert town.surface_revision == revision
+    after = fingerprint()
+    for held in (before, after):
+        held.pop("RoadGen Sun", None)
+    assert after == before
+
+
+def test_a_volume_of_fog_takes_as_much_as_the_quick_one_says(town, scene, tmp_path):
+    def road(name, **settings):
+        # In no light but the box's own colour, to see what is left of it.
+        dark = dict(sun=False, zenith=(0, 0, 0), horizon=(0, 0, 0), ground=(0, 0, 0))
+        scene.set_environment("clear", **{**dark, **settings})
+        scene.render(tmp_path / name, [camera], passes=("rgb", "instance"), samples=16)
+        rgb = scene._pixels(str(tmp_path / name / "eye_rgb.png"))[..., :3]
+        return blender._scene._linear(rgb)[80, 80]
+
+    glow = tmp_path / "glow.png"
+    blender._write_png(glow, numpy.full((2, 2, 3), 255))
+    scene.manager.set_overlay("glow", None, (30, 1.75), (60, 30), emission_image=glow)
+    scene.update()
+    camera = Camera("eye", 160, 160, 100, pose=Transform.looking_at((10, 1.75, 30), (30, 1.75, 0)))
+    clear = road("none")
+    assert clear[0] > 0.9
+    far = math.hypot(20, 30)
+    thick = dict(fog_density=0.03, fog_height=60, fog_color=(0, 0, 0))
+    for kind in ("depth", "volume"):
+        left = road(kind, fog=kind, **thick)
+        assert left[0] / clear[0] == pytest.approx(math.exp(-0.03 * far), abs=0.02)
+    assert not [held for held in bpy.data.objects if "Fog" in held.name]
+    assert not [held for held in bpy.data.materials if "Fog" in held.name]

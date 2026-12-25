@@ -29,9 +29,13 @@ two, and what an agent needs to go round the loop of *look, change, look again*.
 | `roadgen.modeling` | small models from Python, as `.glb` | nothing |
 | `roadgen.frames` | transforms, cameras, Unreal's axes | nothing |
 | `roadgen.environment` | the sky, the sun, the air | nothing |
+| `roadgen.lens` | what a real camera's lens does to a picture, there and back | numpy |
 | `roadgen.scene` | the scene as data, and what is different in it | nothing (numpy for `arrays`) |
+| `roadgen.detail` | what of it is loaded, and how plain | nothing |
+| `roadgen.renders` | pictures that are not made twice | numpy |
 | `roadgen.blender` | that scene in Blender, and rendered | the `bpy` package, or a `blender` |
 | `roadgen.evaluate`, `roadgen.fitting` | numbers from observations, and back | numpy |
+| `roadgen.observations`, `roadgen.evaluation` | what a log saw, and a map against all of it | numpy, Pillow for files |
 | `roadgen.appearance` | photographs, laid on the scene | numpy, Pillow |
 | `roadgen.project` | all of it as a folder | nothing |
 
@@ -56,6 +60,17 @@ the map's: its lanes, its rule and its stop line are what they were, and the exp
 know no shapes are the same to the byte. The file stays where it is, known by its digest;
 the map has its path and its pose. `.glb`, `.gltf` and `.obj` are read by the core;
 `blender.convert` makes a `.glb` of what Blender reads, FBX and USD among it.
+
+A model may be several files: a `.gltf` has its buffers and pictures beside it, an `.obj` an
+`.mtl` that names pictures of its own. `roadgen.model_files(file)` lists them and says which
+are missing. The digest is of all of them, so a picture painted again is another model: the
+map says so until `update_asset(id, file=…)` takes it as it is now, and the scene then draws
+that asset again. A map from before, with the digest of the one file, is still read.
+
+`version`, `method`, `source` and `observations` say where a model came from, and are kept
+with the map; nothing is worked out from them, and how sure anyone is of it is
+`set_evidence`'s to say. `m.asset_model(id)` has the model's files, materials, triangles and
+bounds.
 
 Roads, land and markings cannot be replaced: they are what everything else is measured from.
 
@@ -205,7 +220,7 @@ look = project.appearance                      # or Appearance(manager, folder)
 look.add_ground("crossing", position=(40, 0, 0), size=(20, 20), pixel=0.02)
 look.add_wall("shop", position=(30, 10, 3), size=(8, 6), normal=(0, -1, 0))
 look.add_asset("asset/kiosk", pixels=1024)     # in the model's own UVs
-for camera, file, mask in log:                 # undistorted, `roadgen.frames.Camera`
+for camera, file, mask in log:                 # `roadgen.frames.Camera`, with its lens
     look.observe(Observation(camera, file, mask=mask))
 look.balance()                                 # one exposure, one white
 look.apply()                                   # overlays and looks of the scene
@@ -219,7 +234,10 @@ it through the scene, so what is behind a wall is not painted with the wall. Nor
 on, how near and how far from the picture's edge they are, times the `quality` given:
 
 - They are put together by their `median`, which a car that nobody masked in one of five
-  photographs does not change, or by `mean` or `best`: `Appearance(how=)`.
+  photographs does not change, or by `mean` or `best`: `Appearance(how=)`. `blend` takes the
+  fine detail of the best view that agrees with the median, on the mean colour of all that do over half a
+  metre round: as sharp as one photograph where poses are a little off, and with no line where
+  the next one begins.
 - Drives on other days are added to the same canvas. An observation of a name again is in
   place of the first, and `forget(name)` takes it out.
 - `balance()` compares photographs where they show the same, and finds what each one's
@@ -305,7 +323,8 @@ What can be counted on, in either:
 - A patch twice is a patch once. One that a later patch has overtaken is refused with
   `StalePatch`, though it be from the very revision the scene is at. When one was missed, the
   next brings the scene to where it leads, by comparing.
-- An object keeps its instance number, and has it again if it is removed and comes back.
+- An object keeps its instance number, and has it again if it is removed and comes back: see
+  [the numbers in the masks](#the-numbers-in-the-masks).
 - The `.blend`, whoever saves it, has the revision, the numbers and what every object is, and
   `blender.open_scene` or another session goes on from there without making it again.
 - A worker's Blender that stops is an error in the call it was in. The next call starts
@@ -321,6 +340,53 @@ triangle is in one tile, and the vertices along a border are the same numbers on
 Each mesh has its vertices about a point of its own, so single precision is enough far
 from the origin. `region=(west, south, east, north)` loads part of a map.
 
+### What a camera needs of it
+
+A `roadgen.detail.Detail` leaves out of a scene what its cameras do not see, and draws what
+is far with fewer triangles:
+
+```python
+from roadgen.detail import Detail
+
+manager.detail = Detail(reach=400.0, memory=4e9)
+scene.set_camera("front", camera=camera)
+scene.update()                     # tiles are loaded and let go as the camera moves
+
+with scene.whole():                # all of it, as it is, to measure or compare
+    scene.render("evaluation/")
+```
+
+- With `reach`, a tile is loaded if a camera has it in view within that many metres, or if it
+  is within `around` metres of one. Without, everything is.
+- Things are `original`, `middle`, `low` or `proxy` by their distance, `distances`, for a
+  focal length of 1000 pixels. `level="original"` has everything as it is, and any other
+  word everything at that one.
+- `keep` are the classes that are always as they are, beyond `reach` too where they are in
+  view: roads, markings, pavements, kerbs, lights and signs, unless it is told others.
+- `triangles` and `memory` are what there is room for. The farthest is brought down first,
+  then pictures are halved, then the farthest is left out; `manager.levels.report` says what
+  came of it, and `over` if it is still too much. `texture_size` limits pictures from the
+  start, but not those of lights, signs and markings. The memory is an estimate: 48 bytes a
+  vertex, 100 a triangle, 4 a texel, and a mesh or picture many have once.
+
+An asset's levels are made when they are first wanted, by collapsing edges, and are kept in the
+manager's `cache` until they are more than `Detail(cache=…)` bytes. A glTF's materials go with
+them whole. A model whose parts are not joined to one another, a tree's leaves, is its box at
+`proxy`. Yours are used instead where there are any:
+`m.add_asset(…, levels={"middle": "house-1.glb", "low": "house-2.glb"})`. Of generated meshes,
+land, buildings and trees have a `middle` and a `low` level, whose open edges are the
+original's, so that tiles at two levels meet.
+
+The scene is what is thinned out, and never the map: `manager.whole()` is all of it, and is what
+a project saves and compares. `session.apply(project.update())` goes by the project's cameras,
+and `scene.update()` by the scene's. An object that is let go and comes back has the number it had.
+`Mesh.simplified(share, error)` is there for other uses, and `detail.SpatialIndex` finds what is
+near a point or in a region.
+
+On 20 000 assets of five models along 80 km of road, choosing takes 0.05 s with a `reach` of
+300 m and 0.2 s for all of it, once the levels are made. Making the three for a model of
+490 000 triangles takes 4 s.
+
 ### How long it takes
 
 On four cores of a 2.1 GHz Xeon with no graphics card, Blender 5.3.1, an optimised build,
@@ -329,24 +395,37 @@ first number is to find what is different, the second to change it in Blender:
 
 | | 2.5 km of road, 1000 assets, 1775 objects | 17.6 km, 1000 assets, 5018 objects |
 | --- | --- | --- |
-| built: meshes, then the scene | 0.01 s + 1.1 s | 0.08 s + 3.0 s |
-| nothing changed | 0.1 + 2 ms | 0.1 + 5 ms |
-| one asset moved | 20 + 4 ms | 35 + 11 ms |
-| one asset swapped | 23 + 43 ms | 32 + 125 ms |
-| the sky | 23 + 17 ms | 41 + 39 ms |
-| one look | 28 + 4 ms | 62 + 10 ms |
-| one lane wider | 51 + 72 ms | 115 + 191 ms |
-| one road higher | 51 + 282 ms | 126 + 183 ms |
-| one road more | 45 + 41 ms | 115 + 66 ms |
-| back to before that | 26 + 67 ms | 48 + 148 ms |
-| a hill | 45 + 59 ms | 114 + 107 ms |
-| rendered, 640 × 400: colours; masks | 2.7 s; 0.6 s | 3.3 s; 1.7 s |
-| most memory | 364 MB | 887 MB |
+| built: meshes, then the scene | 0.02 s + 1.4 s | 0.10 s + 4.2 s |
+| nothing changed | 0.2 + 3 ms | 0.2 + 7 ms |
+| one asset moved | 30 + 5 ms | 57 + 17 ms |
+| one asset swapped | 27 + 40 ms | 60 + 134 ms |
+| the sky | 31 + 16 ms | 63 + 45 ms |
+| one look | 36 + 6 ms | 197 + 17 ms |
+| one lane wider | 75 + 95 ms | 184 + 298 ms |
+| one road higher | 75 + 125 ms | 199 + 272 ms |
+| one road more | 111 + 48 ms | 186 + 84 ms |
+| back to before that | 45 + 67 ms | 83 + 203 ms |
+| a hill | 66 + 50 ms | 169 + 118 ms |
+| one model lower, with its joint | 42 + 14 ms | 76 + 43 ms |
+| all but 200 m round a camera left out | 13 + 790 ms | 58 + 15 877 ms |
+| that camera moved on | 14 + 133 ms | 54 + 197 ms |
+| a hundred edits in a row: an asset, the first and the last | 40, 46 ms | 86, 86 ms |
+| a checkpoint; back to it | 134 ms; 1 ms | 285 ms; 3 ms |
+| rendered, 640 × 400: colours; masks | 4.1 s; 0.7 s | 4.4 s; 1.8 s |
+| most memory | 472 MB | 976 MB |
 
-With a `Worker` the scene of 5018 objects was there after 4.0 s with its Blender started, and an
-edit took about 10 ms more. A mesh that is changed is made beside the old one, which goes when
-the whole patch is through: about 2.5 ms for each in a scene of that size, which is most of
-what a wider lane takes, and is what having it all back costs.
+Another run may be a third faster or slower: the machine is shared.
+
+With a `Worker`, in an earlier run when the machine was quicker, the scene of 5018 objects was
+there after 4.0 s with its Blender started, where it took 3.0 s without, and an edit took about
+10 ms more. A mesh that is changed is made beside the old one, which goes when the whole patch is
+through: about 2.5 ms for each in a scene of that size, which is most of what a wider lane takes,
+and is what having it all back costs.
+
+Without a window Blender 5.3 removes things one by one, each time looking through a list that is
+as long as the scene is large. Leaving 3500 of 5000 objects out at once took it 16 s, where
+building the whole scene took 4 s: a scene of which only a part is to be there is best imported
+with its `detail`. What goes and comes as a camera moves on, 236 objects, took 0.2 s.
 
 What an edit makes again does not grow with the map, and what goes to Blender does not:
 
@@ -357,16 +436,17 @@ What an edit makes again does not grow with the map, and what goes to Blender do
 | tiles of the land | 21 of 121 | 20 of 441 | 23 of 3136 |
 | meshes of roads and objects | 16 of 205 | 15 of 1621 | 14 of 17161 |
 | bytes of mesh that are new | 405 kB | 385 kB | 403 kB |
-| to find what is different | 51 ms | 126 ms | 1180 ms |
+| to find what is different | 75 ms | 199 ms | 1370 ms |
 
-The last line does grow, by about 7 ms a kilometre of road: every element is still built from
+The last line does grow, by about 8 ms a kilometre of road: every element is still built from
 what the map was told, and has its digest compared. That is what there is left to do again
 whatever was edited.
 
-`python examples/benchmark_scene.py --blocks 2 6 --assets 1000 --render` measures it,
-`--worker` the same in a process of its own, and
-`--no-blender` the map's side alone, for `--blocks 20` and more. The file of `--out` has the
-stages too.
+`python examples/benchmark_scene.py --blocks 2 6 --assets 1000 --render` measures it, each part of
+an edit by itself, a hundred edits in a row, tiles that come and go with a camera, and a checkpoint;
+`--against` an earlier `--out` says what changed. `--worker` measures the same in a process of
+its own, and `--no-blender` the map's side alone, for `--blocks 20` and more. The file of `--out`
+has the stages too.
 
 ## The sky
 
@@ -375,7 +455,24 @@ file. `skybox=` takes an `.hdr`, an `.exr`, a panorama, six faces of a cube, or 
 whose world it is. What a camera sees (`background_strength`) and what lights the scene
 (`ambient_strength`) are apart. A photograph's sky has its own sun, so it is given no other
 unless one is asked for. `Environment.at(time, latitude, longitude)` puts the sun where it
-was. The sky has no shape: depth is infinite there, its class is `sky`, and changing it is
+was, and `environment.with_sun_at(…)` does that to one that is there already. Each of these is
+changed by itself, and none makes a mesh again:
+
+| What | Setting |
+| --- | --- |
+| the background | `skybox`, `rotation_deg`, `background_strength`; or `zenith`, `horizon`, `ground`, `cloudiness` |
+| the light round it | `hdri`, `hdri_rotation_deg`, `ambient_strength`: the background's own unless given |
+| the sun | `sun_azimuth_deg`, `sun_elevation_deg`, `sun_strength`, `sun_color`, `sun_temperature_k`, `sun_angle_deg` |
+| the time | `with_sun_at(when, latitude, longitude)` |
+| the weather | `with_weather("cloudy")`, `overcast`, `rain`, `fog`: of a clear sky of any hour |
+| the fog | `fog_density`, `fog_color`, `fog` |
+| the picture | `exposure`, `white_balance_k`, `view_transform`, `gamma` |
+
+`fog="depth"` is put over the finished picture by how far everything is: quick, and with no light
+in it. `fog="volume"` is a box of air, `fog_height` high, that Blender follows the light through:
+the sun fades and glows in it. It wants some 10 times the samples. Either lets through
+`exp(-fog_density * metres)`. The weather is light and air: no rain falls, and a wet road is a
+look of its material or an overlay. The sky has no shape: depth is infinite there, its class is `sky`, and changing it is
 one operation.
 
 ## Frames
@@ -390,13 +487,45 @@ one operation.
 | Blender | the map's | the same numbers |
 | Unreal, CARLA | y south, left-handed, cm | `frames.to_unreal` |
 
-`Camera.along(poses, mount)` is a camera at each of a log's poses, with its time. There is no
-lens distortion: undistort the photograph, and compare with that.
+`Camera.along(poses, mount)` is a camera at each of a log's poses, with its time.
+
+### Lenses
+
+A camera is a pinhole unless its `model` is `brown_conrady` or `fisheye` (equidistant), with
+the `distortion` in OpenCV's numbers and order. What it sees is compared in either of two ways:
+
+```python
+from roadgen import lens
+from roadgen.frames import Camera
+
+front = Camera("front", 1920, 1080, fx=1100, cx=955, cy=546, pose=camera_to_map,
+               model="brown_conrady", distortion=(-0.31, 0.12, 0.0004, -0.0002, -0.02))
+
+scene.render("as_taken/", [front])                          # the lens is in the render
+
+straight = lens.undistorted(front)                          # or it is taken out of the photograph
+photograph = lens.remap(photograph, front, straight, "rgb")
+labels = lens.remap(labels, front, straight, "semantic")    # the nearest: no class is made up
+scene.render("straight/", [straight])
+```
+
+`project.evaluate` and `Appearance` do the second for themselves when they are given a
+photograph through a lens. What a lens does not see, or bends back over what is there already, is
+no part of the picture: black, 0 in each mask, and `lens.covers` says where.
+
+A picture through a lens is put together from pinhole renders, one where the view is less than
+120° across and otherwise the sides of a cube, so it takes longer than a flat one. All its passes
+are of the same rays. A depth or a number is that of the nearest of pixels half as wide, never a
+mixture; so an edge is right to a quarter of a pixel or so.
 
 ## Rendering
 
 `scene.render(out, passes=…)` writes `rgb`, `depth`, `normal`, `semantic`, `instance` and
-`element`, the last being which IR element each pixel is of. The masks are one exact sample
+`element`, the last being which IR element each pixel is of. On request there are `albedo` and
+`roughness`, which have no light in them, `material` and `asset`, numbered as `renders.json` says,
+`position` on the map, `object_position` within the object, and `flow` to the next of the
+cameras: where the point is in that one's picture, in pixels from here. The flow is the camera's
+movement alone, since nothing in the scene moves, and says nothing of what hides what. The masks are one exact sample
 a pixel, with no blending at an edge. `blender.bev_camera` looks straight down.
 `quality="preview"` is quick and `"final"` is not; `scale`, `region` and `cameras` do less of
 it. Cycles on the processor is the default and is what is tested; `gpu=True` asks for a
@@ -405,9 +534,75 @@ graphics card, and `engine="eevee"` needs one.
 Blender is not needed to be in the same process: `blender.render(folder, cameras, out)`
 starts one for a scene that was written with `state.write(folder)`.
 
-`affected_cameras` leaves out a camera only if what changed, and its shadow, is wholly
-outside what it sees, before and after. Light that bounces off it is not looked at, so render
-everything for a last comparison.
+### The numbers in the masks
+
+`manager.numbers` has a number for every object and every IR element there ever was. A project
+keeps it in `ids.json`, with each object's class and elements, whenever it is saved or rendered.
+So a mask of last week, of another process, or of a scene that was drawn anew can be compared
+with today's: what is new gets a number nobody had, what is gone keeps its own, and restoring a
+checkpoint changes none. The classes have the same numbers everywhere, `semantic_classes()`.
+
+A pixel whose element is not known is 0, never a guess. That is so for a model of several
+elements, until it is said which part is which:
+
+```python
+town.add_asset("gantry", "gantry.glb", elements=[left, right], position=(50, 0, 0),
+               parts={"material:Left sign": left, "node:Right sign": right})
+```
+
+A part is a material or a node of the file by its name, with all that is under the node; a
+surface in a material that is a part is the material's before it is a node's. It is so in the
+masks, in the meshes of `asset_meshes` and in the levels a `Detail` makes. A name that is not in
+the file is an error, and so is one that Blender could take for another.
+
+Two processes that add things to one
+project at the same time may give one number to two of them; let one do it, and save.
+
+### Not rendering what is the same
+
+A session of a project keeps its pictures in `cache/renders/`; to any other, give one:
+
+```python
+from roadgen.renders import RenderCache
+
+scene.cache = RenderCache("cache/renders", size=4e9)
+scene.render("a/", mode="fast")          # while something is being fitted
+scene.render("b/", mode="conservative")  # to compare with what there was
+scene.render("c/")                       # all of it: for a last comparison
+```
+
+A picture is known by the revision of the scene, the environment, what a `Detail` asks for, the
+camera with its pose and size, the engine, every setting, the pass, and the versions of Blender
+and of the code that draws; and all but `rgb` whatever the environment is, since what a pixel is of
+is so in any light. The same again is taken from the cache, in every mode and by any process, with its
+instance and element numbers made those of the scene that takes it.
+
+After a change, `mode` says what else is not made again:
+
+| `mode` | Kept | Made |
+| --- | --- | --- |
+| `full` | nothing | every picture that is not of this very scene |
+| `conservative` | what light from the change does not get to: it is well outside the view and its shadow is, and nothing in view mirrors | the others, wholly |
+| `fast` | what does not have the change or its shadow in view | of the others, the part of the picture where the change is |
+
+`renders.json` says of each pass how it was had — `drawn`, `cached`, `kept` or `patched` — and
+which `revision` it was rendered from. Only the first two are what rendering would give. In the
+others the masks and depths are right and the light is as good as: a kept picture differs from a
+new one in a pixel here and there, and a patched one has none of the light that the change sends
+beyond its own part. A patched one is not put into the cache, and what is changed next is held
+against the last that was whole.
+
+`affected_cameras(patch, …, mode=…)` says it without rendering. It goes by boxes: that something
+hides the change is not looked for, nor how smooth the surfaces of a model file are, since only
+materials that roadgen knows of say so. Nothing is kept from, or for, a scene that may be another than was drawn: one with something in
+it that is not roadgen's, one that is or was open in a Blender with a window, or one from a
+`.blend` that another version drew. `session.resync()` draws it anew, and then it is. What a
+script of yours does to roadgen's objects behind its back is not noticed: render with
+`cache=False`.
+
+With a camera at each of 16 crossroads, 200 assets and one of them moved (four cores, five
+passes at 320 by 200), `fast` keeps 12 views and takes 5 s, `conservative` keeps 9 and takes
+10 s, and the same again, in any mode, takes 0.03 s.
 
 ## Fitting, and saying how good it is
 
@@ -426,8 +621,79 @@ optimiser.
 | `images`, `masks`, `markings` | against a photograph: PSNR, SSIM, LPIPS if installed, IoU, pixels |
 | `hd_map` | OpenDRIVE and Lanelet2 read back from their files, against each other and the scene |
 
-`evaluate.report(path, …)` writes them as JSON. A better number is not a reason to have a
+`evaluate.report(path, …)` writes them as JSON. `hd_map` also has the lanes' widths, how far
+they are tilted from the road that is drawn, and where each file has every stop line,
+crosswalk, sign and light. A better number is not a reason to have a
 lane that is not there: look at `hd_map` after every fit.
+
+### From a log
+
+`Observations` is where the results of a log go in, whatever the log is. RoadGen reads none
+and detects nothing: a script decodes it, runs what finds things in it, and gives poses,
+points, lines, signs and pictures.
+
+```python
+seen = Observations(project.map)
+seen.pose(t, base_link_to_map, frame="autoware", source="ndt", origin="estimated")
+seen.cloud(points, frame="vehicle", time=t, mount=lidar_to_base_link, source="top lidar")
+seen.boundary(line, lane="lane/main/0", side="left", origin="estimated", confidence=0.8)
+seen.sign((41.2, -5.1, 2.4), code="274-50", origin="estimated")
+seen.image(camera, "0001.png", labels="0001_seg.png", classes={"road": 1, "sidewalk": 2})
+seen.save(project.path("observations"))
+```
+
+There are also `elevation`, `stop_line`, `crosswalk`, `light`, `object`, `marking`, and
+`reading` for what an instrument said. Each has its `source`, `time`, `confidence`, the
+`element` it is of if that is known, and its `origin`:
+
+| `origin` | | held against a map |
+| --- | --- | --- |
+| `measured` | by a sensor | yes |
+| `estimated` | worked out from what was measured | yes |
+| `generated` | made up by a model | only with `origins=(..., "generated")`, and said if left out |
+
+What is given is in a `frame`: `map`, `autoware`, `wgs84`, `unreal`, `vehicle` with the time
+and the sensor's `mount`, or any other by its `Transform`. What is kept is in the map's, and
+says what it came in. Between two poses more than a second apart nothing is placed.
+
+### All of it at once
+
+```python
+evaluation = project.evaluate(observations=seen, renders=session.render())
+evaluation.worst("point_to_plane", by="element")      # which road, asset or tile is to be put right
+evaluation.compare(baseline)                          # each number before and after
+if evaluation.is_improved():                          # than the checkpoint the project is at
+    project.commit()
+```
+
+Every number is a finding: its `metric`, `value` and `unit`, which way is `better`, what it is
+`of` — an element, an asset, a tile, a class, a camera, or all of it — how the errors are
+spread, and the observations it comes from. `METRICS` lists them:
+
+| | |
+| --- | --- |
+| Scan | `point_to_surface`, `point_to_plane`, `point_to_point`, `chamfer`, `surface_normal`, `unexplained_points` |
+| Survey and detections | `elevation`, `lane_boundary`, `stop_line`, `crosswalk`, `object_position`, `object_angle`, `unmatched_observations` |
+| Pictures | `psnr`, `ssim`, `lpips`, `color_difference`, `depth`, `semantic_iou`, `instance_iou`, `marking_alignment`, `texture_coverage` |
+| The map by itself | `hd_map_problems`, `map_issues`, `cracks`, `ground_gap` |
+
+A sign or a line that does not say what it is of is taken for the nearest of its kind within
+`reach`. An asset or a sign that is off has a `move`, the metres that would put it right.
+What could not be compared is in `warnings`, and what is wrong in `errors`, each with a
+`code`: a photograph with no render, a render from another scene or from another place, a sign
+the map does not have.
+
+`is_improved` is that something is better by a hundredth or more and nothing is worse, among
+all the numbers or the `metrics` that are given. A number that is gone counts as worse, and
+so does an observation that the map no longer has anything for: a map is no better for not
+having what was seen. It compares with what was evaluated of the
+checkpoint in this process; or, if nothing was, with that checkpoint's map against the same
+observations, which has no pictures. LPIPS is there if the package is and it is asked for.
+Whether Lanelet2's or OpenDRIVE's own validators would pass the files is not asked: these are
+RoadGen's checks.
+
+`python examples/from_log.py out/` goes round it with a drive that is made up, and
+`--blender` has it judge pictures too. No real log has been tried.
 
 ## Keeping it
 
@@ -486,6 +752,51 @@ file it needs before it touches anything. It loses what was not kept: `checkpoin
 `python examples/edit_loop.py out/` goes round that loop with numbers and no Blender. `python
 examples/blender_session.py out/` does with one that stays open, against pictures.
 
+## Into CARLA
+
+`export_carla` writes the map's package with the models on it, and the package's script puts
+them in the level. A model is there as its file has it:
+
+- **What it is made of.** The script makes a material of Unreal's own of each of a model's:
+  colour, roughness, metal, light, opacity and normals, with their pictures. FBX itself has a
+  colour and a shininess and no more.
+- **What is run into.** A `collision` model made of convex solids, up to 255 corners each, is
+  what vehicles run into. Any other, and a model without one, collides as it is drawn. A LiDAR
+  meets what is drawn in every case, since CARLA traces its rays against the triangles.
+- **From farther off.** The files an asset has as its `levels` are the mesh's levels of
+  detail; with `export_carla(levels=True)` those are made for the models that have none.
+- **What it is.** The class is the folder it is imported to, which is what CARLA segments by.
+  Each actor has the asset and its elements as tags, `roadgen.asset=asset/kiosk` and
+  `roadgen.element=object/12`, for `actor.tags` in Unreal.
+- **Lights.** A traffic light that a model replaces is still the signal's: the materials whose
+  names hold `lamp` and a colour are the lamps CARLA switches, and the lanes, the group and
+  the timing are the map's as before.
+
+What the scene wears and stands under is no part of the map, so it is the manager that has it:
+
+```python
+report = manager.export_carla("Import/")        # as Map.export_carla, with the scene's own
+```
+
+- **Looks** are materials the script makes and puts on the slots of the meshes in the level,
+  over CARLA's own. A class's, a material's, an asset's, and an element's that is drawn in a
+  mesh of its own; one that shares its mesh with others is in the notices.
+- **Overlays** are thin meshes: the triangles that the picture is on, cut to its outline, 4 mm
+  over them and in a translucent material. Vehicles and rays do not meet them, and nothing
+  that drives over one is painted. One without a colour or a light of its own is not carried.
+- **The environment**, with `sky=True` or when it is not the "clear" one a manager starts
+  with, is a `sky.manifest` that `carla_sky` reads: the sun's place, strength
+  and colour, the sky's light, the fog, the exposure, and an `.hdr` as the sky and its light.
+  CARLA's weather then moves none of it. A drawn sky is Unreal's atmosphere instead.
+
+`carla_notices()` lists what of a map the package does not carry, as `code`, `severity`, the
+asset or element it is `about`, and `message`; `carla_warnings()` is the messages alone. The
+report of a manager's export has them as `notices`, with those of the looks, the overlays
+and the sky.
+
+**None of this has been run in Unreal or CARLA.** The files are tested as files, and the
+script against a stand-in for Unreal's Python that records what it is asked for.
+
 ## Installing
 
 `pip install roadgen numpy bpy` is all of it, on a Python that `bpy` has a wheel for. With
@@ -502,8 +813,7 @@ give points, pictures and poses.
 
 ## What it does not do
 
-- A Blender session draws the whole scene the manager looks at. Tiles are not loaded and let go
-  by where a camera is, and what a user undoes in Blender's window is not followed: `resync`.
+- What a user undoes in Blender's window is not followed by a session: `resync`.
 - An edit makes only the land it reaches again if the ground is fixed and there is no pit, heap,
   river, corridor, bridge or tunnel on the map; the whole of it otherwise. Every element of
   the IR is built again after any edit but an asset's.
@@ -517,19 +827,28 @@ give points, pictures and poses.
   joined to by its ID or the asset's.
 - What is cut off along the ground is taken to be straight between the corners of each of the
   asset's triangles, and an apron does not climb a kerb: `boundary_discontinuity` says so.
-- A `.gltf`'s buffers and pictures, and an `.obj`'s materials, are files of their own that a
-  project does not bring along. Use `.glb`, which has them inside.
-- There are no levels of detail; tiles and `region` are what keeps a large scene small.
-- An asset's `collision` model is kept with the map and is not written to CARLA's package,
-  which says so: CARLA makes its own.
-- Photographs are undistorted beforehand, and their poses are taken as they are: nothing
+- A project copies the files that a `.glb`, `.gltf`, `.obj` or `.mtl` names. A `.blend`, FBX
+  or USD is no model of a map's until `blender.convert` has made a `.glb` of it. A file named
+  by its full path is renamed in the copy, but not in a `.glb`: there is a warning.
+- A map with the digest of an `.obj` or `.gltf` alone, from before the digest was of all of
+  a model's files, does not say that a picture changed until the asset's `file` is given again.
+- A coarser level that is made has one set of texture coordinates and is one object, without
+  the model's own nodes. What joins an asset to the ground is the original's at every level.
+- The `memory` of a `Detail` is not read from a GPU: it is what the caller says there is, and
+  what is counted against it is an estimate.
+- A model that is bent to the ground or replaces one `component` has no solids and no levels
+  in CARLA's package, and `carla_notices` says so. How far off each level is drawn from there
+  is what Unreal works out, and not a `Detail`'s distances.
+- The poses of photographs are taken as they are, and so are the numbers of their lenses: nothing
   is registered to the map, so a pose that is 5 cm off paints 5 cm off. No real drive was
   tried; the tests photograph scenes whose colours are known.
 - A canvas is up to 8192 texels on a side. The upright sides of a kerb under a canvas on
   the ground have the colours of its edge. An asset's UVs have to be unwrapped, each part
   in a place of its own. Shadows and glare stay in the colour unless `prepare` takes them
   out.
-- Looks, overlays and the sky are Blender's alone.
+- How strong the sun, the fog and the exposure of an environment are in Unreal is worked out
+  and not measured there. An overlay on a model that was put on the map is not in CARLA's
+  package: it is on what the map generates.
 - Fog is worked out from the depth after rendering, so it dims nothing's light.
-- The imports into Unreal were not run with joins and components; the package's files are
-  tested.
+- Nothing of the package was run in Unreal with models on the map: its files are tested, and
+  its script against a stand-in for Unreal's Python.

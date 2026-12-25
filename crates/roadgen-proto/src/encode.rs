@@ -5,6 +5,7 @@
 
 use roadgen_core::asset::{
     Asset, AssetMode, Attachment, Evidence, EvidenceKind, JoinMode, JoinTarget, MarkingStyle,
+    Provenance,
 };
 use roadgen_core::buildings::{Building, BuildingPart, Footprint, Frontage, Roof, RoofShape};
 use roadgen_core::geometry::{
@@ -376,6 +377,22 @@ fn asset(asset: &Asset) -> v1::Asset {
         collision: asset.collision.clone(),
         attachment: asset.attachments.first().map(attachment),
         further_attachments: asset.attachments.iter().skip(1).map(attachment).collect(),
+        provenance: (asset.provenance != Provenance::default()).then(|| v1::Provenance {
+            version: asset.provenance.version.clone(),
+            method: asset.provenance.method.clone(),
+            source: asset.provenance.source.clone(),
+            observations: asset.provenance.observations.clone(),
+        }),
+        levels: asset
+            .levels
+            .iter()
+            .map(|(level, uri)| (level.as_str().to_owned(), uri.clone()))
+            .collect(),
+        parts: asset
+            .parts
+            .iter()
+            .map(|(part, element)| (part.clone(), element.to_string()))
+            .collect(),
     }
 }
 

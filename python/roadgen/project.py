@@ -41,13 +41,16 @@ from . import _roadgen
 from .appearance import Appearance, saved_files
 from .checkpoints import Checkpoint, Checkpoints
 from .environment import Environment
+from .renders import RenderCache
 from .scene import (
+    Numbers,
     SceneManager,
     ScenePatch,
     SceneState,
     _camera,
     _copy,
     _file_digest,
+    _plain,
     _read_json,
     _relative,
     _with_files,
@@ -58,11 +61,8 @@ from .scene import (
 MAP = "map.roadgen.pb"
 CONSTRUCTION = "construction.json"
 BLEND = "scene.blend"
+IDS = "ids.json"
 SETTINGS = "project.json"
-
-
-def _plain(camera):
-    return camera if isinstance(camera, dict) else camera.to_dict()
 
 
 def _sha256(data):
@@ -141,7 +141,9 @@ class Project:
 
     def __init__(self, directory, manager, cameras=()):
         self.directory = os.path.abspath(os.fspath(directory))
-        self.manager = manager
+        self._manager = None
+        if manager is not None:
+            self.manager = manager
         self.cameras = {}
         for camera in cameras:
             self.set_camera(camera)
@@ -151,10 +153,24 @@ class Project:
         self._appearance = None
         # The last two checkpoints' maps as they were, with all that was generated.
         self._kept = {}
+        # The last few evaluations, by the scene each is of and what it was held against.
+        self._evaluated = {}
 
     def set_camera(self, camera):
         """Keeps a `Camera`, or a view `blender.bev_camera` made, by its name."""
         self.cameras[camera["name"] if isinstance(camera, dict) else camera.name] = camera
+
+    @property
+    def manager(self):
+        """The `SceneManager`. What it calls things in the masks is kept in the project."""
+        return self._manager
+
+    @manager.setter
+    def manager(self, manager):
+        kept = Numbers(self.path(IDS))
+        if not kept:
+            kept.take(manager.numbers.to_dict())
+        self._manager, manager.numbers = manager, kept
 
     @property
     def map(self):
@@ -446,7 +462,7 @@ class Project:
         `scene`, the `ScenePatch` from one's scene to the other's."""
         old_scene, old_elements = self._past(before)
         if after is None:
-            scene, elements = self.manager.look(), self.map.element_digests()
+            scene, elements = self.manager.whole(), self.map.element_digests()
         else:
             scene, elements = self._past(after)
         return {
@@ -504,7 +520,9 @@ class Project:
         manager.overlays = _with_files(manager.overlays, self._bring)
         sky = _with_files(manager.environment.to_dict(), self._bring)
         manager.environment = Environment.from_dict(sky)
-        return manager.look()
+        state = manager.whole()
+        manager.numbers.save()
+        return state
 
     def _settings(self):
         """The scene's settings, with their files named from the folder."""
@@ -513,10 +531,16 @@ class Project:
 
     def _files(self, state):
         """Every file the scene is of, or is told of."""
-        files = {
-            os.path.join(self.directory, asset["collision"])
+        models = {
+            file
             for asset in self.map.assets()
-            if asset["collision"]
+            for file in (asset["uri"], asset["collision"], *asset["levels"].values())
+        }
+        files = {
+            os.path.abspath(held["path"])
+            for model in models - {None}
+            for held in _roadgen.model_files(self.path(model))
+            if held["there"]
         }
         files.update(saved_files(self.path("appearance")))
         told = [self.manager.looks, self.manager.overlays, state.document]
@@ -532,11 +556,14 @@ class Project:
     def _digest(self, name):
         return "sha256:" + _file_digest(self.path(name))
 
+    def _inside(self, path):
+        return not _relative(path, self.directory).startswith("../")
+
     def _bring(self, file):
         """The file inside the folder, copied there if it is not in it. Two of one name
         and other contents are two files."""
         file = os.path.abspath(os.fspath(file))
-        if not _relative(file, self.directory).startswith("../"):
+        if self._inside(file):
             return file
         with open(file, "rb") as held:
             data = held.read()
@@ -552,11 +579,72 @@ class Project:
         _write(target, data)
         return target
 
+    def _bring_model(self, file):
+        """A model inside the folder, with the files it names where it looks for them."""
+        file = os.path.abspath(file)
+        parts = _roadgen.model_files(file)[1:]
+        missing = [held["name"] for held in parts if not held["there"]]
+        if missing:
+            text = "%s names files that are not there: %s" % (file, ", ".join(missing))
+            warnings.warn(text, stacklevel=2)
+        parts = [held for held in parts if held["there"]]
+        if not parts:
+            return self._bring(file)
+        paths = {held["name"]: os.path.abspath(held["path"]) for held in parts}
+        astray = {name: path for name, path in paths.items() if os.path.isabs(name)}
+        if self._inside(file) and all(map(self._inside, paths.values())) and not astray:
+            return file
+        # All of them under one folder, as they are to one another.
+        beside = [file, *(path for name, path in paths.items() if name not in astray)]
+        root = os.path.commonpath([os.path.dirname(path) for path in beside])
+        stem = os.path.splitext(os.path.basename(file))[0]
+        target = self.path("assets", "%s-%s" % (stem, _roadgen.model_digest(file)[:8]))
+        at = os.path.join(target, os.path.relpath(file, root))
+        if os.path.exists(at):
+            return at
+        with tempfile.TemporaryDirectory(dir=self.directory) as waiting:
+            waiting = os.path.join(waiting, "model")
+            for path in beside:
+                copy = os.path.join(waiting, os.path.relpath(path, root))
+                os.makedirs(os.path.dirname(copy), exist_ok=True)
+                _copy(path, copy)
+            self._bring_astray(waiting, [os.path.relpath(path, root) for path in beside], astray)
+            if os.path.isdir(target):
+                shutil.rmtree(target)
+            os.replace(waiting, target)
+        return at
+
+    def _bring_astray(self, folder, files, astray):
+        """Has the files that a copied model names by where they were on this machine beside
+        what names them, under names that are good anywhere."""
+        names = {
+            name: "part%d%s" % (number, os.path.splitext(path)[1])
+            for number, (name, path) in enumerate(sorted(astray.items()))
+        }
+        if not names:
+            return
+        # A library brought so names its pictures from where it was.
+        waiting, found = [(file, "") for file in files], set()
+        while waiting:
+            file, name = waiting.pop()
+            file = os.path.join(folder, file)
+            text, named = _roadgen._renamed(file, name, names)
+            if named:
+                _write(file, text)
+            for held in named:
+                copy = os.path.join(os.path.dirname(file), names[held])
+                _copy(astray[held], copy)
+                if held not in found:
+                    waiting.append((os.path.relpath(copy, folder), held))
+                found.add(held)
+        for name in sorted(names.keys() - found):
+            warnings.warn("%s is named by a path that is this machine's alone" % name, stacklevel=2)
+
     def _bring_textures(self, folder):
         """The folder of `fetch_textures` inside this one, copied there if it is not."""
         if folder is None or not os.path.isdir(folder):
             return folder
-        if not _relative(folder, self.directory).startswith("../"):
+        if self._inside(folder):
             return folder
         files = sorted(held.path for held in os.scandir(folder) if held.is_file())
         digests = [os.path.basename(file) + self.manager._hash(file) for file in files]
@@ -571,14 +659,24 @@ class Project:
     def _bring_assets(self):
         """Has the map find its models in the folder."""
         root = os.path.abspath(os.fspath(self.map.asset_root))
-        moved = []
+        moved, held = [], {}
+
+        def brought(file):
+            # Once for each file, whatever number of assets are of it.
+            if file not in held:
+                there = self._bring_model(os.path.join(root, file))
+                held[file] = _relative(there, self.directory)
+            return held[file]
+
         for asset in self.map.assets():
-            change = {}
-            for name in ("uri", "collision"):
-                if asset[name]:
-                    brought = _relative(self._bring(os.path.join(root, asset[name])), self.directory)
-                    if root != self.directory or brought != asset[name]:
-                        change["file" if name == "uri" else name] = brought
+            told = {key: asset[key] for key in ("uri", "collision", "levels") if asset[key]}
+            change = {key: brought(told[key]) for key in told if key != "levels"}
+            if "levels" in told:
+                change["levels"] = {word: brought(file) for word, file in told["levels"].items()}
+            if root == self.directory:
+                change = {key: file for key, file in change.items() if file != told[key]}
+            if "uri" in change:
+                change["file"] = change.pop("uri")
             if change:
                 moved.append((asset["id"], change))
         self.map.asset_root = self.directory
@@ -589,12 +687,14 @@ class Project:
 
     def update(self):
         """Looks at the map again and returns the `ScenePatch` to what it is now from what
-        it was the last time, for the session's `apply`."""
-        return self.manager.update()
+        it was the last time, for the session's `apply`; with a `detail`, to what the
+        project's cameras need of it."""
+        return self.manager.update(cameras=self.cameras.values())
 
-    def affected_cameras(self, patch):
-        """Those of the project's cameras whose picture the patch may have changed."""
-        return self.manager.affected_cameras(patch, self.cameras.values())
+    def affected_cameras(self, patch, mode="fast"):
+        """Those of the project's cameras whose picture the patch may have changed, by a
+        `mode` of `SceneManager.affected_cameras`."""
+        return self.manager.affected_cameras(patch, self.cameras.values(), mode=mode)
 
     def open_blender_session(self, worker=None, blender=None, log=None):
         """The project's scene in a Blender that stays open, with its cameras: a
@@ -605,7 +705,11 @@ class Project:
         Where there is a `scene.blend`, from `save(blend=True)`, it is gone on from that,
         changing what is different since. One that Blender cannot read, or that is of
         something else, is made anew. In a Blender that has somebody's work open, that
-        stays, and the scene comes beside it."""
+        stays, and the scene comes beside it.
+
+        Its pictures are kept in `cache/renders/`, and one that would be the same is not
+        made again: `session.cache` says how many bytes of them, or none if it is
+        `None`."""
         from . import blender as adapter
 
         if worker is None:
@@ -624,6 +728,7 @@ class Project:
             session = start(None)
         session.set_cameras(self.cameras.values())
         session.folder = self.path("renders", "session")
+        session.cache = RenderCache(self.path("cache", "renders"))
         self.session = session
         return session
 
@@ -640,30 +745,97 @@ class Project:
         self.map.export_lanelet2(at("lanelet2_map.osm"))
         warnings = {"maps": self.map.format_warnings()}
         if carla:
-            self.map.export_carla(at("carla"))
-            warnings["carla"] = self.map.carla_warnings()
+            notices = self.manager.export_carla(at("carla"))["notices"]
+            warnings["carla"] = [held["message"] for held in notices]
         if pointcloud:
             self.map.export_pointcloud_map(at("pointcloud"))
         return warnings
 
-    def evaluate(self, name="evaluation", **parts):
-        """Writes `evaluation/<name>.json`: `hd_map` and `scene` of `roadgen.evaluate`,
-        and `parts`, anything else that was evaluated."""
+    def evaluate(self, name="evaluation", observations=None, renders=None, settings=None, **parts):
+        """Writes `evaluation/<name>.json`, and returns what is in it.
+
+        With `observations`, an `Observations`, and the `renders` of a session, that is the
+        `Evaluation` of `roadgen.evaluation.against`, whose other arguments are `settings`.
+        Its `is_improved()` is against the checkpoint the project is at: what was evaluated
+        of that in this process, or else that checkpoint's map against the same
+        observations, which has no pictures to compare.
+
+        Without them, `hd_map` and `scene` of `roadgen.evaluate`. `parts` are anything else
+        that was evaluated."""
         from . import evaluate
 
+        if observations is not None or renders is not None:
+            return self._evaluate(name, observations, renders, settings or {}, parts)
         parts.setdefault("hd_map", evaluate.hd_map(self.map))
         parts.setdefault("scene", evaluate.scene(self.map))
         return evaluate.report(
             self.path("evaluation", name + ".json"),
-            revision=self.manager.look().revision,
+            revision=self.manager.whole().revision,
             **parts,
         )
+
+    def _evaluate(self, name, observations, renders, settings, parts):
+        from . import evaluate, evaluation
+
+        settings = {"tile_size": self.manager.tile_size or 50.0, **settings}
+        if self._appearance is not None or os.path.isdir(self.path("appearance")):
+            settings.setdefault("appearance", self.appearance)
+        revision = self.manager.whole().revision
+        found = evaluation.against(self.map, observations, renders, revision=revision, **settings)
+        path = self.path("evaluation", name + ".json")
+        found.update(evaluate.report(path, **{**parts, **found}))
+        head = self.head
+        if head is not None:
+            found.baseline = lambda: self._baseline(head, observations, settings)
+        self._keep_evaluated(revision, observations, settings, found)
+        return found
+
+    def _baseline(self, name, observations, settings):
+        """What a checkpoint comes to by the same observations."""
+        from . import evaluation
+
+        held = self._checkpoint(name)
+        revision = SceneState(_with_files(held.scene(), self._absolute), {}).revision
+        found = self._evaluated.get(self._question(revision, observations, settings))
+        if found is not None:
+            return found[0]
+        for file, digest in held.holds["files"].items():
+            path = self._absolute(file)
+            if not os.path.exists(path) or self.manager._hash(path) != digest:
+                warnings.warn(
+                    "%s is not what it was at checkpoint %s, which is compared as if it were"
+                    % (file, name),
+                    stacklevel=3,
+                )
+        asked = {key: value for key, value in settings.items() if key != "appearance"}
+        found = evaluation.against(self._map_of(held), observations, revision=revision, **asked)
+        self._keep_evaluated(revision, observations, settings, found)
+        return found
+
+    @staticmethod
+    def _question(revision, observations, settings):
+        """What an evaluation is an answer to, whatever pictures there were."""
+        seen = (
+            None
+            if observations is None
+            else (id(observations), *(held.id for held in observations))
+        )
+        settings = {key: value for key, value in settings.items() if key != "appearance"}
+        return revision, seen, repr(sorted(settings.items()))
+
+    def _keep_evaluated(self, revision, observations, settings, found):
+        # With the observations, which nothing else is then at the address of.
+        key = self._question(revision, observations, settings)
+        self._evaluated.pop(key, None)
+        self._evaluated[key] = found, observations
+        while len(self._evaluated) > 8:
+            del self._evaluated[next(iter(self._evaluated))]
 
     def render(self, name="render", cameras=None, blender=None, **settings):
         """Renders the scene as it is into `renders/<name>/`, in a Blender of its own."""
         from . import blender as adapter
 
-        self.manager.look().write(self.directory)
+        self.manager.whole().write(self.directory)
         return adapter.render(
             self.directory,
             list(self.cameras.values()) if cameras is None else cameras,

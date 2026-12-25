@@ -69,7 +69,7 @@
 use std::f64::consts::{PI, TAU};
 
 use roadgen_core::geometry::{Point3, Vector3};
-use roadgen_core::id::{LaneId, ObjectId, RoadId};
+use roadgen_core::id::{AssetId, LaneId, ObjectId, RoadId};
 use roadgen_core::map::{Map, Road};
 use roadgen_core::semantics::{LightColor, MapObject, MapObjectKind, ObjectGeometry, TrafficRule};
 use roadgen_core::topology::{Direction, LateralSide};
@@ -78,6 +78,7 @@ use roadgen_opendrive::{SignalCatalogue, SignalPlacement};
 
 use crate::materials;
 use crate::mesh::Mesh;
+use crate::props::Besides;
 use crate::surfaces::{Layout, Ordinals, SurfaceConfig};
 use crate::tags::{mesh_name, Role};
 
@@ -274,6 +275,10 @@ pub struct Placed {
     pub arm_length: f64,
     /// What the `.xodr` is told.
     pub signal: SignalPlacement,
+    /// The asset whose model it is, or a part of it is, if somebody modelled it.
+    pub asset: Option<AssetId>,
+    /// What that has besides its mesh.
+    pub besides: Besides,
 }
 
 /// Every light and every sign a map has, built and placed.
@@ -737,6 +742,8 @@ fn light(
             heading: Some(stand.heading),
             catalogue: None,
         },
+        asset: None,
+        besides: Besides::default(),
     })
 }
 
@@ -823,6 +830,8 @@ fn sign(
             heading: Some(stand.heading),
             catalogue: kind.catalogue(),
         },
+        asset: None,
+        besides: Besides::default(),
     })
 }
 
@@ -1000,7 +1009,7 @@ fn cylinder(
 }
 
 /// An axis-aligned box about `centre`, faces outwards.
-fn cuboid(mesh: &mut Mesh, centre: [f64; 3], size: [f64; 3], slot: usize) {
+pub(crate) fn cuboid(mesh: &mut Mesh, centre: [f64; 3], size: [f64; 3], slot: usize) {
     let [cx, cy, cz] = centre;
     let [hx, hy, hz] = [size[0] / 2.0, size[1] / 2.0, size[2] / 2.0];
     let corner = |sx: f64, sy: f64, sz: f64| Point3::new(cx + sx * hx, cy + sy * hy, cz + sz * hz);

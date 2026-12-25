@@ -2641,6 +2641,8 @@ def test_a_mine_and_a_town_share_their_buildings_and_their_land():
 
 
 class _FakeActor:
+    tags = ()
+
     def __init__(self, cls_name, label=None, parent=None):
         self.cls_name = cls_name
         self.label = label or cls_name

@@ -36,9 +36,13 @@ main one. On a machine with no screen and no GPU, Cycles renders on the CPU, whi
 default.
 """
 
+import contextlib
+import functools
+import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -51,6 +55,7 @@ import zlib
 try:
     from . import environment as _environment
     from . import frames as _frames
+    from . import lens as _lens
     from . import scene as _scene
 except ImportError:
     # Started as a script, by a Blender that has no RoadGen: the files beside this one.
@@ -63,7 +68,7 @@ except ImportError:
         spec.loader.exec_module(module)
         return module
 
-    _environment, _frames, _scene = _beside("environment"), _beside("frames"), _beside("scene")
+    _environment, _frames, _lens, _scene = map(_beside, ("environment", "frames", "lens", "scene"))
 
 __all__ = [
     "BlenderError",
@@ -88,7 +93,16 @@ ROOT = "RoadGen"
 STATE = "roadgen_scene.json"
 # What a worker's answers begin with, among all that Blender prints.
 _ANSWER = "roadgen-answer "
-PASSES = ("rgb", "depth", "normal", "semantic", "instance", "element")
+PASSES = (
+    *("rgb", "depth", "normal", "semantic", "instance", "element"),
+    *("albedo", "roughness", "material", "asset", "position", "object_position", "flow"),
+)
+
+# Those that need to know which thing is where.
+_NUMBERED = set(PASSES) - {"rgb", "normal", "albedo", "roughness", "material"}
+
+# What every material shows of itself, for others of them.
+_BARE = ("albedo", "surface")
 
 _ELEMENT = "roadgen_element"
 
@@ -178,13 +192,13 @@ def run(arguments, blender=None, log=None):
 
 def render(scene, cameras, out, blender=None, log=None, blend=None, **settings):
     """Renders the scene in the folder `scene` from every one of `cameras` into `out`,
-    in a Blender started for it, and returns the `out/renders.json` that it wrote.
+    in a Blender started for it, and returns what the scene's own `render` does.
 
     `cameras` are `roadgen.frames.Camera`s, or what their `to_dict` gives, or
     `bev_camera`s. `blend` is a `.blend` to keep the scene in as well. The settings are
     `Scene.render`'s, which also says what files there are.
     """
-    entries = [_plain(camera) for camera in cameras]
+    entries = [_scene._plain(camera) for camera in cameras]
     os.makedirs(os.fspath(out), exist_ok=True)
     with tempfile.TemporaryDirectory() as scratch:
         path = os.path.join(scratch, "cameras.json")
@@ -194,7 +208,8 @@ def render(scene, cameras, out, blender=None, log=None, blend=None, **settings):
         if blend is not None:
             arguments += ["--blend", os.fspath(blend)]
         run(arguments, blender=blender, log=log)
-    return _scene._read_json(os.path.join(os.fspath(out), "renders.json"))
+    document = _scene._read_json(os.path.join(os.fspath(out), "renders.json"))
+    return {**document, "directory": os.path.abspath(os.fspath(out))}
 
 
 def bev_camera(name, centre, extent, metres_per_pixel=0.1, height=200.0):
@@ -217,10 +232,6 @@ def bev_camera(name, centre, extent, metres_per_pixel=0.1, height=200.0):
     }
 
 
-def _plain(camera):
-    return dict(camera) if isinstance(camera, dict) else camera.to_dict()
-
-
 def _as_camera(name, intrinsics, extrinsics, size, camera):
     """A camera as plain values, however it was given to `set_camera`."""
     if camera is None:
@@ -238,7 +249,7 @@ def _as_camera(name, intrinsics, extrinsics, size, camera):
             cy=intrinsics[1][2],
             pose=extrinsics,
         )
-    return {**_plain(camera), "name": name}
+    return {**_scene._plain(camera), "name": name}
 
 
 # ---------------------------------------------------------------------------
@@ -304,6 +315,8 @@ def load(directory, clear=True):
     if clear:
         _clear(bpy)
     scene = Scene(bpy)
+    # A project's, or else such as come.
+    scene._own = _scene.Numbers(os.path.join(os.fspath(directory), "ids.json"))
     scene.sync(directory)
     return scene
 
@@ -339,13 +352,25 @@ def open_scene(path=None, road_map=None):
 
 def _read(held):
     """What `Scene.keep` wrote, as `Scene._kept` had it."""
-    numbers = {name: entry["instance"] for name, entry in held["registry"].items()}
+    document, numbers = held["document"], held.get("numbers")
+    if numbers is None or "format" not in numbers:
+        # An older roadgen's has only the objects', or those of what is there.
+        if numbers is None:
+            numbers = {name: entry["instance"] for name, entry in held["registry"].items()}
+        nothing = {"class": None, "elements": []}
+        objects = {name: {"number": number, **nothing} for name, number in numbers.items()}
+        numbers = {"objects": objects, "elements": {}}
     return {
         **held,
-        "state": _scene.SceneState(held["document"], {}),
-        # An older roadgen's has these in the registry alone, or not at all.
-        "numbers": held.get("numbers", numbers),
-        "models": {(file, digest): model for file, digest, model in held.get("models", ())},
+        "state": _scene.SceneState(document, {}),
+        "numbers": numbers,
+        "drawn_by": held.get("drawn_by"),
+        "touched": held.get("touched", False),
+        "models": {
+            # One kept by an older roadgen says nothing of its pictures' size or its parts.
+            (file, digest, *said, *[None] * (2 - len(said))): model
+            for file, digest, *said, model in held.get("models", ())
+        },
         "masks": held.get("masks", {}),
     }
 
@@ -363,6 +388,14 @@ def take_up(manager, path=None):
     scene = open_scene(path, manager)
     scene.update()
     return scene
+
+
+def _remove_unused(bpy, items):
+    """Removes those of some items that nothing uses, all at once: Blender looks through all
+    it has each time it is told to."""
+    unused = [item for item in items if item.users == 0]
+    if unused:
+        bpy.data.batch_remove(unused)
 
 
 class _Changes:
@@ -440,10 +473,10 @@ class _Changes:
         for item in items:
             kind = 0 if isinstance(item, types.Object) else 1 if isinstance(item, types.Mesh) else 2
             kinds[kind].append(item)
-        for kind, held in enumerate(kinds):
-            held = [item for item in held if kind == 0 or item.users == 0]
-            if held:
-                self.bpy.data.batch_remove(held)
+        if kinds[0]:
+            self.bpy.data.batch_remove(kinds[0])
+        for held in kinds[1:]:
+            _remove_unused(self.bpy, held)
 
 
 class _Follower:
@@ -460,10 +493,22 @@ class _Follower:
         self.folder = None
         # The number of the last patch there was from each manager.
         self._last = {}
+        # Whether all of the scene is wanted, whatever the manager's `detail`.
+        self._all = False
+        # Where its pictures are kept, and of each the scene that was last rendered.
+        self.cache = None
+        self._own = _scene.Numbers()
+        self._rendered = {}
 
     @property
     def revision(self):
         return None if self.state is None else self.state.revision
+
+    @property
+    def numbers(self):
+        """What everything is called in the masks: a `roadgen.scene.Numbers`, the
+        manager's if there is one."""
+        return self._own if self.manager is None else self.manager.numbers
 
     def update(self, road_map=None):
         """Looks at the map again — another one, if given — and does to the scene what
@@ -472,7 +517,19 @@ class _Follower:
         Blender is put back."""
         if self.manager is None:
             raise BlenderError("this scene was read from a folder: sync() it with that")
-        return self.apply(self.manager.update(road_map))
+        return self.apply(self.manager.update(road_map, self.cameras.values(), self._all))
+
+    @contextlib.contextmanager
+    def whole(self):
+        """Within it all of the scene is there, as it is, whatever its manager's `detail`
+        says: for a render that is measured or compared."""
+        self._all = True
+        try:
+            self.update()
+            yield self
+        finally:
+            self._all = False
+            self.update()
 
     def sync(self, directory):
         """Brings the scene to what is written in a folder, by the difference."""
@@ -528,7 +585,7 @@ class _Follower:
 
     def set_cameras(self, cameras):
         """Has these cameras and no others."""
-        cameras = {camera["name"]: camera for camera in map(_plain, cameras)}
+        cameras = {camera["name"]: camera for camera in map(_scene._plain, cameras)}
         for name in set(self.cameras) - set(cameras):
             self.remove_camera(name)
         for name, camera in cameras.items():
@@ -553,13 +610,173 @@ class _Follower:
             cameras = list(self.cameras.values())
         elif isinstance(cameras, (str, dict)) or hasattr(cameras, "to_dict"):
             cameras = [cameras]
-        cameras = [self.cameras[c] if isinstance(c, str) else _plain(c) for c in cameras]
+        cameras = [self.cameras[c] if isinstance(c, str) else _scene._plain(c) for c in cameras]
         if not cameras:
             raise ValueError("there is no camera to render from: set_camera() or cameras=")
         names = [camera["name"] for camera in cameras]
         if len(set(names)) != len(names):
             raise ValueError("two cameras have one name: %s" % names)
         return cameras
+
+    def render(
+        self,
+        out=None,
+        cameras=None,
+        passes=("rgb", "depth", "semantic", "instance", "element"),
+        quality="preview",
+        samples=None,
+        scale=1.0,
+        engine="cycles",
+        region=None,
+        gpu=False,
+        seed=0,
+        denoise=None,
+        cache=None,
+        mode="full",
+    ):
+        """Renders into the folder `out` from `cameras` — names of `set_camera`'s, or
+        cameras themselves — or from every one that was set. Each has there, of the
+        `passes`:
+
+            <name>_rgb.png           what it sees
+            <name>_depth.npy         metres along its axis, inf where it sees nothing
+            <name>_normal.npy        the surface's unit normal in the map, 0 for none
+            <name>_semantic.png      `state.document["classes"]` numbers, the sky's for sky
+            <name>_instance.npy      the objects' numbers in `renders.json`, 0 for none
+            <name>_element.npy       1 + the place in its `elements`, 0 for none
+            <name>_albedo.npy        the colour of the surface itself, linear RGB
+            <name>_roughness.npy     how rough it is, from 0 to 1
+            <name>_material.npy      1 + the place in its `materials`, 0 for none
+            <name>_asset.npy         1 + the place in its `assets`, the files of models,
+                                     0 for what is in none
+            <name>_position.npy      where on the map it is, nan for the sky
+            <name>_object_position.npy  the same from the object's own origin and along
+                                     its own axes, before it was turned and scaled
+            <name>_flow.npy          how many pixels right and down of here it is for the
+                                     next of `cameras`, whatever hides it there; nan for
+                                     what that one cannot see, and all for the last
+
+        A camera with a lens has them all through it, pixel for pixel: the colours are
+        mixed from pinhole pictures at least as fine, and of the rest the nearest value is
+        taken from some twice as fine. Where its lens sees nothing is black, and 0 in every
+        mask, `semantic` too.
+
+        and `renders.json`, which is also returned, says what they are of; what is returned
+        has the `directory` they are in as well.
+
+        `quality` is `preview`, few samples and few bounces of light, to compare many
+        times over; or `final`. `samples` says how many instead. `scale` renders smaller
+        pictures of the same view. `engine` is `cycles`, or `eevee` for the colours,
+        which needs a GPU or a display driver that draws without one. `region`,
+        `(west, south, east, north)`, leaves out what is not in it. The same scene,
+        camera and `seed` are the same picture.
+
+        `cache`, or the session's own, is a `roadgen.renders.RenderCache`: a picture it
+        has of this very scene, camera and settings is taken from there, and `False` is
+        none. With one, `mode` says what else is not made again after a change:
+
+            full          nothing: every picture is of the scene as it is
+            conservative  those that the change does not reach, as
+                          `SceneManager.affected_cameras` has it
+            fast          those that do not show it, and of the others what is not near
+                          it in the picture: quick, and near enough to go on by
+
+        What each picture is, is in its `made`, by pass: `how` it was had, `drawn`,
+        `cached`, `kept` or `patched`, and the `revision` it was rendered from. The first
+        two are what rendering all of it gives, and what a last comparison is to be of.
+        What somebody changed by hand in Blender is not looked for: for that, `False`."""
+        unknown = set(passes) - set(PASSES)
+        if unknown:
+            raise ValueError("passes are of %s, not %s" % (", ".join(PASSES), sorted(unknown)))
+        if quality not in ("preview", "final"):
+            raise ValueError("quality is preview or final, not %r" % quality)
+        if engine not in ("cycles", "eevee"):
+            raise ValueError("engine is cycles or eevee, not %r" % engine)
+        _scene.check_mode(mode)
+        final = quality == "final"
+        settings = {
+            "samples": samples or (256 if final else 16),
+            "bounces": 12 if final else 3,
+            "denoise": final if denoise is None else bool(denoise),
+            "engine": engine,
+            "region": None if region is None else [float(side) for side in region],
+            "gpu": gpu,
+            "seed": seed,
+        }
+        cameras = [_scaled(camera, scale) for camera in self._seen_from(cameras)]
+        if "flow" in passes:
+            for camera, following in zip(cameras, cameras[1:]):
+                camera["flow_to"] = {k: v for k, v in following.items() if k != "flow_to"}
+        passes, out = [kind for kind in PASSES if kind in passes], self._out(out)
+        os.makedirs(out, exist_ok=True)
+        cache = self.cache if cache is None else cache
+        if not cache and mode != "full":
+            raise ValueError("%s is to keep pictures, and there is no cache of them" % mode)
+        stamp = self._stamp() if cache else None
+        if stamp is None:
+            self._draw(out, cameras, passes, settings)
+            drawn = {kind: {"how": "drawn", "revision": self.revision} for kind in passes}
+            made = [drawn] * len(cameras)
+        else:
+            from . import renders
+
+            made = renders.render(self, cache, stamp, mode, cameras, passes, out, settings)
+        objects = self.state.objects
+        numbers = self.numbers
+        document = {
+            "format": "roadgen-renders",
+            "version": 1,
+            "revision": self.revision,
+            "classes": self.state.document["classes"],
+            "elements": sorted(numbers.elements, key=numbers.elements.get),
+            "materials": sorted(numbers.materials, key=numbers.materials.get),
+            "assets": sorted(numbers.assets, key=numbers.assets.get),
+            "objects": [
+                {
+                    "instance": numbers.objects[name]["number"],
+                    "id": name,
+                    **{key: entry[key] for key in ("class", "generation", "elements")},
+                }
+                for name, entry in objects.items()
+            ],
+            "renders": [
+                {
+                    "camera": camera,
+                    "files": {kind: _scene.picture_file(camera, kind) for kind in passes},
+                    "made": held,
+                }
+                for camera, held in zip(cameras, made)
+            ],
+        }
+        _scene._write_json(os.path.join(out, "renders.json"), document)
+        # Who comes after is to know what the numbers in the pictures are.
+        numbers.save()
+        return {**document, "directory": os.path.abspath(out)}
+
+    def _stamp(self):
+        """What a picture is of besides its camera and how it is rendered; or `None` if
+        there is something in it that is not of the map."""
+        about = self._about()
+        if about["touched"]:
+            return None
+        detail = self.manager.detail if self.manager is not None and not self._all else None
+        return {
+            "revision": self.revision,
+            "environment": self.state.environment,
+            "detail": None if detail is None else detail.to_dict(),
+            "blender": about["blender"],
+            "drawn_by": about["drawn_by"],
+        }
+
+    def _about(self):
+        """Which Blender it is in, what drew it, and whether it was `touched`: may be
+        something else than what was drawn."""
+        raise NotImplementedError
+
+    def _draw(self, out, cameras, passes, settings, windows=None):
+        """Renders those pictures. Of a camera that has a window, `(left, top, right,
+        bottom)`, only that is made, and goes into the picture that is there."""
+        raise NotImplementedError
 
     def _out(self, out):
         if out is None and self.folder is None:
@@ -585,12 +802,10 @@ class Scene(_Follower):
     def __init__(self, bpy, manager=None):
         super().__init__(manager)
         self.bpy = bpy
-        # By the object's ID: the names of its Blender object and of those under it, and
-        # the number it has in the masks.
+        # By the object's ID: the names of its Blender object and of those under it.
         self._registry = {}
-        # Every object's number there ever was: it is never another object's later, and
-        # an object that comes back has its own again.
-        self._numbers, self._next = {}, 1
+        # What drew it, and whether somebody may have changed it since.
+        self._drawn_by, self._touched = _drawn_by(), False
         # Material names by key, and the models already read, by file and digest.
         self._materials = {}
         self._models = {}
@@ -610,6 +825,7 @@ class Scene(_Follower):
 
     def _bring(self, patch):
         bpy = _bpy()
+        self.numbers.give(patch.state)
         self._changes = changes = _Changes(bpy)
         before = dict(self._registry), dict(self._materials)
         try:
@@ -712,6 +928,7 @@ class Scene(_Follower):
         """Makes every object of the scene anew, whatever became of it in Blender."""
         state = self.state
         self._forget()
+        self._drawn_by, self._touched = _drawn_by(), False
         return self._bring(_scene.ScenePatch.between(None, state))
 
     def _lost(self):
@@ -766,11 +983,7 @@ class Scene(_Follower):
     def _create(self, name, state):
         self._delete(name)
         changes, entry = self._changes, state.objects[name]
-        if name not in self._numbers:
-            self._numbers[name] = self._next
-            self._next += 1
-        number = self._numbers[name]
-        held = {"object": None, "children": [], "instance": number, "materials": []}
+        held = {"object": None, "children": [], "materials": []}
         self._registry[name] = held
         if entry["mesh"] is None:
             thing = changes.new("objects", name, None)
@@ -860,9 +1073,8 @@ class Scene(_Follower):
         mesh.polygons.foreach_set("loop_start", numpy.arange(0, triangles.size, 3, dtype="i4"))
         layer = mesh.uv_layers.new(name="UVMap")
         layer.data.foreach_set("uv", arrays["uvs"][triangles.ravel()].astype("f4").ravel())
-        attribute = mesh.attributes.new(_ELEMENT, "FLOAT", "FACE")
         # Which of the entry's own elements, from one: 0 is none of them.
-        attribute.data.foreach_set("value", (arrays["elements"] + 1).astype("f4"))
+        _write_elements(mesh, (arrays["elements"] + 1).astype("f4"))
         self._slots(mesh, entry, arrays, state)
         mesh.update()
         mesh.validate()
@@ -932,7 +1144,7 @@ class Scene(_Follower):
                 folder.objects.link(part)
 
     def _label(self, name, parts, state):
-        entry, number = state.objects[name], self._numbers[name]
+        entry, number = state.objects[name], self.numbers.objects[name]["number"]
         elements = json.dumps(entry["elements"])
         for part in parts:
             part["roadgen_id"] = name
@@ -976,7 +1188,7 @@ class Scene(_Follower):
         """The objects of a model's file, each with the name of the one it is under:
         read once, and in no collection, to be copied for every asset of the file. A
         copy has an object's own place and shares everything else."""
-        key = (asset["file"], asset["sha256"])
+        key = _model_key(asset)
         held = self._models.get(key)
         if held is not None:
             try:
@@ -1003,10 +1215,20 @@ class Scene(_Follower):
         except BaseException:
             bpy.data.batch_remove(fresh("objects"))
             for kind in kinds[1:]:
-                bpy.data.batch_remove([item for item in fresh(kind) if item.users == 0])
+                _remove_unused(bpy, fresh(kind))
             raise
         finally:
             bpy.data.scenes.remove(aside)
+        for image in fresh("images"):
+            self._share(image, asset.get("texture_size"))
+        named = {item.name: item for item in fresh("materials")}
+        for name, item in named.items():
+            # A number after it is Blender's, for another file's of that name.
+            plain = re.sub(r"\.\d{3,}$", "", name)
+            plain = name if plain in named else plain
+            item["roadgen_name"] = "model/%s/%s" % (asset["sha256"], plain)
+        if asset.get("parts"):
+            self._mark(parts, asset["parts"])
         # Parents before what is under them.
         depth = {thing.name: 0 for thing in parts}
         for thing in parts:
@@ -1031,11 +1253,64 @@ class Scene(_Follower):
         self._models[key] = held
         return [(bpy.data.objects[name], parent) for name, parent in held["parts"]]
 
+    @staticmethod
+    def _mark(things, parts):
+        """Says of every face of a model's which of the asset's elements it is of: by its
+        material or else the nearest object it is under that is one of the `parts`."""
+        import numpy
+
+        def of(kind, name):
+            # One that was there already has a number after it.
+            plain = re.sub(r"\.\d{3,}$", "", name)
+            return parts.get("%s:%s" % (kind, name)) or parts.get("%s:%s" % (kind, plain))
+
+        # A mesh that several objects have is another for each that is of another element.
+        copies = {}
+        for thing in things:
+            if thing.type != "MESH":
+                continue
+            mesh, up, under = thing.data, thing, None
+            while up is not None and under is None:
+                up, under = up.parent, of("node", up.name)
+            worn = [of("material", m.name) if m else None for m in mesh.materials] or [None]
+            table = numpy.array([number or under or 0 for number in worn], "f4")
+            held = copies.setdefault(mesh.name, {})
+            words = table.tobytes()
+            if words in held:
+                thing.data = held[words]
+                continue
+            if held:
+                mesh = thing.data = mesh.copy()
+            held[words] = mesh
+            slots = numpy.empty(len(mesh.polygons), "i4")
+            mesh.polygons.foreach_get("material_index", slots)
+            _write_elements(mesh, table[numpy.minimum(slots, len(table) - 1)])
+
+    def _share(self, image, most):
+        """Has a model's picture be the one that is there already, if another model has the
+        same: its other levels do. Otherwise it is there from now on, no larger than `most`."""
+        data = image.packed_file.data if image.packed_file else None
+        file = self.bpy.path.abspath(image.filepath)
+        if data is None and os.path.isfile(file):
+            with open(file, "rb") as held:
+                data = held.read()
+        if data is None:
+            return
+        words = hashlib.sha256(data).hexdigest(), image.colorspace_settings.name, image.alpha_mode
+        key = "%s %s %s %s" % (*words, most)
+        for held in self.bpy.data.images:
+            if held.get("roadgen_picture") == key:
+                image.user_remap(held)
+                self.bpy.data.images.remove(image)
+                return
+        image["roadgen_picture"] = key
+        if most is not None:
+            _shrink(image, most)
+
     # What they are made of
 
     def _material(self, state, key, again=False):
         """The Blender material of one of the state's, by its key."""
-        bpy = self.bpy
         material = self._named("materials").get(self._materials.get(key, ""))
         if material is None:
             if again:  # nothing wears it yet
@@ -1071,6 +1346,8 @@ class Scene(_Follower):
         images = self.bpy.data.images
         data = kind not in _scene._LIGHT
         key = "%s %s" % (picture["sha256"], "data" if data else "color")
+        if "limit" in picture:
+            key += " %d" % picture["limit"]
         held = next((image for image in images if image.get("roadgen_image") == key), None)
         if held is None:
             held = images.load(picture["file"], check_existing=False)
@@ -1079,6 +1356,8 @@ class Scene(_Follower):
                 held.colorspace_settings.name = "Non-Color"
                 # Its numbers are what they are, whatever the alpha beside them.
                 held.alpha_mode = "CHANNEL_PACKED"
+            if "limit" in picture:
+                _shrink(held, picture["limit"])
         node.image = held
         return node
 
@@ -1227,6 +1506,8 @@ class Scene(_Follower):
                     copy = copies[worn.name] = self._changes.made("materials", worn.copy())
                     held["materials"].append(copy.name)
                     self._repaint(copy, look)
+                    plain = worn.get("roadgen_name", worn.name).split("/", 2)[-1]
+                    copy["roadgen_name"] = "%s/%s" % (name, plain)
                 self._changes.back(self._put_on, part, slot.slot_index, None)
                 self._put_on(part, slot.slot_index, copies[worn.name])
 
@@ -1256,36 +1537,39 @@ class Scene(_Follower):
         self._pictures(tree, surface, look["images"], look.get("uv_scale", 1.0))
 
     def _sweep(self, state):
-        """Lets go of what nothing of the scene uses any more."""
+        """Lets go of what nothing of the scene uses any more, all of a kind at once."""
         bpy = self.bpy
+
+        def named(kind, names):
+            return filter(None, map(getattr(bpy.data, kind).get, names))
+
         worn, files = set(), set()
         for entry in state.objects.values() if state is not None else ():
-            worn.update(entry["materials"])
-            for keys in entry.get("own", {}).values():
-                worn.update(keys)
+            worn.update(_scene._keys(entry))
             if "asset" in entry and entry["mesh"] is None:
-                files.add((entry["asset"]["file"], entry["asset"]["sha256"]))
-        for key in set(self._materials) - worn:
-            material = bpy.data.materials.get(self._materials.pop(key))
-            if material is not None and material.users == 0:
-                bpy.data.materials.remove(material)
-        for key in set(self._models) - files:
-            held = self._models.pop(key)
-            things = [bpy.data.objects.get(name) for name, _ in held["parts"]]
-            bpy.data.batch_remove([thing for thing in things if thing is not None])
-            for kind, names in held["data"]:
-                items = getattr(bpy.data, kind)
-                for name in names:
-                    item = items.get(name)
-                    if item is not None and item.users == 0:
-                        items.remove(item)
-        for image in [i for i in bpy.data.images if i.get("roadgen_image") and i.users == 0]:
-            bpy.data.images.remove(image)
-        # A tile's folders before the tile's own.
-        folders = [c for c in bpy.data.collections if c.get("roadgen_collection")]
+                files.add(_model_key(entry["asset"]))
+        gone = [self._materials.pop(key) for key in set(self._materials) - worn]
+        _remove_unused(bpy, named("materials", gone))
+        models = [self._models.pop(key) for key in set(self._models) - files]
+        if models:
+            parts = [name for held in models for name, _ in held["parts"]]
+            bpy.data.batch_remove(list(named("objects", parts)))
+            data = {}
+            for held in models:
+                for kind, names in held["data"]:
+                    data.setdefault(kind, []).extend(names)
+            # What wears a thing is before the thing.
+            for kind, names in data.items():
+                _remove_unused(bpy, named(kind, names))
+        ours = "roadgen_image", "roadgen_picture"
+        _remove_unused(bpy, [i for i in bpy.data.images if any(map(i.get, ours))])
+        # A tile's folders, and then the tile's own that is empty for that.
+        folders, empty = [c for c in bpy.data.collections if c.get("roadgen_collection")], set()
         for folder in sorted(folders, key=lambda c: -len(c.name)):
-            if not folder.objects and not folder.children and folder.name != ROOT:
-                bpy.data.collections.remove(folder)
+            if folder.name != ROOT and not folder.objects and empty.issuperset(folder.children):
+                empty.add(folder)
+        if empty:
+            bpy.data.batch_remove(empty)
 
     # What is round it
 
@@ -1304,7 +1588,7 @@ class Scene(_Follower):
             changes.put_aside("objects", sun)
         if environment.sun:
             self._shine(sun, environment)
-        changes.set(scene.view_settings, "exposure", environment.exposure)
+        self._develop(environment, changes.set)
 
         old = scene.world
         if old is not None and old.get("roadgen_world"):
@@ -1322,11 +1606,20 @@ class Scene(_Follower):
         changes.set(scene, "world", world)
         world.name = "RoadGen Sky"
 
+    def _develop(self, environment, change=setattr):
+        """How light becomes a picture."""
+        view = self.bpy.context.scene.view_settings
+        change(view, "view_transform", environment.view_transform)
+        change(view, "exposure", environment.exposure)
+        change(view, "gamma", environment.gamma)
+        change(view, "use_white_balance", environment.white_balance_k != 6500.0)
+        change(view, "white_balance_temperature", environment.white_balance_k)
+
     def _shine(self, sun, environment):
         from mathutils import Vector
 
         sun.data.energy = environment.sun_strength
-        sun.data.color = environment.sun_color
+        sun.data.color = environment.sun_light()
         sun.data.angle = math.radians(environment.sun_angle_deg)
         # A lamp shines along its -z.
         towards = Vector(environment.sun_direction())
@@ -1339,22 +1632,32 @@ class Scene(_Follower):
         nodes, link = tree.nodes, tree.links.new
         nodes.clear()
         place = nodes.new("ShaderNodeTexCoord")
-        turn = nodes.new("ShaderNodeMapping")
-        # Turning the sky clockwise is looking it up anticlockwise.
-        turn.inputs["Rotation"].default_value = (0, 0, math.radians(environment.rotation_deg))
-        link(place.outputs["Generated"], turn.inputs["Vector"])
-        if environment.skybox is not None:
+
+        def turned(by):
+            turn = nodes.new("ShaderNodeMapping")
+            # Turning the sky clockwise is looking it up anticlockwise.
+            turn.inputs["Rotation"].default_value = (0, 0, math.radians(by))
+            link(place.outputs["Generated"], turn.inputs["Vector"])
+            return turn.outputs[0]
+
+        def pictured(files, by):
             picture = nodes.new("ShaderNodeTexEnvironment")
-            if isinstance(environment.skybox, str):
-                images = self.bpy.data.images
-                picture.image = images.load(environment.skybox, check_existing=False)
+            if isinstance(files, str):
+                picture.image = self.bpy.data.images.load(files, check_existing=False)
             else:
-                picture.image = self._panorama(environment.skybox)
+                picture.image = self._panorama(files)
             picture.image["roadgen_image"] = "sky"
-            link(turn.outputs[0], picture.inputs["Vector"])
-            color = picture.outputs["Color"]
+            link(turned(by), picture.inputs["Vector"])
+            return picture.outputs["Color"]
+
+        if environment.skybox is not None:
+            color = pictured(environment.skybox, environment.rotation_deg)
         else:
-            color = self._gradient(tree, turn.outputs[0], environment)
+            color = self._gradient(tree, turned(environment.rotation_deg), environment)
+        light = color
+        if environment.hdri is not None:
+            by = environment.hdri_rotation_deg
+            light = pictured(environment.hdri, environment.rotation_deg if by is None else by)
         # One strength for what a camera sees and one for what lights the scene.
         seen, lit = nodes.new("ShaderNodeBackground"), nodes.new("ShaderNodeBackground")
         seen.inputs["Strength"].default_value = environment.background_strength
@@ -1363,7 +1666,7 @@ class Scene(_Follower):
         mix = nodes.new("ShaderNodeMixShader")
         output = nodes.new("ShaderNodeOutputWorld")
         link(color, seen.inputs["Color"])
-        link(color, lit.inputs["Color"])
+        link(light, lit.inputs["Color"])
         link(path.outputs["Is Camera Ray"], mix.inputs[0])
         link(lit.outputs[0], mix.inputs[1])
         link(seen.outputs[0], mix.inputs[2])
@@ -1518,7 +1821,16 @@ class Scene(_Follower):
             data.shift_y *= camera["fx"] / camera["fy"]
         return thing
 
-    def _aim(self, camera):
+    @contextlib.contextmanager
+    def _aimed(self, camera, window=None):
+        """Has Blender look through a camera meanwhile, which has no lens."""
+        thing = self._aim(camera, window)
+        try:
+            yield
+        finally:
+            self.bpy.data.cameras.remove(thing.data)
+
+    def _aim(self, camera, window=None):
         thing = self._add_camera(camera)
         settings = self.bpy.context.scene.render
         self.bpy.context.scene.camera = thing
@@ -1529,106 +1841,53 @@ class Scene(_Follower):
         aspect = camera["fx"] / camera["fy"] if "fx" in camera else 1.0
         settings.pixel_aspect_x = 1.0 if aspect >= 1.0 else 1.0 / aspect
         settings.pixel_aspect_y = aspect if aspect >= 1.0 else 1.0
+        settings.use_border, settings.use_crop_to_border = window is not None, False
+        left, top, right, bottom = window or (0, 0, camera["width"], camera["height"])
+        settings.border_min_x = left / camera["width"]
+        settings.border_max_x = right / camera["width"]
+        settings.border_min_y = 1.0 - bottom / camera["height"]
+        settings.border_max_y = 1.0 - top / camera["height"]
         return thing
 
-    def render(
-        self,
-        out=None,
-        cameras=None,
-        passes=("rgb", "depth", "semantic", "instance", "element"),
-        quality="preview",
-        samples=None,
-        scale=1.0,
-        engine="cycles",
-        region=None,
-        gpu=False,
-        seed=0,
-        denoise=None,
-    ):
-        """Renders into the folder `out` from `cameras` — names of `set_camera`'s, or
-        cameras themselves — or from every one that was set. Each has there, of the
-        `passes`:
+    def _about(self):
+        kinds = ("MESH", "CURVE", "SURFACE", "META", "FONT", "VOLUME", "POINTCLOUD", "LIGHT")
+        others = any(
+            thing.type in kinds
+            and not thing.hide_render
+            and "roadgen_id" not in thing
+            and not any(held.get("roadgen_collection") for held in thing.users_collection)
+            for thing in self.bpy.context.scene.objects
+        )
+        # With a window there is somebody who may do anything to it.
+        self._touched = self._touched or not self.bpy.app.background
+        return {
+            "blender": self.bpy.app.version_string,
+            "drawn_by": self._drawn_by,
+            "touched": others or self._touched,
+        }
 
-            <name>_rgb.png           what it sees
-            <name>_depth.npy         metres along its axis, inf where it sees nothing
-            <name>_normal.npy        the surface's unit normal in the map, 0 for none
-            <name>_semantic.png      `state.document["classes"]` numbers, the sky's for sky
-            <name>_instance.npy      the objects' numbers in `renders.json`, 0 for none
-            <name>_element.npy       1 + the place in its `elements`, 0 for none
-
-        and `renders.json`, which is also returned, says what they are of.
-
-        `quality` is `preview`, few samples and few bounces of light, to compare many
-        times over; or `final`. `samples` says how many instead. `scale` renders smaller
-        pictures of the same view. `engine` is `cycles`, or `eevee` for the colours,
-        which needs a GPU or a display driver that draws without one. `region`,
-        `(west, south, east, north)`, leaves out what is not in it. The same scene,
-        camera and `seed` are the same picture."""
-        unknown = set(passes) - set(PASSES)
-        if unknown:
-            raise ValueError("passes are of %s, not %s" % (", ".join(PASSES), sorted(unknown)))
-        if quality not in ("preview", "final"):
-            raise ValueError("quality is preview or final, not %r" % quality)
-        if engine not in ("cycles", "eevee"):
-            raise ValueError("engine is cycles or eevee, not %r" % engine)
+    def _draw(self, out, cameras, passes, settings, windows=None):
         bpy = _bpy()
-        cameras, out = self._seen_from(cameras), self._out(out)
-        os.makedirs(out, exist_ok=True)
         environment = self._environment()
-        final = quality == "final"
         scene = bpy.context.scene
         scene.render.engine = "CYCLES"
-        scene.cycles.device = _device(bpy, gpu)
-        scene.cycles.seed = seed
-        scene.cycles.max_bounces = 12 if final else 3
-        # What is built once for one camera is there for the next.
-        scene.render.use_persistent_data = len(cameras) > 1
-        color = {
-            "samples": samples or (256 if final else 16),
-            "denoise": final if denoise is None else denoise,
-            "engine": engine,
-            "exposure": environment.exposure,
-        }
-        elements = sorted({e for held in self.state.objects.values() for e in held["elements"]})
+        scene.cycles.device = _device(bpy, settings["gpu"])
+        scene.cycles.seed = settings["seed"]
+        scene.cycles.max_bounces = settings["bounces"]
+        # What is built once for one picture is there for the next.
+        several = len(cameras) > 1 or any(map(_lens.is_distorted, cameras))
+        scene.render.use_persistent_data = several
+        color = {key: settings[key] for key in ("samples", "denoise", "engine")}
         before = scene.camera
-        hidden = self._hide_outside(region)
-        renders = []
+        hidden = self._hide_outside(settings["region"])
         try:
             for camera in cameras:
-                camera = _scaled(camera, scale)
-                thing = self._aim(camera)
-                try:
-                    files = self._render(camera["name"], out, passes, environment, color, elements)
-                finally:
-                    bpy.data.cameras.remove(thing.data)
-                renders.append({"camera": camera, "files": files})
+                window = (windows or {}).get(camera["name"])
+                self._render(camera, out, passes, environment, color, window)
         finally:
             scene.camera = before
             for thing in hidden:
                 thing.hide_render = False
-        document = {
-            "format": "roadgen-renders",
-            "version": 1,
-            "revision": self.revision,
-            "classes": self.state.document["classes"],
-            "elements": elements,
-            "objects": [
-                {
-                    "instance": held["instance"],
-                    "id": name,
-                    **{
-                        key: self.state.objects[name][key]
-                        for key in ("class", "generation", "elements")
-                    },
-                }
-                for name, held in self._registry.items()
-            ],
-            "renders": renders,
-        }
-        with open(os.path.join(out, "renders.json"), "w", encoding="utf-8") as file:
-            json.dump(document, file, indent=1, ensure_ascii=False)
-            file.write("\n")
-        return document
 
     def _hide_outside(self, region):
         if region is None:
@@ -1643,65 +1902,258 @@ class Scene(_Follower):
                     hidden.append(thing)
         return hidden
 
-    def _render(self, name, out, passes, environment, color, elements):
+    def _render(self, camera, out, passes, environment, color, window=None):
         import numpy
 
-        files, numbers = {}, None
-        foggy = "rgb" in passes and environment.fog_density > 0.0
-        if foggy or set(passes) - {"rgb", "normal"}:
-            numbers = self._exact("numbers")
+        def at(kind):
+            return os.path.join(out, _scene.picture_file(camera, kind))
+
+        def into(before, array):
+            """The window of a picture, in the one that was there."""
+            if window is None:
+                return array
+            left, top, right, bottom = window
+            whole = before.copy()
+            whole[top:bottom, left:right] = array[top:bottom, left:right]
+            return whole
+
+        def save(kind, array):
+            before = numpy.load(at(kind)) if window is not None else None
+            numpy.save(at(kind), numpy.ascontiguousarray(into(before, array)))
+
+        thick = "rgb" in passes and environment.fog_density > 0.0
+        foggy = thick and environment.fog == "depth"
+        if foggy or _lens.is_distorted(camera) or set(passes) & _NUMBERED:
+            rays = _lens.rays(camera)
+        if foggy or set(passes) & _NUMBERED:
+            instance, element, far = self._numbers(camera, window, rays)
         if "rgb" in passes:
-            files["rgb"] = "%s_rgb.png" % name
-            path = os.path.join(out, files["rgb"])
-            self._render_color(path, **color)
+            path = at("rgb")
+            before = self._pixels(path)[..., :3] if window is not None else None
+            bent = _lens.is_distorted(camera)
+            done = not (foggy or bent or window is not None)
+            misted = self._misted(camera, environment) if thick and not foggy else None
+            with misted or contextlib.nullcontext():
+                pixels = self._colors(
+                    camera, window, path, {**color, "environment": environment}, not done
+                )
             if foggy:
-                self._fog(path, numbers, environment)
+                left = numpy.exp(-environment.fog_density * far)[..., None]
+                light = _scene._linear(pixels) * left + environment.fog_color * (1.0 - left)
+                pixels = _scene._encoded(light)
+            if bent:
+                # What the lens does not see is not even fog.
+                pixels = numpy.where(numpy.isfinite(rays[..., 2:]), pixels, 0.0)
+            if not done:
+                _write_png(path, numpy.rint(into(before, pixels) * 255.0))
         if "normal" in passes:
-            normal = self._exact("normal")[..., :3] * 2.0 - 1.0
+            normal = self._looked(camera, window, "normal")[..., :3] * 2.0 - 1.0
             length = numpy.linalg.norm(normal, axis=2, keepdims=True)
             # Nothing there is black: not half way between one direction and another.
             there = (length < 1.5) & (length > 0.5)
             normal = numpy.where(there, normal / numpy.maximum(length, 1e-9), 0.0)
-            files["normal"] = "%s_normal.npy" % name
-            numpy.save(os.path.join(out, files["normal"]), normal.astype("f4"))
-        if not set(passes) - {"rgb", "normal"}:
-            return files
+            save("normal", normal.astype("f4"))
+        if "albedo" in passes:
+            save("albedo", self._looked(camera, window, "albedo")[..., :3].astype("f4"))
+        if {"roughness", "material"} & set(passes):
+            made = self._looked(camera, window, "surface")
+            if "roughness" in passes:
+                save("roughness", made[..., 0].astype("f4"))
+            if "material" in passes:
+                save("material", numpy.rint(made[..., 1]).astype("i4"))
+        if not set(passes) & _NUMBERED:
+            return
 
-        instance = numpy.rint(numbers[..., 0]).astype("i4")
-        depth = numbers[..., 2].astype("f4").copy()
-        depth[instance == 0] = numpy.inf
-        arrays = {"depth": depth, "instance": instance}
+        arrays = {"instance": instance}
+        if "depth" in passes:
+            arrays["depth"] = numpy.where(instance == 0, numpy.inf, far * rays[..., 2]).astype("f4")
+        # Of each object by its number, and of each of its own elements after another.
+        known, size = self.numbers, int(instance.max()) + 1
+        seen, there, names = set(numpy.unique(instance).tolist()), {}, {}
+        for name, entry in self.state.objects.items():
+            number = known.objects[name]["number"]
+            if number in seen:
+                there[number], names[number] = entry, name
         if "semantic" in passes:
-            classes = numpy.zeros(self._next, "u1")
+            classes = numpy.zeros(size, "u1")
             classes[0] = _scene.SKY_CLASS[1]
-            for key, held in self._registry.items():
-                classes[held["instance"]] = self.state.objects[key]["class_id"]
-            arrays["semantic"] = classes[instance]
+            for number, entry in there.items():
+                classes[number] = entry["class_id"]
+            arrays["semantic"] = numpy.where(numpy.isfinite(rays[..., 2]), classes[instance], 0)
+        if "asset" in passes:
+            files = numpy.zeros(size, "i4")
+            for number, entry in there.items():
+                if entry["mesh"] is None:
+                    files[number] = known.assets[entry["asset"]["sha256"]]
+            arrays["asset"] = files[instance]
         if "element" in passes:
             # An object's own numbers, one after another's, to the scene's.
-            place = {element: at for at, element in enumerate(elements, 1)}
-            starts, table = numpy.zeros(self._next, "i8"), [0]
-            for key, held in self._registry.items():
-                entry = self.state.objects[key]
-                own = [place[element] for element in entry["elements"]]
-                starts[held["instance"]] = len(table)
+            starts, table = numpy.zeros(size, "i8"), [0]
+            for number, entry in there.items():
+                own = [known.elements[element] for element in entry["elements"]]
+                starts[number] = len(table)
                 # An asset's triangles do not say whose they are; of one thing, its.
                 table.append(own[0] if entry["mesh"] is None and len(own) == 1 else 0)
                 table.extend(own)
-            local = numpy.rint(numbers[..., 1]).astype("i8")
-            arrays["element"] = numpy.array(table, "i4")[starts[instance] + local]
+            arrays["element"] = numpy.array(table, "i4")[starts[instance] + element]
+        if {"position", "object_position", "flow"} & set(passes):
+            arrays.update(self._places(camera, rays, instance, far, names, passes))
         for kind, array in arrays.items():
             if kind not in passes:
                 continue
             if kind == "semantic":
-                files[kind] = "%s_semantic.png" % name
-                _write_png(os.path.join(out, files[kind]), array)
+                if window is not None:
+                    before = numpy.rint(self._pixels(at(kind))[..., 0] * 255.0)
+                    array = into(before, array)
+                _write_png(at(kind), array)
             else:
-                files[kind] = "%s_%s.npy" % (name, kind)
-                numpy.save(os.path.join(out, files[kind]), numpy.ascontiguousarray(array))
-        return files
+                save(kind, array)
 
-    def _render_color(self, path, samples, denoise, engine, exposure):
+    def _looked(self, camera, window, kind):
+        """`_exact` through a camera, with its lens if it has one."""
+        with self._bare(kind) if kind in _BARE else contextlib.nullcontext():
+            return self._through(camera, window, kind)
+
+    def _through(self, camera, window, kind):
+        import numpy
+
+        if not _lens.is_distorted(camera):
+            with self._aimed(camera, window):
+                return self._exact(kind)
+        out = numpy.zeros((camera["height"], camera["width"], 3))
+        for face in _lens.faces(camera, finer=2.0):
+            with self._aimed(face.camera):
+                values = _lens.nearest(self._exact(kind)[..., :3], face.at)
+            if kind == "numbers":
+                # How far it is, which is the same for a camera that looks elsewhere.
+                at = numpy.floor(face.at + 0.5) - [face.camera["cx"], face.camera["cy"]]
+                values[:, 2] *= numpy.sqrt(1.0 + (at**2).sum(axis=1) / face.camera["fx"] ** 2)
+            out[face.where] = values
+        return out
+
+    def _numbers(self, camera, window, rays):
+        """Of each pixel the number of its object, that of the element within it, and how
+        far away it is, which for the sky is infinite."""
+        import numpy
+
+        numbers = self._looked(camera, window, "numbers")
+        instance, element = (numpy.rint(numbers[..., n]).astype("i4") for n in (0, 1))
+        far = numbers[..., 2].astype("f8")
+        if not _lens.is_distorted(camera):
+            far /= rays[..., 2]
+        return instance, element, numpy.where(instance == 0, numpy.inf, far)
+
+    def _colors(self, camera, window, path, color, read):
+        """The colours through a camera, with its lens if it has one, as a picture has them.
+        Without one they are at `path` as well, and not `read` again unless that is asked."""
+        import numpy
+
+        if not _lens.is_distorted(camera):
+            with self._aimed(camera, window):
+                self._render_color(path, **color)
+            return self._pixels(path)[..., :3] if read else None
+        out = numpy.zeros((camera["height"], camera["width"], 3))
+        with tempfile.TemporaryDirectory() as scratch:
+            part = os.path.join(scratch, "part.png")
+            for face in _lens.faces(camera):
+                with self._aimed(face.camera):
+                    self._render_color(part, **color)
+                out[face.where] = _lens.mixed(self._pixels(part)[..., :3], face.at)
+        return out
+
+    def _places(self, camera, rays, instance, far, names, passes):
+        """Where on the map, and on its own object, each pixel is; and how far from it in
+        the picture of the camera that comes after this."""
+        import numpy
+
+        def turned(held):
+            pose = _frames.Transform(held["position"], held["orientation"])
+            return numpy.array(pose.rotation()), numpy.array(pose.position)
+
+        rotation, at = turned(camera)
+        rows, columns = numpy.indices(instance.shape)
+        towards = rays @ rotation.T
+        seen = instance > 0
+        place = numpy.full((*instance.shape, 3), numpy.nan)
+        place[seen] = towards[seen] * far[seen][:, None] + at
+        if "metres_per_pixel" in camera:
+            # Every pixel looks from a place of its own.
+            size = camera["metres_per_pixel"]
+            across = (columns - (camera["width"] - 1) / 2.0) * size
+            down = (rows - (camera["height"] - 1) / 2.0) * size
+            place += numpy.stack([across, down, numpy.zeros(across.shape)], -1) @ rotation.T
+        out = {"position": place}
+        if "object_position" in passes:
+            own = numpy.full((instance.size, 3), numpy.nan, "f4")
+            order = instance.argsort(axis=None, kind="stable")
+            numbers, first = numpy.unique(instance.flat[order], return_index=True)
+            for number, mine in zip(numbers.tolist(), numpy.split(order, first[1:])):
+                if number in names:
+                    back = numpy.array(self._object(names[number]).matrix_world.inverted())
+                    own[mine] = place.reshape(-1, 3)[mine] @ back[:3, :3].T + back[:3, 3]
+            out["object_position"] = own.reshape(place.shape)
+        if "flow" in passes:
+            moved, following = numpy.full((*instance.shape, 2), numpy.nan), camera.get("flow_to")
+            if following is not None:
+                rotation, at = turned(following)
+                points = numpy.where(seen[..., None], place - at, towards) @ rotation
+                if "metres_per_pixel" in following:
+                    points[~seen] = numpy.nan  # the sky is nowhere to it
+                moved = _lens.pixels(following, points) - numpy.stack([columns, rows], axis=-1)
+            out["flow"] = moved.astype("f4")
+        return out
+
+    @contextlib.contextmanager
+    def _misted(self, camera, environment):
+        """Has the air round a camera be fog, meanwhile: a box of it, since a sun that is
+        infinitely far away would not come through a whole world of it. It goes as far as
+        anything could be seen in it, to where a three-thousandth of the light is left."""
+        bpy = self.bpy
+        bounds = [entry["bounds"][0][2] for entry in self.state.objects.values()]
+        low = min(bounds, default=0.0) - 1.0
+        reach = 8.0 / environment.fog_density
+        if "metres_per_pixel" in camera:
+            reach += math.hypot(camera["width"], camera["height"]) * camera["metres_per_pixel"] / 2
+        else:
+            # From over it one sees farther before there is any.
+            reach += 10.0 * max(0.0, camera["position"][2] - low - environment.fog_height)
+            reach = min(reach, camera.get("far", 5000.0))
+        x, y = camera["position"][:2]
+        corners = [
+            (x + reach * i, y + reach * j, low + (environment.fog_height + 1.0) * k)
+            for k in (0, 1)
+            for i, j in ((-1, -1), (1, -1), (1, 1), (-1, 1))
+        ]
+        sides = [
+            (3, 2, 1, 0),
+            (4, 5, 6, 7),
+            *((n, (n + 1) % 4, (n + 1) % 4 + 4, n + 4) for n in range(4)),
+        ]
+        mesh = bpy.data.meshes.new("RoadGen Fog")
+        material = bpy.data.materials.new("RoadGen Fog")
+        thing = bpy.data.objects.new("RoadGen Fog", mesh)
+        cycles, bounces = bpy.context.scene.cycles, bpy.context.scene.cycles.volume_bounces
+        try:
+            mesh.from_pydata(corners, [], sides)
+            mesh.materials.append(material)
+            tree = material.node_tree
+            tree.nodes.clear()
+            fog = tree.nodes.new("ShaderNodeVolumePrincipled")
+            fog.inputs["Color"].default_value = (*environment.fog_color, 1.0)
+            fog.inputs["Density"].default_value = environment.fog_density
+            fog.inputs["Anisotropy"].default_value = environment.fog_anisotropy
+            output = tree.nodes.new("ShaderNodeOutputMaterial")
+            tree.links.new(fog.outputs[0], output.inputs["Volume"])
+            bpy.context.scene.collection.objects.link(thing)
+            cycles.volume_bounces = 4
+            yield
+        finally:
+            cycles.volume_bounces = bounces
+            bpy.data.objects.remove(thing)
+            bpy.data.meshes.remove(mesh)
+            bpy.data.materials.remove(material)
+
+    def _render_color(self, path, samples, denoise, engine, environment):
         scene = self.bpy.context.scene
         scene.view_layers[0].material_override = None
         scene.cycles.samples = samples
@@ -1709,8 +2161,7 @@ class Scene(_Follower):
         scene.cycles.use_adaptive_sampling = False
         scene.cycles.pixel_filter_type = "BLACKMAN_HARRIS"
         scene.cycles.filter_width = 1.5
-        scene.view_settings.view_transform = "Standard"
-        scene.view_settings.exposure = exposure
+        self._develop(environment)
         scene.render.film_transparent = False
         settings = scene.render.image_settings
         settings.file_format = "PNG"
@@ -1725,17 +2176,6 @@ class Scene(_Follower):
             self.bpy.ops.render.render(write_still=True)
         finally:
             scene.render.engine = "CYCLES"
-
-    def _fog(self, path, numbers, environment):
-        """What the air between the camera and each thing takes of its light, and gives:
-        by the depth, on the finished picture."""
-        import numpy
-
-        pixels = self._pixels(path)[..., :3]
-        depth = numpy.where(numpy.rint(numbers[..., 0]) == 0, numpy.inf, numbers[..., 2])
-        left = numpy.exp(-environment.fog_density * depth)[..., None]
-        mixed = pixels * left + _scene._encoded(numpy.array(environment.fog_color)) * (1.0 - left)
-        _write_png(path, numpy.rint(numpy.clip(mixed, 0.0, 1.0) * 255.0))
 
     def _pixels(self, path):
         """A picture's values as they are in the file, its first row the top one."""
@@ -1756,7 +2196,7 @@ class Scene(_Follower):
         things, and no light, so that it is exact."""
         scene = self.bpy.context.scene
         layer, world = scene.view_layers[0], scene.world
-        layer.material_override = self._mask(kind)
+        layer.material_override = None if kind in _BARE else self._mask(kind)
         scene.world = None
         scene.cycles.samples = 1
         scene.cycles.use_denoising = False
@@ -1776,6 +2216,47 @@ class Scene(_Follower):
         finally:
             layer.material_override = None
             scene.world = world
+
+    @contextlib.contextmanager
+    def _bare(self, kind):
+        """Has every material show, meanwhile and in no light, the colour it has itself; or
+        for `surface` how rough it is and its number."""
+        numbers, masks, undo = self.numbers.materials, set(self._masks.values()), []
+        try:
+            for material in sorted(self.bpy.data.materials, key=lambda held: held.name):
+                tree = material.node_tree
+                output = tree.get_output_node("CYCLES") if tree is not None else None
+                if output is None or not material.users or material.name in masks:
+                    continue
+                name = material.get("roadgen_material") or material.get("roadgen_name")
+                number = numbers.setdefault(name or material.name, len(numbers) + 1)
+                nodes, link, socket = tree.nodes, tree.links.new, output.inputs["Surface"]
+                was = socket.links[0].from_socket if socket.is_linked else None
+                emission = nodes.new("ShaderNodeEmission")
+                undo.append((tree, [emission], was, socket))
+                surface = next((n for n in nodes if n.type == "BSDF_PRINCIPLED"), None)
+                into, value = emission.inputs["Color"], material.diffuse_color
+                name = "Base Color"
+                if kind == "surface":
+                    join = nodes.new("ShaderNodeCombineXYZ")
+                    undo[-1][1].append(join)
+                    join.inputs["Y"].default_value = number
+                    link(join.outputs[0], into)
+                    into, value, name = join.inputs["X"], material.roughness, "Roughness"
+                if surface is None:
+                    into.default_value = value
+                elif surface.inputs[name].is_linked:
+                    link(surface.inputs[name].links[0].from_socket, into)
+                else:
+                    into.default_value = surface.inputs[name].default_value
+                link(emission.outputs[0], socket)
+            yield
+        finally:
+            for tree, made, was, socket in undo:
+                for node in made:
+                    tree.nodes.remove(node)
+                if was is not None:
+                    tree.links.new(was, socket)
 
     def _mask(self, kind):
         """The material that shows, instead of what a thing looks like, its number, the
@@ -1845,8 +2326,9 @@ class Scene(_Follower):
             "state": self.state,
             "settings": self.settings if self.manager is None else self.manager.settings(),
             "registry": self._registry,
-            "numbers": self._numbers,
-            "next": self._next,
+            "numbers": self.numbers.to_dict(),
+            "drawn_by": self._drawn_by,
+            "touched": self._about()["touched"],
             "cameras": self.cameras,
             "materials": self._materials,
             "models": self._models,
@@ -1856,10 +2338,24 @@ class Scene(_Follower):
     def _take_up(self, held):
         self.state, self.cameras = held["state"], held["cameras"]
         self._registry, self._materials = held["registry"], held["materials"]
-        self._numbers, self._next = held["numbers"], held["next"]
         self._models, self._masks = held["models"], held["masks"]
+        self._drawn_by = held["drawn_by"]
+        # What another roadgen drew may not be what this one would.
+        self._touched = held["touched"] or held["drawn_by"] != _drawn_by()
         if self.manager is not None:
             self.manager.state = self.state
+        self._number_again(held["numbers"], self.numbers.to_dict())
+
+    def _number_again(self, was, now):
+        """Has everything called what a table `now` says, if there is anything in it, and
+        otherwise what it was."""
+        self.numbers.take(now if now["objects"] else was)
+        self.numbers.give(self.state)
+        numbers = self.numbers.objects
+        for name in self._registry:
+            if was["objects"].get(name, {}).get("number") != numbers[name]["number"]:
+                parts = [self._object(name), *self._parts(name)]
+                self._label(name, [part for part in parts if part is not None], self.state)
 
 
 def _on_saving(bpy, scene):
@@ -1938,9 +2434,13 @@ class Worker(_Follower):
             encoding="utf-8",
             errors="replace",
         )
-        there = self._ask("open", path=self._path)["revision"]
+        there = self._ask("open", path=self._path, numbers=self.numbers.to_dict())
+        self._blender = there["about"]
+        if there["numbers"] is not None and not self.numbers:
+            self.numbers.take(there["numbers"])
+        there = there["revision"]
         if self.state is None and self.manager is not None:
-            state = self.manager.look()
+            state = self.manager.look(self.cameras.values())
             if state.revision == there:
                 self.state = self.manager.state = state
 
@@ -1986,6 +2486,8 @@ class Worker(_Follower):
 
     def _send(self, patch):
         told, state = patch.told(), patch.state
+        self.numbers.give(state)
+        told["numbers"] = self.numbers.to_dict(told["objects"])
         entries = told["objects"].values()
         state._write_meshes(self._scratch.name, {e["mesh"] for e in entries} - {None})
         self._ask("apply", patch=told, folder=self._scratch.name)
@@ -2005,12 +2507,15 @@ class Worker(_Follower):
     def remove_camera(self, name):
         self.cameras.pop(name, None)
 
-    def render(self, out=None, cameras=None, **settings):
-        """`Scene.render`, over there."""
-        out, cameras = self._out(out), self._seen_from(cameras)
+    def _about(self):
         self._ready()
-        self._ask("render", out=out, cameras=cameras, settings=settings)
-        return _scene._read_json(os.path.join(out, "renders.json"))
+        return self._blender
+
+    def _draw(self, out, cameras, passes, settings, windows=None):
+        self._ready()
+        asked = {"cameras": cameras, "passes": passes, "settings": settings, "windows": windows}
+        there = self._ask("render", out=out, materials=self.numbers.materials, **asked)
+        self.numbers.materials.update(there["materials"])
 
     def save(self, path):
         """`Scene.save`, over there: the `.blend` can be gone on from, here or there."""
@@ -2048,19 +2553,27 @@ def _serve(lines):
     scene = None
     for line in lines:
         told = json.loads(line)
-        what, answer = told["do"], {}
+        what, answer = told["do"], {"numbers": None}
         try:
             if what == "open":
                 if told["path"] is not None:
                     scene = open_scene(told["path"])
+                    if told["numbers"]["objects"]:
+                        scene._number_again(scene.numbers.to_dict(), told["numbers"])
+                    answer["numbers"] = scene.numbers.to_dict()
                 else:
                     bpy = _bpy()
                     _clear(bpy)
                     scene = Scene(bpy)
+                answer["about"] = scene._about()
             elif what == "apply":
+                scene.numbers.take(told["patch"]["numbers"])
                 scene._obey(told["patch"], told["folder"])
             elif what == "render":
-                scene.render(told["out"], told["cameras"], **told["settings"])
+                asked = (told[key] for key in ("out", "cameras", "passes", "settings", "windows"))
+                scene.numbers.materials.update(told["materials"])
+                scene._draw(*asked)
+                answer["materials"] = scene.numbers.materials
             elif what == "save":
                 scene.set_cameras(told["cameras"].values())
                 scene.settings = told["settings"]
@@ -2087,9 +2600,9 @@ def _translation(at):
 
 def _scaled(camera, scale):
     """A camera with the same view and a smaller, or larger, picture."""
-    if scale == 1.0:
-        return camera
     out = dict(camera)
+    if scale == 1.0:
+        return out
     for name in ("width", "height"):
         out[name] = max(1, int(round(camera[name] * scale)))
     if "metres_per_pixel" in camera:
@@ -2123,6 +2636,16 @@ def _device(bpy, gpu):
     raise BlenderError("no GPU Cycles can render on")
 
 
+@functools.lru_cache(None)
+def _drawn_by():
+    """What says that another roadgen may draw the same scene otherwise."""
+    digest = hashlib.sha256()
+    for module in (sys.modules[__name__], _scene, _environment, _frames, _lens):
+        with open(module.__file__, "rb") as file:
+            digest.update(file.read())
+    return digest.hexdigest()
+
+
 def _write_png(path, array):
     """An 8-bit PNG of numbers, grey or RGB, which no colour management has been near."""
     height, width = array.shape[:2]
@@ -2142,12 +2665,49 @@ def _write_png(path, array):
         )
 
 
+def _model_key(asset):
+    parts = json.dumps(asset["parts"], sort_keys=True) if asset.get("parts") else None
+    return asset["file"], asset["sha256"], asset.get("texture_size"), parts
+
+
+def _shrink(image, most):
+    """Has a picture be no more than so many texels wide or high, in this Blender and in
+    the file it saves; the picture's own file is left alone."""
+    wide, high = image.size
+    if max(wide, high) > most:
+        share = most / max(wide, high)
+        image.scale(max(1, round(wide * share)), max(1, round(high * share)))
+        image.pack()
+
+
+def _write_elements(mesh, numbers):
+    """Writes which element each face is of where the masks' materials read it."""
+    held = mesh.attributes.get(_ELEMENT)
+    if held is not None:
+        mesh.attributes.remove(held)
+    mesh.attributes.new(_ELEMENT, "FLOAT", "FACE").data.foreach_set("value", numbers)
+
+
 def _import(bpy, path):
     """Adds a model's objects to the scene, `z` up, and returns them."""
     if not os.path.exists(path):
         raise BlenderError("no model at %s" % path)
     before = set(bpy.data.objects)
     kind = os.path.splitext(path)[1].lower()
+    # An importer takes the picture that is there for one of the same path, whatever is in
+    # the file by now: so none has a path meanwhile.
+    pictures = {i: i.filepath_raw for i in bpy.data.images if i.filepath_raw and not i.library}
+    for image in pictures:
+        image.filepath_raw = ""
+    try:
+        _read_model(bpy, path, kind)
+    finally:
+        for image, held in pictures.items():
+            image.filepath_raw = held
+    return [thing for thing in bpy.data.objects if thing not in before and thing.users_collection]
+
+
+def _read_model(bpy, path, kind):
     if kind in (".glb", ".gltf"):
         # Its importer tells every step of its work otherwise.
         told, bpy.app.debug_value = bpy.app.debug_value, bpy.app.debug_value or 1
@@ -2174,7 +2734,6 @@ def _import(bpy, path):
                 bpy.context.scene.collection.objects.link(thing)
     else:
         raise BlenderError("no reader for %s" % path)
-    return [thing for thing in bpy.data.objects if thing not in before and thing.users_collection]
 
 
 def _export(bpy, path):

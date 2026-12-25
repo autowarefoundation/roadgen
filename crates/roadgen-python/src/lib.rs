@@ -22,7 +22,9 @@ use roadgen_core::id::{
     TinSurfaceId,
 };
 use roadgen_core::map::{MapMetadata, Projection, TrafficHandedness};
-use roadgen_core::semantics::{BoundaryMarking, LaneType, MarkingColor, RoadMarking, RoadType};
+use roadgen_core::semantics::{
+    BoundaryMarking, LaneType, MapObjectKind, MarkingColor, ObjectGeometry, RoadMarking, RoadType,
+};
 use roadgen_core::topology::{Direction, LaneEnd, LateralSide, RoadEnd};
 use roadgen_core::units::{GeoOrigin, PositiveWidth, SpeedLimit};
 use roadgen_core::validation::{UnvalidatedMap, ValidatedMap, ValidationConfig};
@@ -2008,6 +2010,8 @@ impl PyMap {
         sun_altitude = None,
         sun_azimuth = None,
         trace = true,
+        levels = false,
+        dressing = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn export_carla(
@@ -2027,6 +2031,8 @@ impl PyMap {
         sun_altitude: Option<f64>,
         sun_azimuth: Option<f64>,
         trace: bool,
+        levels: bool,
+        dressing: Option<&str>,
     ) -> PyResult<Py<PyDict>> {
         let mut config = self.carla_config(
             name,
@@ -2040,6 +2046,10 @@ impl PyMap {
         )?;
         // What the package's script imports into, when the caller says now rather
         // than when running it.
+        config.levels = levels;
+        if let Some(dressing) = dressing {
+            config.dressing = serde_json::from_str(dressing).map_err(value_error)?;
+        }
         config.carla_root = carla_root.or_else(|| std::env::var("CARLA_ROOT").ok());
         config.engine = engine.or_else(|| std::env::var("CARLA_UNREAL_ENGINE_PATH").ok());
         if let Some(sun_altitude) = sun_altitude {
@@ -2139,6 +2149,7 @@ impl PyMap {
         ground_extent = None,
         spacing = None,
         cell_size = None,
+        scope = "scene",
     ))]
     #[allow(clippy::too_many_arguments)]
     fn export_pointcloud_map(
@@ -2152,6 +2163,7 @@ impl PyMap {
         ground_extent: Option<f64>,
         spacing: Option<f64>,
         cell_size: Option<f64>,
+        scope: &str,
     ) -> PyResult<Py<PyDict>> {
         let config = self.carla_config(
             name,
@@ -2170,6 +2182,15 @@ impl PyMap {
         if let Some(cell_size) = cell_size {
             pointcloud.cell_size = cell_size;
         }
+        pointcloud.road_only = match scope {
+            "scene" => false,
+            "road" => true,
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "scope is scene or road, not {scope:?}"
+                )))
+            }
+        };
         // The exporter's own rules, raised as the caller's mistake they are.
         pointcloud
             .validate()
@@ -2231,6 +2252,56 @@ impl PyMap {
         )?;
         let map = self.built.as_ref().expect("just built");
         Ok(roadgen_carla::check(map, &config))
+    }
+
+    /// `carla_warnings`, for a program: of each its `code`, which stays the same from one
+    /// version to the next, whether it is a `warning` or an `error`, the asset or the
+    /// element it is `about`, if it is one's, and the `message`.
+    #[pyo3(signature = (
+        name = None,
+        package = None,
+        buildings = None,
+        use_carla_materials = None,
+        kerb_height = None,
+        verge_width = None,
+        ground_extent = None,
+        furniture = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn carla_notices(
+        &mut self,
+        py: Python<'_>,
+        name: Option<&str>,
+        package: Option<&str>,
+        buildings: Option<&str>,
+        use_carla_materials: Option<bool>,
+        kerb_height: Option<f64>,
+        verge_width: Option<f64>,
+        ground_extent: Option<f64>,
+        furniture: Option<bool>,
+    ) -> PyResult<Vec<Py<PyDict>>> {
+        let config = self.carla_config(
+            name,
+            package,
+            buildings,
+            use_carla_materials,
+            kerb_height,
+            verge_width,
+            ground_extent,
+            furniture,
+        )?;
+        let map = self.built.as_ref().expect("just built");
+        let notices = roadgen_carla::notices(map, &config).into_iter();
+        notices
+            .map(|notice| {
+                let held = PyDict::new(py);
+                held.set_item("code", notice.code)?;
+                held.set_item("severity", if notice.error { "error" } else { "warning" })?;
+                held.set_item("about", notice.about)?;
+                held.set_item("message", notice.message)?;
+                Ok(held.unbind())
+            })
+            .collect()
     }
 
     /// The GPUDrive scene as a JSON string, with the same arguments as
@@ -3179,6 +3250,44 @@ impl PyMap {
             .collect())
     }
 
+    /// What stands along the roads and is painted across them, as the map has it: `id`,
+    /// `kind`, the `code` of a sign, the `lanes` it is for, and its `lines`: one point,
+    /// one line, or the two edges of a crosswalk.
+    fn objects<'py>(&mut self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        self.ensure_built()?;
+        let map = self.built.as_ref().expect("just built");
+        let sampling = map.metadata.sampling;
+        let line = |curve: &roadgen_core::geometry::Curve3| -> PyResult<Vec<(f64, f64, f64)>> {
+            let line = curve.to_polyline(sampling).map_err(value_error)?;
+            Ok(line.points().iter().map(|p| (p.x, p.y, p.z)).collect())
+        };
+        map.objects
+            .iter()
+            .map(|object| {
+                let lines = match &object.geometry {
+                    ObjectGeometry::Point(p) => vec![vec![(p.x, p.y, p.z)]],
+                    ObjectGeometry::Line(curve) => vec![line(curve)?],
+                    ObjectGeometry::Band { left, right } => vec![line(left)?, line(right)?],
+                };
+                let (kind, code) = match &object.kind {
+                    MapObjectKind::TrafficLight { .. } => ("traffic_light", None),
+                    MapObjectKind::TrafficSign { code } => ("traffic_sign", Some(code.as_str())),
+                    MapObjectKind::StopLine => ("stop_line", None),
+                    MapObjectKind::Crosswalk => ("crosswalk", None),
+                    MapObjectKind::Barrier { .. } => ("barrier", None),
+                };
+                let lanes: Vec<String> = object.lanes.iter().map(|l| l.to_string()).collect();
+                let held = PyDict::new(py);
+                held.set_item("id", object.id.to_string())?;
+                held.set_item("kind", kind)?;
+                held.set_item("code", code)?;
+                held.set_item("lanes", lanes)?;
+                held.set_item("lines", lines)?;
+                Ok(held)
+            })
+            .collect()
+    }
+
     /// Identifiers of every lane.
     fn lane_ids(&mut self) -> PyResult<Vec<String>> {
         self.ensure_built()?;
@@ -3908,6 +4017,12 @@ fn _roadgen(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(scene::mesh_materials, module)?)?;
     module.add_function(wrap_pyfunction!(scene::measure, module)?)?;
     module.add_function(wrap_pyfunction!(scene::seen, module)?)?;
+    module.add_function(wrap_pyfunction!(assets::model_files, module)?)?;
+    module.add_function(wrap_pyfunction!(assets::model_digest, module)?)?;
+    module.add_function(wrap_pyfunction!(assets::_renamed, module)?)?;
+    module.add_function(wrap_pyfunction!(assets::_model_levels, module)?)?;
+    module.add_function(wrap_pyfunction!(assets::_model_cost, module)?)?;
+    module.add_function(wrap_pyfunction!(assets::_picture_size, module)?)?;
     module.add_function(wrap_pyfunction!(scene::semantic_classes, module)?)?;
     module.add_function(wrap_pyfunction!(read_opendrive, module)?)?;
     module.add_function(wrap_pyfunction!(read_lanelet2, module)?)?;
