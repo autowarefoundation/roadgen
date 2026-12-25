@@ -120,11 +120,13 @@ jobs:
           pip install dist/*.whl
           python -c "import bpy"
       - name: Test
-        run: python -m pytest tests/python -q -k "blender or session or scene or project or evaluate or joins or appearance or detail or renders or parts"
+        run: python -m pytest tests/python -q -k "blender or session or scene or project or evaluate or joins or appearance or detail or renders or parts or evaluation"
       - name: A place rebuilt, start to end
         run: python examples/digital_twin.py /tmp/twin
       - name: A place improved, edit by edit
-        run: python examples/edit_loop.py /tmp/loop
+        run: |
+          python examples/edit_loop.py /tmp/loop
+          python examples/from_log.py /tmp/log
       - name: A Blender that stays open, here and in a process of its own
         run: |
           python examples/blender_session.py /tmp/session
