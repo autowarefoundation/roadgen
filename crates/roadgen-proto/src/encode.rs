@@ -383,6 +383,11 @@ fn asset(asset: &Asset) -> v1::Asset {
             source: asset.provenance.source.clone(),
             observations: asset.provenance.observations.clone(),
         }),
+        levels: asset
+            .levels
+            .iter()
+            .map(|(level, uri)| (level.as_str().to_owned(), uri.clone()))
+            .collect(),
     }
 }
 

@@ -1000,7 +1000,7 @@ fn cylinder(
 }
 
 /// An axis-aligned box about `centre`, faces outwards.
-fn cuboid(mesh: &mut Mesh, centre: [f64; 3], size: [f64; 3], slot: usize) {
+pub(crate) fn cuboid(mesh: &mut Mesh, centre: [f64; 3], size: [f64; 3], slot: usize) {
     let [cx, cy, cz] = centre;
     let [hx, hy, hz] = [size[0] / 2.0, size[1] / 2.0, size[2] / 2.0];
     let corner = |sx: f64, sy: f64, sz: f64| Point3::new(cx + sx * hx, cy + sy * hy, cz + sz * hz);

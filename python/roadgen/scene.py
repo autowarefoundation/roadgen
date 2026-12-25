@@ -461,6 +461,7 @@ def _changes(name, was, entry):
     if asset is not None and (
         asset["sha256"] != before["sha256"]
         or asset["file"] != before["file"]
+        or asset.get("texture_size") != before.get("texture_size")
         or (entry["mesh"] is None) != (was["mesh"] is None)
     ):
         drawn = True
@@ -475,7 +476,8 @@ def _changes(name, was, entry):
         yield {"op": "UPDATE_TRANSFORM", "id": name, **place}
     if differ("materials", "own", "look") and not drawn:
         yield {"op": "UPDATE_TEXTURE", "on": "object", "id": name}
-    if differ("name", "class", "elements", "evidence", "tile", "component", "grounds"):
+    said = differ("name", "class", "elements", "evidence", "tile", "component", "grounds")
+    if said or (asset is not None and asset.get("levels") != before.get("levels")):
         yield {"op": "UPDATE_SEMANTICS", "id": name}
 
 
@@ -546,7 +548,9 @@ class SceneManager:
     `tile_size` cuts the generated meshes into squares of the plan that many metres
     across: what an edit changes is then the squares it is in, and `region` can leave the
     rest out. `textures` is a folder `fetch_textures` filled. `buildings` and `furniture`
-    are `Map.meshes`'. `environment` is an `Environment` or the name of a preset.
+    are `Map.meshes`'. `environment` is an `Environment` or the name of a preset. `detail`
+    is a `Detail`, for a scene that is more than can be drawn at once: `state` is then what
+    that leaves of it for the cameras a scene has, and `whole` is all of it.
     """
 
     def __init__(
@@ -559,7 +563,9 @@ class SceneManager:
         furniture=None,
         region=None,
         cache=None,
+        detail=None,
     ):
+        from .detail import Levels
         from .environment import Environment
 
         if isinstance(environment, str):
@@ -572,6 +578,8 @@ class SceneManager:
         self.region = region
         self.looks = {}
         self.overlays = {}
+        self.detail, self._eyes = detail, []
+        self.levels = Levels(self)
         self.state = None
         # Whose its patches are, and how many there have been.
         self._name, self._count = uuid.uuid4().hex, 0
@@ -595,13 +603,17 @@ class SceneManager:
             "region": self.region,
             "looks": copy.deepcopy(self.looks),
             "overlays": copy.deepcopy(self.overlays),
+            "detail": None if self.detail is None else self.detail.to_dict(),
         }
 
     @classmethod
     def from_settings(cls, road_map, settings, cache=None):
+        from .detail import Detail
         from .environment import Environment
 
         settings = dict(settings)
+        if settings.get("detail") is not None:
+            settings["detail"] = Detail.from_dict(settings["detail"])
         looks, overlays = settings.pop("looks", {}), settings.pop("overlays", {})
         if "environment" in settings:
             settings["environment"] = Environment.from_dict(settings["environment"])
@@ -756,14 +768,15 @@ class SceneManager:
 
     # Looking again
 
-    def update(self, road_map=None):
+    def update(self, road_map=None, cameras=None, whole=False):
         """Looks at the map — another one, if given — and returns the `ScenePatch` from
         the last state to this one, which is `state` from now on. With nothing changed it
-        is empty."""
+        is empty. A `detail` that has no cameras of its own goes by the `cameras`, or by
+        those of the last time; `whole` has all of the scene in spite of it."""
         if road_map is not None and road_map is not self.map:
             self.map = road_map
             self._joined = {}
-        return self.advance(self.look())
+        return self.advance(self.whole() if whole else self.look(cameras))
 
     def advance(self, state):
         """Has `state` as the last one seen, and returns the patch to it from the one
@@ -774,18 +787,31 @@ class SceneManager:
         self.state = state
         return patch
 
-    def look(self):
-        """The scene as the map has it now, as a `SceneState`. While nothing it is made
-        from is different, neither the map's part nor a file's, it is the last one."""
+    def look(self, cameras=None):
+        """The scene as the map has it now, as a `SceneState`: what `detail` leaves of it
+        for the `cameras`, if there is one."""
+        if cameras is not None:
+            self._eyes = [_plain(camera) for camera in cameras]
+        whole = self.whole()
+        if self.detail is None:
+            return whole
+        eyes = self._eyes if self.detail.cameras is None else self.detail.cameras
+        return self.levels.choose(whole, self.detail, eyes)
+
+    def whole(self):
+        """All of the scene, whatever `detail` says. While nothing it is made from is
+        different, neither the map's part nor a file's, it is the last one."""
+        settings = self.settings()
+        del settings["detail"]
         # Before looking: what is written meanwhile is looked at again.
         told = (
             id(self.map),
             self.map.revision,
-            json.dumps(self.settings(), sort_keys=True),
+            json.dumps(settings, sort_keys=True),
             self._textures(),
         )
         seen, state = self._seen
-        last = self.state or state
+        last = state or self.state
         if seen != told or any(_written(file) != was for file, was in self._read.items()):
             # Nothing was, should this one not come to an end.
             self._seen, self._read = (None, None), {}
@@ -956,6 +982,12 @@ class SceneManager:
     def _picture(self, file):
         return {"file": file, "sha256": self._hash(file)}
 
+    def _model(self, file):
+        from ._roadgen import model_digest
+
+        self._read[file] = _written(file)
+        return {"file": file, "sha256": model_digest(file)}
+
     def _hash(self, file):
         """The file's digest: read again only when it was written since."""
         stamp = self._read[file] = _written(file)
@@ -988,6 +1020,7 @@ class SceneManager:
             for name, held in made.items():
                 self._joined[name] = (keys[name], held)
 
+        root = os.path.abspath(os.fspath(self.map.asset_root))
         for held in states:
             name = held["id"]
             if self.region is not None and not _touches(held["bounds"], self.region):
@@ -1031,6 +1064,9 @@ class SceneManager:
                 entry["component"] = held["component"]
             if held["collision"] is not None:
                 entry["asset"]["collision"] = held["collision"]
+            if held["levels"]:
+                files = {w: os.path.join(root, file) for w, file in held["levels"].items()}
+                entry["asset"]["levels"] = {w: self._model(file) for w, file in files.items()}
             hung = [ground for ground in held["grounds"] if ground.startswith("asset/")]
             if hung:
                 entry["grounds"] = hung
@@ -1077,12 +1113,17 @@ class SceneManager:
             materials[key] = look
             entry["materials"].append(key)
 
-    def _kept(self, data):
-        """A picture that is in a model, as a file of its own."""
+    def _folder(self, name):
+        """One for what is made and can be made again."""
         if self.cache is None:
             self.cache = tempfile.mkdtemp(prefix="roadgen-scene-")
-        folder = os.path.join(os.path.abspath(os.fspath(self.cache)), "images")
+        folder = os.path.join(os.path.abspath(os.fspath(self.cache)), name)
         os.makedirs(folder, exist_ok=True)
+        return folder
+
+    def _kept(self, data):
+        """A picture that is in a model, as a file of its own."""
+        folder = self._folder("images")
         digest = hashlib.sha256(data).hexdigest()
         kind = ".png" if data[:4] == b"\x89PNG" else ".jpg"
         path = os.path.join(folder, digest + kind)
@@ -1093,7 +1134,10 @@ class SceneManager:
     # What follows from what
 
     def dependencies(self):
-        """The `DependencyGraph` of the last state."""
+        """The `DependencyGraph` of the last state, or of all of the scene if that is what a
+        `detail` left of it."""
+        if self.detail is not None:
+            return DependencyGraph(self.whole())
         if self.state is None:
             self.update()
         return DependencyGraph(self.state)
@@ -1116,10 +1160,7 @@ class SceneManager:
         touched = {held["id"] for held in patch.operations if held.get("on") == "material"}
         names = {held["id"] for held in patch.operations} - touched
         for name, entry in patch.state.objects.items():
-            worn = list(entry["materials"])
-            for keys in entry.get("own", {}).values():
-                worn += keys
-            if touched.intersection(worn):
+            if touched.intersection(_keys(entry)):
                 names.add(name)
         boxes = []
         for state in (before, patch.state):
@@ -1133,20 +1174,15 @@ class SceneManager:
         out = []
         for camera in cameras:
             planes = _planes(camera)
-            for low, high in boxes:
-                corners = [
-                    (x, y, z)
-                    for x in (low[0], high[0])
-                    for y in (low[1], high[1])
-                    for z in (low[2], high[2])
-                ]
+            for box in boxes:
+                corners = _corners(box)
                 if shadow is not None:
-                    fall = max(0.0, high[2] - floor)
+                    fall = max(0.0, box[1][2] - floor)
                     corners += [
                         (x + shadow[0] * fall, y + shadow[1] * fall, z - fall)
                         for x, y, z in corners
                     ]
-                if not any(all(plane(corner) < 0.0 for corner in corners) for plane in planes):
+                if _in_view(planes, corners):
                     out.append(camera)
                     break
         return out
@@ -1185,6 +1221,20 @@ def _touches(bounds, region):
     return low[0] <= east and high[0] >= west and low[1] <= north and high[1] >= south
 
 
+def _corners(box):
+    return [(x[0], y[1], z[2]) for x in box for y in box for z in box]
+
+
+def _in_view(planes, corners):
+    """Whether what has those corners may be within a view's `_planes`."""
+    return not any(all(plane(corner) < 0.0 for corner in corners) for plane in planes)
+
+
+def _keys(entry):
+    """The material of every slot of an object, for all of it and for its elements."""
+    return [*entry["materials"], *(k for keys in entry.get("own", {}).values() for k in keys)]
+
+
 def _worn_by(overlay, kind, elements):
     """Whether an overlay is for what is of that class and those elements, anywhere."""
     if overlay["elements"] is not None:
@@ -1219,6 +1269,11 @@ def _shadow(environment):
     # No farther than a sun three degrees up casts one.
     fall = max(z, 0.05)
     return (-x / fall, -y / fall)
+
+
+def _plain(camera):
+    """A camera as plain values."""
+    return dict(camera) if isinstance(camera, dict) else camera.to_dict()
 
 
 def _camera(held):

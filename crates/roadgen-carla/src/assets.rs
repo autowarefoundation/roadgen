@@ -55,6 +55,17 @@ pub struct Image {
     pub bytes: Vec<u8>,
 }
 
+impl Image {
+    /// What its bytes say it is, whatever the file it is from called it.
+    pub(crate) fn mime(&self) -> &'static str {
+        match &self.bytes {
+            held if held.starts_with(&[0xff, 0xd8]) => "image/jpeg",
+            held if held.get(8..12) == Some(b"WEBP") => "image/webp",
+            _ => "image/png",
+        }
+    }
+}
+
 /// A model, in its asset's own frame: metres, `z` up.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Model {
@@ -69,7 +80,7 @@ pub struct Model {
     pub bounds: [[f64; 3]; 2],
 }
 
-fn wrong(path: &Path, detail: impl std::fmt::Display) -> ExportError {
+pub(crate) fn wrong(path: &Path, detail: impl std::fmt::Display) -> ExportError {
     ExportError::Asset(format!("{}: {detail}", path.display()))
 }
 
@@ -116,8 +127,14 @@ pub fn path_of(asset: &Asset, root: &Path) -> PathBuf {
 pub fn load(path: &Path) -> Result<Model, ExportError> {
     let bytes = fs::read(path)
         .map_err(|error| wrong(path, format!("the model could not be read: {error}")))?;
-    let mut model = read(path, &bytes)?;
+    let mut model = read_whole(path, &bytes)?;
     model.files = Files::of(path, &bytes);
+    Ok(model)
+}
+
+/// [`read`], and how large the model is.
+pub(crate) fn read_whole(path: &Path, bytes: &[u8]) -> Result<Model, ExportError> {
+    let mut model = read(path, bytes)?;
     model.bounds = bounds_of(model.mesh.positions.iter().copied());
     Ok(model)
 }

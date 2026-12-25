@@ -48,6 +48,7 @@ from .scene import (
     _camera,
     _copy,
     _file_digest,
+    _plain,
     _read_json,
     _relative,
     _with_files,
@@ -59,10 +60,6 @@ MAP = "map.roadgen.pb"
 CONSTRUCTION = "construction.json"
 BLEND = "scene.blend"
 SETTINGS = "project.json"
-
-
-def _plain(camera):
-    return camera if isinstance(camera, dict) else camera.to_dict()
 
 
 def _sha256(data):
@@ -446,7 +443,7 @@ class Project:
         `scene`, the `ScenePatch` from one's scene to the other's."""
         old_scene, old_elements = self._past(before)
         if after is None:
-            scene, elements = self.manager.look(), self.map.element_digests()
+            scene, elements = self.manager.whole(), self.map.element_digests()
         else:
             scene, elements = self._past(after)
         return {
@@ -504,7 +501,7 @@ class Project:
         manager.overlays = _with_files(manager.overlays, self._bring)
         sky = _with_files(manager.environment.to_dict(), self._bring)
         manager.environment = Environment.from_dict(sky)
-        return manager.look()
+        return manager.whole()
 
     def _settings(self):
         """The scene's settings, with their files named from the folder."""
@@ -513,7 +510,11 @@ class Project:
 
     def _files(self, state):
         """Every file the scene is of, or is told of."""
-        models = {asset[name] for asset in self.map.assets() for name in ("uri", "collision")}
+        models = {
+            file
+            for asset in self.map.assets()
+            for file in (asset["uri"], asset["collision"], *asset["levels"].values())
+        }
         files = {
             os.path.abspath(held["path"])
             for model in models - {None}
@@ -638,17 +639,23 @@ class Project:
         """Has the map find its models in the folder."""
         root = os.path.abspath(os.fspath(self.map.asset_root))
         moved, held = [], {}
+
+        def brought(file):
+            # Once for each file, whatever number of assets are of it.
+            if file not in held:
+                there = self._bring_model(os.path.join(root, file))
+                held[file] = _relative(there, self.directory)
+            return held[file]
+
         for asset in self.map.assets():
-            change = {}
-            for name in ("uri", "collision"):
-                if asset[name]:
-                    # Once for each file, whatever number of assets are of it.
-                    brought = held.get(asset[name])
-                    if brought is None:
-                        brought = self._bring_model(os.path.join(root, asset[name]))
-                        brought = held[asset[name]] = _relative(brought, self.directory)
-                    if root != self.directory or brought != asset[name]:
-                        change["file" if name == "uri" else name] = brought
+            told = {key: asset[key] for key in ("uri", "collision", "levels") if asset[key]}
+            change = {key: brought(told[key]) for key in told if key != "levels"}
+            if "levels" in told:
+                change["levels"] = {word: brought(file) for word, file in told["levels"].items()}
+            if root == self.directory:
+                change = {key: file for key, file in change.items() if file != told[key]}
+            if "uri" in change:
+                change["file"] = change.pop("uri")
             if change:
                 moved.append((asset["id"], change))
         self.map.asset_root = self.directory
@@ -659,8 +666,9 @@ class Project:
 
     def update(self):
         """Looks at the map again and returns the `ScenePatch` to what it is now from what
-        it was the last time, for the session's `apply`."""
-        return self.manager.update()
+        it was the last time, for the session's `apply`; with a `detail`, to what the
+        project's cameras need of it."""
+        return self.manager.update(cameras=self.cameras.values())
 
     def affected_cameras(self, patch):
         """Those of the project's cameras whose picture the patch may have changed."""
@@ -725,7 +733,7 @@ class Project:
         parts.setdefault("scene", evaluate.scene(self.map))
         return evaluate.report(
             self.path("evaluation", name + ".json"),
-            revision=self.manager.look().revision,
+            revision=self.manager.whole().revision,
             **parts,
         )
 
@@ -733,7 +741,7 @@ class Project:
         """Renders the scene as it is into `renders/<name>/`, in a Blender of its own."""
         from . import blender as adapter
 
-        self.manager.look().write(self.directory)
+        self.manager.whole().write(self.directory)
         return adapter.render(
             self.directory,
             list(self.cameras.values()) if cameras is None else cameras,

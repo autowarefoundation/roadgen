@@ -7,6 +7,7 @@ import math
 import pytest
 
 import roadgen
+from roadgen.detail import Detail
 from roadgen.frames import Camera, Transform
 from roadgen.modeling import Model, attach
 
@@ -123,6 +124,56 @@ def test_a_scene_has_the_picture_of_a_model_as_it_is_now(town, tmp_path):
     town.update_asset("wall", file="wall/wall.obj")
     assert set(scene.update().ids()) == {"asset/wall"}
     assert shown() == (0, 0, 1)
+
+
+def test_a_scene_has_what_its_cameras_need_and_all_of_it_when_asked(town, tmp_path):
+    blender._write_png(tmp_path / "wall.png", numpy.full((64, 32, 3), 200))
+    model = Model("wall")
+    paint = model.material("Paint", image=tmp_path / "wall.png")
+    model.box((-1, -1, 0), (1, 1, 3), paint)
+    for number in range(4):
+        model.cylinder((0, 0, 3 + number), 1.0, 1.0, paint, segments=96)
+    attach(town, "far", model, directory=tmp_path, position=(90, 20, 0), heading=0.0)
+    near = Transform((0, 1.75, 1.5), (0.5, -0.5, 0.5, -0.5))
+    view = Camera("front", 200, 100, 200.0, 200.0, 99.5, 49.5, near)
+    detail = Detail(reach=200.0, distances=(100, 200, 1e6), texture_size=16)
+    scene = blender.import_map(town, clear=True, tile_size=50.0, detail=detail)
+    whole = set(scene.state.objects)
+    numbers = dict(scene._numbers)
+
+    def drawn():
+        part = scene._parts("asset/far")[0]
+        nodes = part.material_slots[0].material.node_tree.nodes
+        (image,) = [n.image for n in nodes if n.type == "TEX_IMAGE"]
+        return len(part.data.polygons), tuple(image.size)
+
+    faces, size = drawn()
+    assert size == (8, 16)
+    scene.set_camera("front", camera=view)
+    scene.update()
+    assert scene.state.objects["asset/far"]["level"] == "low"
+    assert drawn()[0] < faces / 3
+    with scene.whole():
+        assert drawn() == (faces, (32, 64))
+        assert set(scene.state.objects) == whole
+        assert scene.manager.detail is detail and not scene.update()
+    assert drawn()[0] < faces / 3 and drawn()[1] == (8, 16)
+    # The levels of a model have one picture between them.
+    assert len([i for i in bpy.data.images if i.get("roadgen_picture")]) == 1
+    # The other way, there is nothing of it; and then it has its number again.
+    away = Transform((-150, 1.75, 1.5), (0.5, -0.5, -0.5, 0.5))
+    scene.set_camera("front", camera=Camera("front", 200, 100, 200, 200, 99.5, 49.5, away))
+    scene.update()
+    assert "asset/far" not in scene.state.objects
+    assert not [t for t in bpy.data.objects if t.get("roadgen_id") == "asset/far"]
+    scene.set_camera("front", camera=view)
+    scene.update()
+    assert scene._numbers["asset/far"] == numbers["asset/far"]
+    # In a file it is what it was.
+    scene.save(tmp_path / "town.blend")
+    again = blender.open_scene(tmp_path / "town.blend", town)
+    assert again.manager.detail == detail
+    assert not again.update()
 
 
 def test_an_update_touches_what_changed_and_nothing_else(town, scene):

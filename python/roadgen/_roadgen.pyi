@@ -615,13 +615,15 @@ class Map:
         method: Optional[str] = None,
         source: Optional[str] = None,
         observations: Optional[Sequence[str]] = None,
+        levels: Optional[dict[str, str]] = None,
     ) -> str:
         """Puts a 3D model on the map: a .glb, .gltf or .obj in metres, its foot at
         the origin, z up, +x the way it faces. `mode` is `replace` — nothing is
         generated for `elements` — or `add`. The pose of the model of one element
         is `brief`'s where it is left out. `component` is the part of it the model is
         of: `pole`, `arm`, `head` or `lamps` of a light, `pole` or `plate` of a sign.
-        `attachment` is how it meets the ground. The last four say where it came from."""
+        `attachment` is how it meets the ground. The last four say where it came from. `levels` has
+        the files of plainer models of it, by `middle`, `low` and `proxy`."""
     def update_asset(
         self,
         asset_id: str,
@@ -640,6 +642,7 @@ class Map:
         method: Optional[str] = None,
         source: Optional[str] = None,
         observations: Optional[Sequence[str]] = None,
+        levels: Optional[dict[str, str]] = None,
     ) -> None: ...
     def remove_asset(self, asset_id: str) -> None: ...
     def assets(self) -> list[dict[str, Any]]: ...
@@ -914,6 +917,9 @@ class Mesh:
         """`material_indices` as little-endian int32."""
     def element_bytes(self) -> bytes:
         """`element_indices` as little-endian int32: -1 where no element is stated."""
+    def simplified(self, share: float, error: float, edges: bool = True) -> Mesh:
+        """With no more than `share` of its triangles, or as few as leave its surface
+        within about `error` metres; with `edges`, its open edges as they are."""
 
 class Trace:
     """The IR dump and trace files of one map, joined.

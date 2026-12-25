@@ -36,7 +36,7 @@
 //! [`Placement`] takes that frame to the map's: scale, then turn, then move. Nothing
 //! else moves it, and whoever draws it applies this and applies it once.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::arena::Arena;
 use crate::geometry::Point3;
@@ -259,6 +259,38 @@ pub struct Asset {
     pub attachments: Vec<Attachment>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub provenance: Provenance,
+    /// Files of the same model with less to it, for whoever sees it from far away, each as
+    /// `uri` is and in the same frame: those that somebody has made.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub levels: BTreeMap<Level, String>,
+}
+
+/// How much there is of a thing to be seen from far away, the most first; all there is of
+/// it is none of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+pub enum Level {
+    Middle,
+    Low,
+    /// Hardly more than how large it is and what colour.
+    Proxy,
+}
+
+impl Level {
+    pub const ALL: [Level; 3] = [Level::Middle, Level::Low, Level::Proxy];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::Middle => "middle",
+            Level::Low => "low",
+            Level::Proxy => "proxy",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Level> {
+        Level::ALL.into_iter().find(|level| level.as_str() == text)
+    }
 }
 
 /// Where a model came from, in the words of whoever put it here. How sure anybody is of
@@ -963,6 +995,7 @@ mod tests {
             collision: None,
             attachments: Vec::new(),
             provenance: Provenance::default(),
+            levels: BTreeMap::new(),
         }
     }
 

@@ -16,6 +16,7 @@ use roadgen_carla::assets::{Model, ModelMaterial};
 use roadgen_carla::materials::MATERIALS;
 use roadgen_carla::measure::Measure;
 use roadgen_carla::raster::{self, View};
+use roadgen_carla::simplify::{simplify, Aim};
 use roadgen_carla::{SceneAsset, SceneMesh, Surface, SurfaceConfig};
 use roadgen_core::geometry::Point3;
 use roadgen_core::semantics::SemanticClass;
@@ -31,6 +32,7 @@ pub struct PyMesh {
 }
 
 /// Where a mesh came from, and so what its materials are indices into.
+#[derive(Clone)]
 enum Made {
     Generated,
     /// An asset's own, and its model.
@@ -263,6 +265,27 @@ impl PyMesh {
     /// `element_indices` as little-endian int32.
     fn element_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         PyBytes::new(py, &bytes(self.owners().map(i32::to_le_bytes)))
+    }
+
+    /// This mesh with no more than that `share` of its triangles, or with as few as leave
+    /// its surface within about `error` metres of where it was. With `edges` its open
+    /// edges stay as they are, for the mesh beside it. What is at a corner that is left,
+    /// the lines between materials and elements, and every triangle's element are kept.
+    #[pyo3(signature = (share, error, edges = true))]
+    fn simplified(&self, py: Python<'_>, share: f64, error: f64, edges: bool) -> PyMesh {
+        let mesh = &self.inner.mesh;
+        let aim = Aim {
+            triangles: (mesh.triangle_count() as f64 * share.clamp(0.0, 1.0)) as usize,
+            error,
+            edges,
+        };
+        let fewer = py.detach(|| simplify(mesh, aim));
+        let mut inner = SceneMesh::new(fewer, self.inner.class, self.inner.id.clone());
+        inner.tile = self.inner.tile;
+        PyMesh {
+            inner: Arc::new(inner),
+            made: self.made.clone(),
+        }
     }
 
     fn __repr__(&self) -> String {

@@ -120,7 +120,7 @@ jobs:
           pip install dist/*.whl
           python -c "import bpy"
       - name: Test
-        run: python -m pytest tests/python -q -k "blender or session or scene or project or evaluate or joins or appearance"
+        run: python -m pytest tests/python -q -k "blender or session or scene or project or evaluate or joins or appearance or detail"
       - name: A place rebuilt, start to end
         run: python examples/digital_twin.py /tmp/twin
       - name: A place improved, edit by edit
