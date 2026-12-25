@@ -374,7 +374,8 @@ fn asset(asset: &Asset) -> v1::Asset {
         } as i32,
         component: asset.component.clone(),
         collision: asset.collision.clone(),
-        attachment: asset.attachment.as_ref().map(attachment),
+        attachment: asset.attachments.first().map(attachment),
+        further_attachments: asset.attachments.iter().skip(1).map(attachment).collect(),
     }
 }
 
@@ -386,12 +387,29 @@ fn attachment(attachment: &Attachment) -> v1::Attachment {
             JoinMode::Foundation => v1::JoinMode::Foundation,
             JoinMode::Blend => v1::JoinMode::Blend,
             JoinMode::Drape => v1::JoinMode::Drape,
+            JoinMode::Trim => v1::JoinMode::Trim,
+            JoinMode::Fill => v1::JoinMode::Fill,
+            JoinMode::Stitch => v1::JoinMode::Stitch,
+            JoinMode::Transition => v1::JoinMode::Transition,
+            JoinMode::Mark => v1::JoinMode::Mark,
         } as i32,
         target: match attachment.target {
             JoinTarget::Ground => v1::JoinTarget::Ground,
             JoinTarget::Terrain => v1::JoinTarget::Terrain,
             JoinTarget::Road => v1::JoinTarget::Road,
+            JoinTarget::Sidewalk => v1::JoinTarget::Sidewalk,
+            JoinTarget::Curb => v1::JoinTarget::Curb,
+            JoinTarget::Building => v1::JoinTarget::Building,
+            JoinTarget::Structure => v1::JoinTarget::Structure,
+            JoinTarget::Any => v1::JoinTarget::Any,
+            JoinTarget::Id(_) => v1::JoinTarget::Id,
         } as i32,
+        target_id: match &attachment.target {
+            JoinTarget::Id(id) => Some(id.clone()),
+            _ => None,
+        },
+        name: attachment.name.clone(),
+        toward: attachment.toward.map(|[x, y, z]| v1::Vector3 { x, y, z }),
         anchor: attachment.anchor.map(point),
         outline: attachment
             .outline

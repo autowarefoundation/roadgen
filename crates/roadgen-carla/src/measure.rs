@@ -56,10 +56,16 @@ impl Measure {
 
     /// The nearest point of the surface, or `None` if it has no triangle.
     pub fn nearest(&self, to: Point3) -> Option<Nearest> {
+        self.nearest_within(to, f64::INFINITY)
+    }
+
+    /// The nearest point of the surface that is nearer than `reach`, if one is: the smaller
+    /// that is, the less there is to look at.
+    pub fn nearest_within(&self, to: Point3, reach: f64) -> Option<Nearest> {
         let mut best: Option<Nearest> = None;
         let mut open = vec![(0.0, self.root()?)];
         while let Some((far, node)) = open.pop() {
-            if best.is_some_and(|held| far >= held.distance) {
+            if far >= best.map_or(reach, |held| held.distance) {
                 continue;
             }
             match self.nodes[node].held {
@@ -67,7 +73,7 @@ impl Measure {
                     for place in start..end {
                         let point = closest(self.triangles[place], to);
                         let distance = point.distance_to(to);
-                        if best.is_none_or(|held| distance < held.distance) {
+                        if distance < best.map_or(reach, |held| held.distance) {
                             best = Some(Nearest {
                                 distance,
                                 triangle: self.numbers[place],

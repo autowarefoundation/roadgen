@@ -82,6 +82,15 @@ pub struct Mesh {
     part: &'static str,
 }
 
+/// A corner of a piece of a triangle, with its texture coordinates.
+pub(crate) type Corner = (Point3, [f64; 2]);
+
+/// The place some part of the way from one corner to another.
+pub(crate) fn between(from: Corner, to: Corner, t: f64) -> Corner {
+    let along = |axis: usize| from.1[axis] + (to.1[axis] - from.1[axis]) * t;
+    (from.0.lerp(to.0, t), [0, 1].map(along))
+}
+
 impl Mesh {
     pub fn new(name: impl Into<String>, role: Role, material: usize) -> Mesh {
         Mesh {
@@ -159,6 +168,22 @@ impl Mesh {
             mesh.parts.push(self.parts[index]);
         }
         mesh
+    }
+
+    /// Adds a convex part of another mesh's triangle, by its corners and their texture
+    /// coordinates, with the material, the element and the part of the whole.
+    pub(crate) fn piece(&mut self, of: &Mesh, triangle: usize, corners: &[Corner]) {
+        let base = self.positions.len() as u32;
+        for (point, uv) in corners {
+            self.positions.push(*point);
+            self.uvs.push(*uv);
+        }
+        for k in 1..corners.len().saturating_sub(1) as u32 {
+            self.triangles.push([base, base + k, base + k + 1]);
+            self.slots.push(of.slots[triangle]);
+            self.owners.push(of.owners[triangle]);
+            self.parts.push(of.parts[triangle]);
+        }
     }
 
     /// Adds all of another mesh to this one: its triangles, with their materials,
@@ -242,6 +267,16 @@ impl Mesh {
         for element in &self.elements {
             key.text(element);
         }
+    }
+
+    /// The corners of a triangle, by its place.
+    pub fn corners(&self, triangle: usize) -> [Point3; 3] {
+        self.triangles[triangle].map(|corner| self.positions[corner as usize])
+    }
+
+    /// Every triangle's.
+    pub fn faces(&self) -> impl Iterator<Item = [Point3; 3]> + '_ {
+        (0..self.triangles.len()).map(|triangle| self.corners(triangle))
     }
 
     pub fn is_empty(&self) -> bool {

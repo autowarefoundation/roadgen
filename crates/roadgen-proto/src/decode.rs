@@ -516,10 +516,12 @@ fn asset(message: &v1::Asset) -> Result<Asset> {
         },
         component: message.component.clone(),
         collision: message.collision.clone(),
-        attachment: match &message.attachment {
-            Some(held) => Some(attachment(held).within("attachment")?),
-            None => None,
-        },
+        attachments: message
+            .attachment
+            .iter()
+            .chain(&message.further_attachments)
+            .map(|held| attachment(held).within("attachment"))
+            .collect::<Result<_>>()?,
     })
 }
 
@@ -531,14 +533,30 @@ fn attachment(message: &v1::Attachment) -> Result<Attachment> {
             v1::JoinMode::Foundation => JoinMode::Foundation,
             v1::JoinMode::Blend => JoinMode::Blend,
             v1::JoinMode::Drape => JoinMode::Drape,
+            v1::JoinMode::Trim => JoinMode::Trim,
+            v1::JoinMode::Fill => JoinMode::Fill,
+            v1::JoinMode::Stitch => JoinMode::Stitch,
+            v1::JoinMode::Transition => JoinMode::Transition,
+            v1::JoinMode::Mark => JoinMode::Mark,
             v1::JoinMode::Unspecified => return unspecified("mode"),
         },
         target: match enumerated(message.target, "target")? {
             v1::JoinTarget::Ground => JoinTarget::Ground,
             v1::JoinTarget::Terrain => JoinTarget::Terrain,
             v1::JoinTarget::Road => JoinTarget::Road,
+            v1::JoinTarget::Sidewalk => JoinTarget::Sidewalk,
+            v1::JoinTarget::Curb => JoinTarget::Curb,
+            v1::JoinTarget::Building => JoinTarget::Building,
+            v1::JoinTarget::Structure => JoinTarget::Structure,
+            v1::JoinTarget::Any => JoinTarget::Any,
+            v1::JoinTarget::Id => match &message.target_id {
+                Some(id) => JoinTarget::Id(id.clone()),
+                None => return unspecified("target_id"),
+            },
             v1::JoinTarget::Unspecified => return unspecified("target"),
         },
+        name: message.name.clone(),
+        toward: message.toward.map(|at| [at.x, at.y, at.z]),
         anchor: match message.anchor {
             Some(_) => Some(point_at(&message.anchor, "anchor")?),
             None => None,

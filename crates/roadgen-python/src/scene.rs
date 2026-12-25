@@ -35,7 +35,7 @@ enum Made {
     /// An asset's own, and its model.
     Asset(String, Arc<Model>),
     /// What was made where an asset meets the ground, and what it is made of.
-    Join(String, ModelMaterial, Vec<String>),
+    Join(String, Vec<ModelMaterial>, Vec<String>),
 }
 
 /// A material a mesh has a slot for, wherever it came from.
@@ -293,7 +293,7 @@ impl PyMesh {
             let name = join.mesh.name.clone();
             PyMesh {
                 inner: Arc::new(SceneMesh::new(join.mesh, class, name)),
-                made: Made::Join(id.clone(), join.paint, entry.contact.grounds),
+                made: Made::Join(id.clone(), join.paints, entry.contact.grounds),
             }
         });
         let own = PyMesh {
@@ -316,7 +316,7 @@ impl PyMesh {
         let materials = self.inner.mesh.materials.iter();
         materials.map(|&index| match &self.made {
             Made::Asset(_, model) => own(&model.materials[index], Some(model)),
-            Made::Join(_, paint, _) => own(paint, None),
+            Made::Join(_, paints, _) => own(&paints[index], None),
             Made::Generated => {
                 let material = &MATERIALS[index];
                 Look {
@@ -444,8 +444,7 @@ impl PyMap {
         let surface = &self.scene.as_ref().expect("just generated").surface;
         // Nothing of a model shows in what is generated but where the ground is cut for
         // it, so a map with none that has it cut is drawn without reading any.
-        let cut =
-            |asset: &roadgen_core::Asset| asset.attachment.as_ref().is_some_and(|held| held.cut);
+        let cut = |asset: &roadgen_core::Asset| asset.attachments.iter().any(|held| held.cut);
         let standing = match assets || map.assets.iter().any(cut) {
             true => surface
                 .stand(map, &config, &mut self.shelf, false)

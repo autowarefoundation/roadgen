@@ -646,17 +646,29 @@ pub fn local_join(entry: &SceneAsset, name: String, palette: &mut Palette) -> Op
         *point = Point3::ORIGIN + (*point - entry.asset.placement.position);
     }
     mesh.name = name;
-    mesh.materials = vec![palette.paints.len()];
-    palette.paints.push(Paint {
-        name: format!(
+    for material in &mut mesh.materials {
+        *material += palette.paints.len();
+    }
+    for (slot, paint) in join.paints.iter().enumerate() {
+        // Two of one name are one material to Unreal.
+        let again = join.paints[..slot]
+            .iter()
+            .any(|other| other.name == paint.name);
+        let mut name = format!(
             "M_{}_{}",
             tags::sanitize(entry.asset.id.as_str()),
-            join.paint.name
-        ),
-        color: join.paint.color,
-        roughness: join.paint.roughness,
-        pictures: Vec::new(),
-    });
+            paint.name
+        );
+        if again {
+            name.push_str(&format!("_{slot}"));
+        }
+        palette.paints.push(Paint {
+            name,
+            color: paint.color,
+            roughness: paint.roughness,
+            pictures: Vec::new(),
+        });
+    }
     Some(mesh)
 }
 

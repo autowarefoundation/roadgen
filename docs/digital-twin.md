@@ -69,12 +69,65 @@ Roads, land and markings cannot be replaced: they are what everything else is me
 | `foundation` | it stays, on a block that reaches the ground all round |
 | `blend_surface` | it stays, and the ground comes up to it by an apron |
 | `project_to_surface` | it is bent to lie on the ground |
+| `trim_to_surface` | it stays, and what of it is under the ground is cut off |
+| `fill_gap` | it stays, and its open edges, up to `width` over the ground, are carried down |
+| `stitch_boundary` | its open edges are joined to the target's, up to `width` away |
+| `transition` | a solid is made from its outline here to that of a named place |
+| `mark` | nothing: the place has a name others can be joined to |
 
 An apron's rim is made of the ground's own vertices, so there is no crack, and the ground
 under it is taken away. The pose that was stated stays in the map: the join is worked out
 from it and the ground as they are, so moving either makes it again. A join is a mesh of its
 own, `join/asset/…`, with its asset's class and elements. Nothing is united with Booleans,
-and no road's geometry is ever changed by one. `m.contacts()` says how each asset stands.
+and no road's geometry is ever changed by one.
+
+### At several places, and to other things
+
+`attachment` takes a list, one for each place, and every one has its own mode, target and
+tolerance. A gantry whose beam was measured stays there while each leg finds its own ground:
+
+```python
+m.update_asset("gantry", attachment=[
+    roadgen.Attachment("extend_to_surface", name="left", anchor=(0, -6, 0)),
+    roadgen.Attachment("extend_to_surface", name="right", anchor=(0, 6, 0), target="sidewalk"),
+    roadgen.Attachment("mark", name="hung", anchor=(0.2, 0, 6.0)),
+])
+m.update_asset("sign", attachment=roadgen.Attachment(
+    "snap_to_surface", target="asset/gantry#hung", anchor=(-0.05, 0, 0.5)))
+```
+
+`target` is a kind of surface — `ground`, `terrain`, `road`, `sidewalk`, `curb`, `building`,
+`structure`, `any` — or an ID: of an element, a mesh of the scene, an asset, or a named place
+of one, `asset/x#name`. Of surfaces over one another the nearest in height to the anchor is
+taken; an ID says which. An asset stands after those it is joined to, and moves when they do.
+Two that are joined to each other are refused.
+
+`toward` is the direction the target is in, along the asset's own axes, where that is not
+down: `(-1, 0, 0)` for a sign with its back to a wall. Every mode but `stitch_boundary`, which looks all round, works that way.
+
+What moves an asset is done first, then what cuts it, then what fills. It is moved once: a
+second attachment that snaps is only held against where it then stands. An asset moves and
+does not turn.
+
+### Whether it came out
+
+`m.contacts()` says how each asset stands, and in `anchors` how each attachment came out:
+`gap` before, `left` after, and `outcome`, `met`, `unmet`, `no_target` or `no_surface`.
+`m.inspect_joins()` measures the meshes as they are drawn and lists what is wrong, each with
+its `value`, the `limit` it is past, its `position` and what it is `with`:
+
+| `kind` | `value` |
+| --- | --- |
+| `missing_target`, `missing_surface` | none: nothing has that ID, or none of it is there |
+| `unmet` | metres an attachment is off, past its tolerance |
+| `floating`, `gap` | metres under the whole of a foot, or under some of it |
+| `penetration` | metres a foot is in the ground |
+| `boundary_discontinuity` | metres from the edge of a join to anything |
+| `normal_discontinuity` | degrees an apron or a stitched strip turns at its edge |
+| `z_fighting` | square metres that lie in a generated face |
+| `road_intrusion` | metres over a carriageway, when that is less than `clearance` |
+
+`evaluate.scene(m)` has them under `assets`, as `faults`.
 
 ## Changing the map
 
@@ -398,6 +451,14 @@ give points, pictures and poses.
   the IR is built again after any edit but an asset's.
 - `manager.dependencies()` is to be asked. What is made again is decided by the digests of
   what each thing is made from, and not by that graph.
+- `inspect_joins` holds assets against what is generated and against what they are joined to,
+  and not against every other asset: two that stand in one another are not found.
+  `floating`, `gap` and `penetration` are of the ground: of what is joined sideways or to
+  another asset, `unmet` and `boundary_discontinuity` tell.
+- `building` and `structure` as targets mean the generated ones. One an asset replaces is
+  joined to by its ID or the asset's.
+- What is cut off along the ground is taken to be straight between the corners of each of the
+  asset's triangles, and an apron does not climb a kerb: `boundary_discontinuity` says so.
 - A `.gltf`'s buffers and pictures, and an `.obj`'s materials, are files of their own that a
   project does not bring along. Use `.glb`, which has them inside.
 - There are no levels of detail; tiles and `region` are what keeps a large scene small.

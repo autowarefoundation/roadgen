@@ -9,6 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use roadgen_carla::assets as models;
+use roadgen_carla::inspect::{inspect, Limits};
 use roadgen_core::arena::Arena;
 use roadgen_core::asset::{
     Asset, AssetMode, Attachment, Evidence, EvidenceKind, JoinMode, JoinTarget, MarkingStyle, Note,
@@ -43,10 +44,18 @@ struct Change {
     mode: Option<String>,
     component: Option<String>,
     collision: Option<String>,
-    attachment: Option<PyAttachment>,
+    attachment: Option<Attachments>,
 }
 
-/// How an asset is joined to the ground: see `Map.add_asset`.
+/// How an asset is joined: at one place, or at several.
+#[derive(FromPyObject)]
+pub enum Attachments {
+    One(PyAttachment),
+    Many(Vec<PyAttachment>),
+}
+
+/// How an asset is joined to the ground, or to something else, at one place: see
+/// `Map.add_asset`.
 ///
 /// `mode` is one of
 ///
@@ -59,12 +68,31 @@ struct Change {
 /// - `blend_surface`: the asset stays, and an apron `width` metres across brings the
 ///   ground to it, vertex to vertex with the ground round it.
 /// - `project_to_surface`: the asset is bent to the ground. Paint, a mat, a patch.
+/// - `trim_to_surface`: what of the asset is under the surface is cut off along it. A
+///   post that was modelled too long.
+/// - `fill_gap`: the asset's open edges that are over the ground, by `width` at most, are
+///   carried down to it. A wall whose foot was not seen.
+/// - `stitch_boundary`: the asset's open edges are joined to the target's open edges
+///   within `width` of them. One length of a wall to the next.
+/// - `transition`: a solid is made between the outline here and the one at the named
+///   place `target` is. A rail that goes on.
+/// - `mark`: nothing is done. The place gets a name other assets can be joined to.
 ///
-/// `target` is `ground`, `terrain` or `road`. `anchor` is the point of the asset, in its
-/// own frame, that belongs on the ground: the middle of its foot unless it is given.
-/// `outline` is what touches the ground, as plan points in that frame: the hull of its
-/// lowest part unless it is given. `width` and `depth` are how far a foundation reaches
-/// past the outline and into the ground. A gap within `tolerance` is left. `cut` takes
+/// `target` is a kind of surface — `ground`, `terrain`, `road` (with its pavements and
+/// kerbs), `sidewalk`, `curb`, `building`, `structure`, `any` — or one thing by its ID: an
+/// element (`road/a`, `lane/a/0`, `building/b`), a mesh of the scene, an asset
+/// (`asset/gantry`) or a named place of one (`asset/gantry#left`). Of several surfaces
+/// of a kind over one another it is the nearest in height to the anchor.
+///
+/// `name` is what the place is called. `toward` is the direction what it is joined to is
+/// in, along the asset's own axes, where that is not down: `(-1, 0, 0)` for a sign whose
+/// back is to a wall.
+///
+/// `anchor` is the point of the asset, in its own frame, that belongs on the ground: the
+/// middle of its foot unless it is given. `outline` is what touches the ground, as plan
+/// points in that frame: the hull of its lowest part unless it is given, or, of an asset
+/// joined at several anchors, of the lowest of what is nearest to this one. `width` and
+/// `depth` are how far a foundation reaches past the outline and into the ground. A gap within `tolerance` is left. `cut` takes
 /// the drawn ground away where the join covers it. `color`, linear RGB, is what the
 /// join is made of. All in metres.
 #[pyclass(name = "Attachment", module = "roadgen", frozen, eq, from_py_object)]
@@ -86,6 +114,8 @@ impl PyAttachment {
         tolerance = 0.0,
         cut = None,
         color = None,
+        name = None,
+        toward = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -98,6 +128,8 @@ impl PyAttachment {
         tolerance: f64,
         cut: Option<bool>,
         color: Option<(f64, f64, f64)>,
+        name: Option<String>,
+        toward: Option<(f64, f64, f64)>,
     ) -> PyResult<Self> {
         let known = |names: Vec<&str>| names.join(", ");
         let mode = JoinMode::parse(mode).ok_or_else(|| {
@@ -105,9 +137,9 @@ impl PyAttachment {
             PyValueError::new_err(format!("{mode:?} is no way to join: {}", known(modes)))
         })?;
         let target = JoinTarget::parse(target).ok_or_else(|| {
-            let targets = JoinTarget::ALL.iter().map(|to| to.as_str()).collect();
+            let targets = JoinTarget::KINDS.iter().map(|to| to.as_str()).collect();
             PyValueError::new_err(format!(
-                "nothing is joined to {target:?}: {}",
+                "nothing is joined to {target:?}: {}, or an ID such as road/a or asset/b",
                 known(targets)
             ))
         })?;
@@ -120,8 +152,11 @@ impl PyAttachment {
                 width: width.unwrap_or(plain.width),
                 depth: depth.unwrap_or(plain.depth),
                 tolerance,
-                cut: cut.unwrap_or(plain.cut),
+                // The ground alone is cut, and that is down.
+                cut: cut.unwrap_or(plain.cut && toward.is_none()),
                 color: color.map(|(r, g, b)| [r, g, b]),
+                name,
+                toward: toward.map(|(x, y, z)| [x, y, z]),
                 ..plain
             },
         })
@@ -141,6 +176,8 @@ impl PyAttachment {
         out.set_item("tolerance", held.tolerance)?;
         out.set_item("cut", held.cut)?;
         out.set_item("color", held.color.map(|[r, g, b]| (r, g, b)))?;
+        out.set_item("name", &held.name)?;
+        out.set_item("toward", held.toward.map(|[x, y, z]| (x, y, z)))?;
         Ok(out)
     }
 
@@ -220,7 +257,7 @@ impl PyMap {
     ) -> PyResult<Vec<roadgen_carla::SceneAsset>> {
         let config = self.carla_config(None, None, None, None, None, None, None, None)?;
         let map = self.built.as_ref().expect("just built");
-        let joined = map.assets.iter().any(|asset| asset.attachment.is_some());
+        let joined = map.assets.iter().any(|asset| !asset.attachments.is_empty());
         let none = roadgen_carla::Surface::default();
         if (joined || measure) && self.scene.is_none() {
             self.ensure_surface(py, &config, None);
@@ -312,7 +349,10 @@ impl PyMap {
             asset.collision = uri;
         }
         if let Some(attachment) = change.attachment {
-            asset.attachment = Some(attachment.inner);
+            asset.attachments = match attachment {
+                Attachments::One(one) => vec![one.inner],
+                Attachments::Many(many) => many.into_iter().map(|held| held.inner).collect(),
+            };
         }
         Ok(asset)
     }
@@ -336,8 +376,18 @@ fn asset_dict<'py>(py: Python<'py>, asset: &Asset) -> PyResult<Bound<'py, PyDict
     out.set_item("mode", asset.mode.as_str())?;
     out.set_item("component", asset.component.as_deref())?;
     out.set_item("collision", asset.collision.as_deref())?;
-    let attachment = asset.attachment.clone();
-    out.set_item("attachment", attachment.map(|inner| PyAttachment { inner }))?;
+    // As `add_asset` takes it: none, the one, or the list.
+    let wrapped = |inner: &Attachment| PyAttachment {
+        inner: inner.clone(),
+    };
+    match &asset.attachments[..] {
+        [] => out.set_item("attachment", py.None())?,
+        [one] => out.set_item("attachment", wrapped(one))?,
+        many => {
+            let many: Vec<PyAttachment> = many.iter().map(wrapped).collect();
+            out.set_item("attachment", many)?;
+        }
+    }
     Ok(out)
 }
 
@@ -380,8 +430,9 @@ impl PyMap {
     /// whole of them: `pole`, `arm`, `head` or `lamps` of a traffic light, `pole` or
     /// `plate` of a sign. The other parts stay generated, and it is modelled in the
     /// frame of the whole. `collision` is a plainer model to collide with.
-    /// `attachment`, an `Attachment`, is how it meets the ground; an asset with none
-    /// stands where it is put.
+    /// `attachment`, an `Attachment` or a list of them, one for each place, is how it
+    /// meets the ground and whatever else it is joined to; an asset with none stands where
+    /// it is put. The first that snaps moves it; none can move it again.
     ///
     /// The same `asset_id` again puts the new model in place of the old one.
     #[pyo3(signature = (
@@ -412,7 +463,7 @@ impl PyMap {
         mode: Option<String>,
         component: Option<String>,
         collision: Option<PathBuf>,
-        attachment: Option<PyAttachment>,
+        attachment: Option<Attachments>,
     ) -> PyResult<String> {
         let id = self::asset_id(asset_id)?;
         let elements = elements.unwrap_or_default();
@@ -432,7 +483,7 @@ impl PyMap {
             elements: Vec::new(),
             component: None,
             collision: None,
-            attachment: None,
+            attachments: Vec::new(),
         };
         if let ([only], true) = (&elements[..], unplaced) {
             let only = element(only)?;
@@ -473,7 +524,8 @@ impl PyMap {
     }
 
     /// Changes what is given of an asset and leaves the rest: its pose while it is
-    /// being fitted, its `file` when it has been modelled again.
+    /// being fitted, its `file` when it has been modelled again. `attachment=[]` leaves it
+    /// joined to nothing.
     #[pyo3(signature = (
         asset_id,
         file = None,
@@ -502,7 +554,7 @@ impl PyMap {
         mode: Option<String>,
         component: Option<String>,
         collision: Option<PathBuf>,
-        attachment: Option<PyAttachment>,
+        attachment: Option<Attachments>,
     ) -> PyResult<()> {
         let asset = self.asset_held(asset_id)?;
         let asset = self.changed(
@@ -565,13 +617,16 @@ impl PyMap {
     /// the path it is read from, and `sha256`; `semantic_class`; `position`,
     /// `orientation` and `scale` once joined to the ground; `component` and
     /// `collision`; and `join` and `draped`, the digests of the mesh made where it
-    /// meets the ground and of its own bent to it, with the `grounds` they depend on;
+    /// meets the ground and of its own bent to it or trimmed, with the `grounds` they depend on;
     /// and `bounds`, a box it is within.
     fn asset_states<'py>(&mut self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
         let standing = self.standing(py, false)?;
         let root = self.asset_root.clone();
-        let hex = |mesh: &roadgen_carla::mesh::Mesh, color: [f64; 3]| {
-            models::hex(&roadgen_carla::scene::digest_of(mesh)) + &format!("{color:?}")
+        let hex = |mesh: &roadgen_carla::mesh::Mesh, colors: &[[f64; 3]]| {
+            models::hex(&roadgen_carla::scene::digest_of(mesh)) + &format!("{colors:?}")
+        };
+        let colors = |paints: &[models::ModelMaterial]| -> Vec<[f64; 3]> {
+            paints.iter().map(|paint| paint.color).collect()
         };
         standing
             .iter()
@@ -580,9 +635,12 @@ impl PyMap {
                 let file = models::path_of(&entry.asset, &root);
                 out.set_item("file", file.to_string_lossy())?;
                 let join = entry.join.as_ref();
-                out.set_item("join", join.map(|join| hex(&join.mesh, join.paint.color)))?;
+                out.set_item(
+                    "join",
+                    join.map(|join| hex(&join.mesh, &colors(&join.paints))),
+                )?;
                 let draped = entry.draped.as_ref();
-                out.set_item("draped", draped.map(|mesh| hex(mesh, [0.0; 3])))?;
+                out.set_item("draped", draped.map(|mesh| hex(mesh, &[])))?;
                 out.set_item("grounds", &entry.contact.grounds)?;
                 out.set_item("bounds", entry.bounds())?;
                 Ok(out)
@@ -593,7 +651,12 @@ impl PyMap {
     /// How each asset meets the ground, by its ID: `gap`, how far its anchor was above
     /// the ground before anything was done about it, or `None` with no ground there;
     /// `position`, where it stands once joined; `grounds`, the `id`s of the meshes it
-    /// was joined to; and `joined`, whether a mesh was made there.
+    /// was joined to, meshes and assets; `joined`, whether a mesh was made there; and
+    /// `anchors`, how each of its attachments came out, in order: `name`, `mode` and
+    /// `target`; `position`, where its anchor is now; `gap`, how far off it was, and
+    /// `left`, how far it still is; and `outcome`, which is `met`, `unmet` (further off
+    /// than its tolerance), `no_target` (nothing on the map has that ID) or `no_surface`
+    /// (there is none of it there). `gap` is the first attachment's, and `mode` too.
     fn contacts<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let out = PyDict::new(py);
         for entry in self.standing(py, true)? {
@@ -603,11 +666,93 @@ impl PyMap {
             held.set_item("position", (at.x, at.y, at.z))?;
             held.set_item("grounds", &entry.contact.grounds)?;
             held.set_item("joined", entry.join.is_some())?;
-            let attachment = entry.asset.attachment.as_ref();
-            held.set_item("mode", attachment.map(|held| held.mode.as_str()))?;
+            let first = entry.asset.attachments.first();
+            held.set_item("mode", first.map(|held| held.mode.as_str()))?;
+            let anchors = entry.contact.sites.iter().map(|site| {
+                let held = PyDict::new(py);
+                held.set_item("name", &site.name)?;
+                held.set_item("mode", site.mode.as_str())?;
+                held.set_item("target", site.target.as_str())?;
+                held.set_item("position", (site.at.x, site.at.y, site.at.z))?;
+                held.set_item("gap", site.gap)?;
+                held.set_item("left", site.left)?;
+                held.set_item("outcome", site.outcome.as_str())?;
+                Ok(held)
+            });
+            held.set_item("anchors", anchors.collect::<PyResult<Vec<_>>>()?)?;
             out.set_item(entry.asset.id.as_str(), held)?;
         }
         Ok(out)
+    }
+
+    /// What is wrong with how the assets stand, worst place of each: a list of `asset`,
+    /// `kind`, `value`, `limit`, `position`, `attachment` — its place in the asset's list,
+    /// or `None` — and `with`, the mesh or asset it is with. Measured on the meshes as they
+    /// are drawn. Empty when nothing is. By `kind`, `value` is
+    ///
+    /// - `missing_target`, `missing_surface`: `None`. The map has nothing of the ID an
+    ///   attachment names, or none of what it is to be joined to is there.
+    /// - `unmet`: how far off an attachment came out, more than its tolerance.
+    /// - `floating`: how far the lowest corner of a foot is over the ground, and `gap` the
+    ///   highest where the lowest is on it; from `floating` metres on.
+    /// - `penetration`: how deep a foot is in the ground, from `sunk` on.
+    /// - `boundary_discontinuity`: how far an edge of a join is from anything, from
+    ///   `crack` on.
+    /// - `normal_discontinuity`: by how many degrees an apron or a stitched strip turns
+    ///   from what it runs on into, from `fold` on.
+    /// - `z_fighting`: how many square metres of the asset or its join lie within `flicker`
+    ///   of a generated face that looks the same way.
+    /// - `road_intrusion`: how high the lowest of it over a carriageway is, when that is
+    ///   less than `clearance`. Not asked of paint and of road.
+    #[pyo3(signature = (
+        assets = None,
+        floating = 0.05,
+        sunk = 0.3,
+        crack = 0.005,
+        fold = 45.0,
+        flicker = 0.002,
+        clearance = 4.5,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn inspect_joins<'py>(
+        &mut self,
+        py: Python<'py>,
+        assets: Option<Vec<String>>,
+        floating: f64,
+        sunk: f64,
+        crack: f64,
+        fold: f64,
+        flicker: f64,
+        clearance: f64,
+    ) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        let limits = Limits {
+            floating,
+            sunk,
+            crack,
+            fold,
+            flicker,
+            clearance,
+        };
+        let standing = self.standing(py, true)?;
+        let map = self.built.as_ref().expect("just built");
+        let Some(kept) = &self.scene else {
+            return Ok(Vec::new());
+        };
+        let wanted = |asset: &Asset| wanted(&assets, asset);
+        let found = inspect(&kept.surface, map, &standing, wanted, &limits);
+        let told = found.into_iter().map(|finding| {
+            let out = PyDict::new(py);
+            out.set_item("asset", finding.asset.as_str())?;
+            out.set_item("kind", finding.fault.as_str())?;
+            let value = Some(finding.value).filter(|value| value.is_finite());
+            out.set_item("value", value)?;
+            out.set_item("limit", finding.limit)?;
+            out.set_item("position", (finding.at.x, finding.at.y, finding.at.z))?;
+            out.set_item("attachment", finding.attachment)?;
+            out.set_item("with", finding.with)?;
+            Ok(out)
+        });
+        told.collect()
     }
 
     /// How an element is drawn: `procedural`, `explicit` — by an asset alone — or

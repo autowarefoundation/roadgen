@@ -131,7 +131,13 @@ pub fn sample(meshes: &[Mesh], spacing: f64) -> Vec<Point3> {
 }
 
 /// A barycentric grid over triangle `abc`, `spacing` apart along its longest edge.
-fn triangle(a: Point3, b: Point3, c: Point3, spacing: f64, mut each: impl FnMut(Point3)) {
+pub(crate) fn triangle(
+    a: Point3,
+    b: Point3,
+    c: Point3,
+    spacing: f64,
+    mut each: impl FnMut(Point3),
+) {
     let longest = a.distance_to(b).max(b.distance_to(c)).max(c.distance_to(a));
     let n = (longest / spacing).ceil().max(1.0) as usize;
     for i in 0..=n {

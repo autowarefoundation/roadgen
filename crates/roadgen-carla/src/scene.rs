@@ -26,17 +26,16 @@ use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
-use roadgen_core::asset::Asset;
-use roadgen_core::geometry::plan::bounds;
+use roadgen_core::asset::{Asset, Placement, Rests};
 use roadgen_core::geometry::Point3;
-use roadgen_core::id::ObjectId;
+use roadgen_core::id::{AssetId, ObjectId};
 use roadgen_core::semantics::{MapObjectKind, SemanticClass};
 use roadgen_core::{Map, ValidatedMap};
 
 use crate::assets::{self, Model};
 use crate::blocks::{Key, Keyed};
 use crate::error::ExportError;
-use crate::integration::{self, Contact, Ground, Join, Joined, Squares};
+use crate::integration::{self, Around, Contact, Ground, Hole, Join, Joined, Squares};
 use crate::mesh::Mesh;
 use crate::tags::Role;
 use crate::terrain::Patchwork;
@@ -136,20 +135,23 @@ pub struct SceneAsset {
     pub contact: Contact,
 }
 
+/// A model's own mesh on the map: the one it was made into for what is there, or it moved.
+pub(crate) fn placed(model: &Mesh, placement: &Placement, draped: Option<&Mesh>) -> Mesh {
+    draped.cloned().unwrap_or_else(|| {
+        let mut mesh = model.clone();
+        for point in &mut mesh.positions {
+            *point = placement.apply(*point);
+        }
+        mesh
+    })
+}
+
 impl SceneAsset {
     /// The model's triangles in the IR's frame, their materials indices into
     /// `model.materials`.
     pub fn mesh(&self) -> Mesh {
-        let mut mesh = match &self.draped {
-            Some(draped) => draped.clone(),
-            None => {
-                let mut mesh = self.model.mesh.clone();
-                for point in &mut mesh.positions {
-                    *point = self.asset.placement.apply(*point);
-                }
-                mesh
-            }
-        };
+        let placement = &self.asset.placement;
+        let mut mesh = placed(&self.model.mesh, placement, self.draped.as_ref());
         assets::claim(&mut mesh, &self.asset);
         mesh
     }
@@ -254,7 +256,8 @@ impl Surface {
         self.ground.get_or_init(|| Ground::new(&self.meshes))
     }
 
-    /// Reads every asset on the map and joins it to the ground. An asset whose file
+    /// Reads every asset on the map and joins it to the ground and to the others, each
+    /// after those it rests on. An asset whose file
     /// cannot be read is an error and not a gap: it may be all that draws its
     /// elements. `measure` finds how far the ones with no attachment are from the
     /// ground too, which needs it to be looked up.
@@ -265,10 +268,13 @@ impl Surface {
         shelf: &mut Shelf,
         measure: bool,
     ) -> Result<Vec<SceneAsset>, ExportError> {
-        let mut out = Vec::with_capacity(map.assets.len());
         // Once for each file, whatever number of assets are of it.
         let mut looked: HashMap<PathBuf, Arc<Model>> = HashMap::new();
-        for asset in map.assets.iter() {
+        let rests = Rests::new(map);
+        let mut around = Around::new(&rests, self.ground());
+        let rested: HashSet<AssetId> = map.assets.iter().flat_map(|a| rests.on(a)).collect();
+        let mut out = HashMap::with_capacity(map.assets.len());
+        for asset in standing_order(map, &rests) {
             let path = assets::path_of(asset, &config.assets);
             let model = match looked.get(&path) {
                 Some(model) => model.clone(),
@@ -276,21 +282,29 @@ impl Surface {
             };
             assets::check(asset, &model, &path)?;
             looked.insert(path, model.clone());
-            let joined = match asset.attachment.is_some() || measure {
-                true => integration::join(asset, &model.mesh, &model.materials, self.ground()),
+            let joined = match !asset.attachments.is_empty() || measure {
+                true => integration::join(asset, &model.mesh, &model.materials, &around),
                 false => Joined::untouched(asset.placement),
             };
             let mut asset = asset.clone();
             asset.placement = joined.placement;
-            out.push(SceneAsset {
+            let entry = SceneAsset {
                 asset,
                 model,
                 draped: joined.draped,
                 join: joined.join,
                 contact: joined.contact,
-            });
+            };
+            if rested.contains(&entry.asset.id) {
+                around.stands(&entry);
+            }
+            out.insert(entry.asset.id.clone(), entry);
         }
-        Ok(out)
+        Ok(map
+            .assets
+            .iter()
+            .filter_map(|asset| out.remove(&asset.id))
+            .collect())
     }
 
     /// The generated meshes that are drawn with those assets standing: without the
@@ -310,7 +324,7 @@ impl Surface {
                 let touched =
                     |id: &String| replaced.contains(id.as_str()) || hybrid.contains(id.as_str());
                 let named = entry.mesh.elements.iter().any(touched);
-                let under: Vec<&Hole> = holes.iter().filter(|hole| hole.over(entry)).collect();
+                let under: Vec<&&Hole> = holes.iter().filter(|hole| hole.over(entry)).collect();
                 if !named && under.is_empty() {
                     return Some(entry.clone());
                 }
@@ -319,7 +333,7 @@ impl Surface {
                     without(&mut mesh, &replaced, &parts);
                 }
                 for hole in under {
-                    integration::cut(&mut mesh, hole.outline, hole.near);
+                    integration::cut(&mut mesh, &hole.outline, hole.near);
                 }
                 if mesh.is_empty() {
                     return None;
@@ -355,45 +369,40 @@ fn without(mesh: &mut Mesh, replaced: &HashSet<&str>, parts: &HashSet<(&str, &st
     });
 }
 
-/// A place the ground is not drawn, because a join is.
-struct Hole<'a> {
-    outline: &'a [[f64; 2]],
-    target: roadgen_core::asset::JoinTarget,
-    /// The height it is at, and how far from it something is another level.
-    near: (f64, f64),
-    low: [f64; 2],
-    high: [f64; 2],
+/// The assets with each after the ones it is joined to, and otherwise as the map has them.
+fn standing_order<'a>(map: &'a ValidatedMap, rests: &Rests) -> Vec<&'a Asset> {
+    let mut out: Vec<&Asset> = Vec::with_capacity(map.assets.len());
+    let mut met: HashSet<&AssetId> = HashSet::new();
+    for asset in map.assets.iter() {
+        // Each with whether those it rests on have been seen to.
+        let mut open = vec![(asset, false)];
+        while let Some((asset, ready)) = open.pop() {
+            if ready {
+                out.push(asset);
+            } else if met.insert(&asset.id) {
+                open.push((asset, true));
+                let on = rests.on(asset);
+                let on = on.iter().filter_map(|id| map.assets.get(id));
+                open.extend(on.map(|other| (other, false)));
+            }
+        }
+    }
+    out
 }
 
-impl Hole<'_> {
+impl Hole {
     fn over(&self, entry: &SceneMesh) -> bool {
-        integration::cuts(self.target, entry.class)
-            && (0..2).all(|axis| {
-                self.low[axis] < entry.bounds[1][axis] && self.high[axis] > entry.bounds[0][axis]
-            })
+        let [west, south, east, north] = self.bounds;
+        let [low, high] = entry.bounds;
+        integration::cuts(&self.target, entry.class)
+            && (west < high[0] && east > low[0])
+            && (south < high[1] && north > low[1])
     }
 }
 
-fn holes(standing: &[SceneAsset]) -> Vec<Hole<'_>> {
-    standing
-        .iter()
-        .filter_map(|entry| {
-            let join = entry.join.as_ref()?;
-            let attachment = entry.asset.attachment.as_ref()?;
-            if join.hole.is_empty() {
-                return None;
-            }
-            let [west, south, east, north] = bounds(&join.hole);
-            let [from, to] = bounds_of(join.mesh.positions.iter().copied());
-            Some(Hole {
-                outline: &join.hole,
-                target: attachment.target,
-                near: ((from[2] + to[2]) / 2.0, (to[2] - from[2]) / 2.0 + 3.0),
-                low: [west, south],
-                high: [east, north],
-            })
-        })
-        .collect()
+fn holes(standing: &[SceneAsset]) -> Vec<&Hole> {
+    let joins = standing.iter().filter_map(|entry| entry.join.as_ref());
+    joins.flat_map(|join| &join.holes).collect()
 }
 
 /// Cuts the holes the assets' joins ask for in meshes that are not the scene's own:
@@ -403,8 +412,8 @@ pub(crate) fn cut_all(map: &ValidatedMap, meshes: &mut [Mesh], standing: &[Scene
     for mesh in meshes {
         let class = class_of(map, mesh);
         for hole in &holes {
-            if integration::cuts(hole.target, class) {
-                integration::cut(mesh, hole.outline, hole.near);
+            if integration::cuts(&hole.target, class) {
+                integration::cut(mesh, &hole.outline, hole.near);
             }
         }
     }
@@ -412,7 +421,7 @@ pub(crate) fn cut_all(map: &ValidatedMap, meshes: &mut [Mesh], standing: &[Scene
 
 /// Every asset on the map, read, stood where it is placed and joined to the ground.
 pub fn models(map: &ValidatedMap, config: &PackageConfig) -> Result<Vec<SceneAsset>, ExportError> {
-    let joined = map.assets.iter().any(|asset| asset.attachment.is_some());
+    let joined = map.assets.iter().any(|asset| !asset.attachments.is_empty());
     let surface = match joined {
         true => Surface::build(map, config, None),
         false => Surface::default(),

@@ -86,6 +86,8 @@ message Asset {
   optional string collision = 9;
   // How it meets the ground; without one it stands where `placement` says.
   optional Attachment attachment = 10;
+  // How it meets what is round it anywhere else, after the first: a gantry's other leg.
+  repeated Attachment further_attachments = 11;
 }
 
 // What is done where an asset meets the ground.
@@ -101,9 +103,20 @@ enum JoinMode {
   JOIN_MODE_BLEND = 4;
   // The asset is bent to the ground under it.
   JOIN_MODE_DRAPE = 5;
+  // What of the asset is under the surface is cut off along it.
+  JOIN_MODE_TRIM = 6;
+  // The asset's open edges near the surface are carried on to it.
+  JOIN_MODE_FILL = 7;
+  // The asset's open edges are joined to the target's open edges near them.
+  JOIN_MODE_STITCH = 8;
+  // A solid is made between the outline here and the one at the anchor it is joined to.
+  JOIN_MODE_TRANSITION = 9;
+  // Nothing is done: the place has a name for others to be joined to.
+  JOIN_MODE_MARK = 10;
 }
 
-// Which of the generated surfaces an asset is joined to.
+// What an asset is joined to. Of several surfaces over one spot it is the nearest in
+// height to the anchor.
 enum JoinTarget {
   JOIN_TARGET_UNSPECIFIED = 0;
   // Whichever is there.
@@ -111,6 +124,15 @@ enum JoinTarget {
   JOIN_TARGET_TERRAIN = 2;
   // Carriageways, pavements, kerbs and gutters.
   JOIN_TARGET_ROAD = 3;
+  JOIN_TARGET_SIDEWALK = 4;
+  JOIN_TARGET_CURB = 5;
+  JOIN_TARGET_BUILDING = 6;
+  // Bridges, tunnels, retaining walls and barriers.
+  JOIN_TARGET_STRUCTURE = 7;
+  // Whatever is generated, but for paint.
+  JOIN_TARGET_ANY = 8;
+  // The one thing `Attachment.target_id` names.
+  JOIN_TARGET_ID = 9;
 }
 
 // How an asset is joined to the ground. It moves nothing the IR states.
@@ -134,7 +156,8 @@ message Attachment {
   // The outline of what touches the ground; the hull of the asset's lowest part when
   // empty.
   repeated Corner outline = 4;
-  // How far past the outline a foundation reaches or an apron runs, metres.
+  // How far past the outline a foundation reaches or an apron runs, and how far an open
+  // edge is carried to fill a gap or to be stitched, metres.
   double width = 5;
   // How far into the ground an extended foot or a foundation goes, metres.
   double depth = 6;
@@ -144,6 +167,14 @@ message Attachment {
   bool cut = 8;
   // What the join is made of; as the asset or the ground is when left out.
   optional Color color = 9;
+  // What the place is called, for another asset to be joined to.
+  optional string name = 10;
+  // With `JOIN_TARGET_ID`: an element, a mesh of the scene, an asset (`asset/x`) or a
+  // named attachment of one (`asset/x#name`).
+  optional string target_id = 11;
+  // Which way what it is joined to is, along the asset's own axes; straight down on the
+  // map when left out.
+  optional Vector3 toward = 12;
 }
 
 enum EvidenceKind {

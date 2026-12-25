@@ -987,6 +987,9 @@ class SceneManager:
                 entry["component"] = held["component"]
             if held["collision"] is not None:
                 entry["asset"]["collision"] = held["collision"]
+            hung = [ground for ground in held["grounds"] if ground.startswith("asset/")]
+            if hung:
+                entry["grounds"] = hung
             if name in self.looks:
                 entry["look"] = self._dressed({"images": {}, "overlays": []}, self.looks[name])
             if own is not None:
