@@ -220,7 +220,7 @@ impl Patchwork {
         let made = kept.renew(&wanted, |index| {
             let block = blocks[index];
             let roads = near(&rings_of, block).into_iter();
-            let roads: Vec<_> = roads.map(|at| (&land.sections[at], &rings[at])).collect();
+            let roads: Vec<_> = roads.map(|at| (&*land.sections[at], &rings[at])).collect();
             let breaks = near(&lines_of, block).into_iter();
             let breaks: Vec<_> = breaks.map(|at| &lines[at]).collect();
             Made {

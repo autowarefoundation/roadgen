@@ -281,9 +281,9 @@ impl Mesh {
         mesh
     }
 
-    /// Adds up everything there is of it.
+    /// Adds up everything there is of it but its name.
     pub(crate) fn read(&self, key: &mut crate::blocks::Keyed) {
-        key.text(&self.name).number(self.role as u64);
+        key.number(self.role as u64);
         key.points(&self.positions).plan(&self.uvs);
         for (index, [a, b, c]) in self.triangles.iter().enumerate() {
             let owner = self.owners[index].map_or(u32::MAX, |at| at as u32);

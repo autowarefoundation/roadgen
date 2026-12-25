@@ -63,20 +63,23 @@
 //! hills here would be inventing a terrain model rather than deriving one.
 //! [`crate::check`] says so rather than leaving it to be discovered in the editor.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 
-use roadgen_core::geometry::{Frame3, Point3, Vector3};
+use roadgen_core::geometry::{Frame3, Point3, SamplingConfig, Vector3};
+use roadgen_core::id::RoadId;
 use roadgen_core::map::{Map, Road};
 use roadgen_core::semantics::{LaneType, MarkingColor, RoadMarking};
 use roadgen_core::surface::Relief;
 use roadgen_core::topology::LateralSide;
 
-use crate::blocks::Wanted;
+use crate::blocks::{each, Key, Keyed, Wanted};
+use crate::depend::{read_by, Graph};
 use crate::facades;
 use crate::materials;
 use crate::mesh::Mesh;
 use crate::tags::{mesh_name, Role};
-use crate::terrain::Patchwork;
+use crate::terrain::{Land, Patchwork, Section};
 
 /// How a road network is turned into a surface. Every distance is in metres.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -152,11 +155,244 @@ impl Default for SurfaceConfig {
 /// renamed by Unreal on import, and a renamed mesh is one the classifier no longer
 /// agrees with this crate about.
 pub fn build(map: &Map, map_name: &str, config: &SurfaceConfig) -> Vec<Mesh> {
-    let (mut meshes, land) = build_with(map, map_name, config, None, &crate::Kept::default());
+    let kept = crate::Kept::default();
+    let (meshes, land) = build_with(map, map_name, config, None, &mut Paving::default(), &kept);
+    let mut meshes: Vec<Mesh> = meshes
+        .into_iter()
+        .map(|drawn| Arc::unwrap_or_clone(drawn).mesh)
+        .collect();
     if let Some((at, land)) = land {
         land.fill(&mut meshes[at]);
     }
     meshes
+}
+
+/// A mesh, and a key of all of it but its name, from when that was first asked for.
+#[derive(Debug, Clone)]
+pub(crate) struct Drawn {
+    pub mesh: Mesh,
+    key: OnceLock<Key>,
+}
+
+impl Drawn {
+    pub fn new(mesh: Mesh) -> Arc<Drawn> {
+        let key = OnceLock::new();
+        Arc::new(Drawn { mesh, key })
+    }
+
+    pub fn key(&self) -> Key {
+        *self.key.get_or_init(|| {
+            let mut key = Keyed::new();
+            self.mesh.read(&mut key);
+            key.done()
+        })
+    }
+}
+
+/// What came of one road.
+#[derive(Debug, Default)]
+struct Paved {
+    /// The middle of its reference line.
+    middle: Option<Point3>,
+    /// Where the junction it runs through was.
+    facing: Option<Point3>,
+    /// All its meshes, those with nothing in them too, since they have numbers.
+    meshes: Vec<Arc<Drawn>>,
+    /// What of it the land meets.
+    sections: Vec<Arc<Section>>,
+}
+
+/// What roads are paved with, but for what is on the map.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Paint {
+    config: SurfaceConfig,
+    spacing: Option<f64>,
+    sampling: SamplingConfig,
+}
+
+/// The roads as they were made last, and what each was made from: of the next map, those are
+/// made that something of that is different for.
+#[derive(Debug, Default)]
+pub(crate) struct Paving {
+    paint: Option<Paint>,
+    /// What the roads were on, or as much of it as they are made from.
+    before: Option<Map>,
+    graph: Graph,
+    roads: HashMap<RoadId, Paved>,
+    made: usize,
+}
+
+impl Paving {
+    /// How many roads there are, and how many were made the last time.
+    pub fn renewed(&self) -> (usize, usize) {
+        (self.roads.len(), self.made)
+    }
+
+    /// Notes what map the roads were made on last. Without it all are made the next time.
+    pub fn on(&mut self, map: Map) {
+        self.before = Some(Map {
+            roads: map.roads,
+            lanes: map.lanes,
+            surface_features: map.surface_features,
+            marking_styles: map.marking_styles,
+            ..Map::new(map.metadata)
+        });
+    }
+
+    /// Has the roads of `map`.
+    fn renew(&mut self, map: &Map, paint: Paint) {
+        let before = self.before.take().filter(|_| self.paint == Some(paint));
+        self.paint = Some(paint);
+        let mut stale: HashSet<RoadId> = match before {
+            Some(before) => self.graph.dependents(&crate::depend::changed(&before, map)),
+            None => self.roads.keys().cloned().collect(),
+        };
+        let graph = &mut self.graph;
+        self.roads.retain(|road, _| {
+            let there = map.roads.contains(road);
+            if !there {
+                graph.gone(road);
+            }
+            there
+        });
+        let new = map.roads.iter().map(|road| &road.id);
+        stale.extend(new.filter(|road| !self.roads.contains_key(road)).cloned());
+        let of = |stale: &HashSet<RoadId>| -> Vec<&Road> {
+            let roads = map.roads.iter();
+            roads.filter(|road| stale.contains(&road.id)).collect()
+        };
+        // Where the junctions are is a matter of all the roads through each.
+        let mut rungs_of: HashMap<&RoadId, Option<Vec<Rung>>> = HashMap::new();
+        let again = of(&stale);
+        for (road, rungs) in again
+            .iter()
+            .zip(each(&again, |road| rungs(map, road, paint.spacing)))
+        {
+            let paved = self.roads.entry(road.id.clone()).or_default();
+            paved.middle = middle_of(rungs.as_deref().unwrap_or(&[]));
+            rungs_of.insert(&road.id, rungs);
+            graph.made(&road.id, read_by(road));
+        }
+        let middles = map
+            .roads
+            .iter()
+            .map(|road| (road, self.roads[&road.id].middle));
+        let centres = junction_centres(middles);
+        let facing = |road: &Road| centres.get(road.junction.as_ref()?).copied();
+        let turned = map
+            .roads
+            .iter()
+            .filter(|road| self.roads[&road.id].facing != facing(road));
+        stale.extend(turned.map(|road| road.id.clone()));
+        let again = of(&stale);
+        let made = each(&again, |road| {
+            let own;
+            let rungs = match rungs_of.get(&road.id) {
+                Some(held) => held,
+                None => {
+                    own = rungs(map, road, paint.spacing);
+                    &own
+                }
+            };
+            pave(
+                map,
+                road,
+                rungs.as_deref().unwrap_or(&[]),
+                facing(road),
+                &paint,
+            )
+        });
+        self.made = again.len();
+        for (road, made) in again.iter().zip(made) {
+            self.roads.insert(road.id.clone(), made);
+        }
+    }
+
+    /// Everything the roads of `map` are drawn with, in their order, each mesh with the
+    /// number it has among all.
+    fn lay(
+        &mut self,
+        map: &Map,
+        map_name: &str,
+        ordinals: &mut Ordinals,
+        land: &mut Land,
+    ) -> Vec<Arc<Drawn>> {
+        let mut out = Vec::new();
+        for road in map.roads.iter() {
+            let Some(paved) = self.roads.get_mut(&road.id) else {
+                continue;
+            };
+            for drawn in &mut paved.meshes {
+                let role = drawn.mesh.role;
+                let name = mesh_name(map_name, role, ordinals.take(role));
+                if drawn.mesh.name != name {
+                    Arc::make_mut(drawn).mesh.name = name;
+                }
+                out.push(drawn.clone());
+            }
+            land.sections(&paved.sections);
+        }
+        out
+    }
+}
+
+fn middle_of(rungs: &[Rung]) -> Option<Point3> {
+    Some(rungs.get(rungs.len() / 2)?.frame.origin)
+}
+
+/// One road: every band, line and flank of it.
+fn pave(map: &Map, road: &Road, rungs: &[Rung], facing: Option<Point3>, paint: &Paint) -> Paved {
+    let (mut meshes, mut sections) = (Vec::new(), Vec::new());
+    // The numbers they have among all the map's are given them later.
+    let mut ordinal = Ordinals::default();
+    // Once per road: every section of it reads the same features.
+    let relief = Relief::of(map, &road.id);
+    for section in 0..road.sections.len() {
+        let Some(layout) = Layout::of(map, road, section, &paint.config)
+            .map(|layout| layout.with_relief(relief.clone()))
+        else {
+            continue;
+        };
+        // Every rung of the section, with its cuts worked out once: every band,
+        // line and flank of the section reads them, and there are a dozen or so
+        // of those per lane.
+        let within: Vec<Cross> = rungs
+            .iter()
+            .filter(|rung| layout.covers(rung.station))
+            .map(|rung| Cross {
+                rung,
+                cuts: layout.cuts(rung.station),
+            })
+            .collect();
+        if within.len() < 2 {
+            continue;
+        }
+        // Finer where the surface departs from its design, for the bands and
+        // the paint on them; the land below meets the section's own rungs.
+        let extra = layout.relief_rungs(map, road, &within);
+        let refined = refine(&within, &extra, &layout);
+        let surface: &[Cross] = refined.as_deref().unwrap_or(&within);
+        let first = meshes.len();
+        layout.surfaces(surface, "", &mut ordinal, &mut meshes);
+        layout.markings(map, surface, "", &mut ordinal, &mut meshes);
+        for mesh in &mut meshes[first..] {
+            mesh.also(&road.id);
+        }
+        // The land meets the road only where the road is on the ground: a
+        // stretch on a bridge has the land under it, one in a tunnel the land
+        // over it, and neither has a verge.
+        for run in at_grade(map, road, &within) {
+            if let Some([left, right]) = layout.flanks(run, facing, "", &mut ordinal, &mut meshes) {
+                sections.push(Arc::new(Section::between(left, right)));
+            }
+        }
+    }
+    Paved {
+        middle: middle_of(rungs),
+        facing,
+        meshes: meshes.into_iter().map(Drawn::new).collect(),
+        sections,
+    }
 }
 
 /// [`build`], with what came of building before. Where the land is in blocks they come by
@@ -168,13 +404,13 @@ pub(crate) fn build_with(
     map_name: &str,
     config: &SurfaceConfig,
     wanted: Option<&Wanted>,
+    paving: &mut Paving,
     kept: &crate::Kept,
-) -> (Vec<Mesh>, Option<(usize, Patchwork)>) {
-    let mut meshes = Vec::new();
+) -> (Vec<Arc<Drawn>>, Option<(usize, Patchwork)>) {
     let mut ordinal = Ordinals::default();
     // The roads first, then the land round them: the land is one surface built
     // out from every road's edge, so it needs every edge before it can start.
-    let mut land = crate::terrain::Land::default();
+    let mut land = Land::default();
     let spacing = ground_spacing(map, config);
     // A land the map states meets its roads already — their edges are breaklines
     // of it — so a road has no verge to slope down to it, and no toe: a line of
@@ -189,65 +425,16 @@ pub(crate) fn build_with(
         },
         ..*config
     };
-    let all_rungs: Vec<Option<Vec<Rung>>> = map
-        .roads
-        .iter()
-        .map(|road| rungs(map, road, spacing))
-        .collect();
-    let centres = junction_centres(map, &all_rungs);
-    for (road, rungs) in map.roads.iter().zip(&all_rungs) {
-        let Some(rungs) = rungs else {
-            continue;
-        };
-        let facing = road
-            .junction
-            .as_ref()
-            .and_then(|junction| centres.get(junction).copied());
-        // Once per road: every section of it reads the same features.
-        let relief = Relief::of(map, &road.id);
-        for section in 0..road.sections.len() {
-            let Some(layout) = Layout::of(map, road, section, &layout_config)
-                .map(|layout| layout.with_relief(relief.clone()))
-            else {
-                continue;
-            };
-            // Every rung of the section, with its cuts worked out once: every band,
-            // line and flank of the section reads them, and there are a dozen or so
-            // of those per lane.
-            let within: Vec<Cross> = rungs
-                .iter()
-                .filter(|rung| layout.covers(rung.station))
-                .map(|rung| Cross {
-                    rung,
-                    cuts: layout.cuts(rung.station),
-                })
-                .collect();
-            if within.len() < 2 {
-                continue;
-            }
-            // Finer where the surface departs from its design, for the bands and
-            // the paint on them; the land below meets the section's own rungs.
-            let extra = layout.relief_rungs(map, road, &within);
-            let refined = refine(&within, &extra, &layout);
-            let surface: &[Cross] = refined.as_deref().unwrap_or(&within);
-            let first = meshes.len();
-            layout.surfaces(surface, map_name, &mut ordinal, &mut meshes);
-            layout.markings(map, surface, map_name, config, &mut ordinal, &mut meshes);
-            for mesh in &mut meshes[first..] {
-                mesh.also(&road.id);
-            }
-            // The land meets the road only where the road is on the ground: a
-            // stretch on a bridge has the land under it, one in a tunnel the land
-            // over it, and neither has a verge.
-            for run in at_grade(map, road, &within) {
-                if let Some([left, right]) =
-                    layout.flanks(run, facing, map_name, &mut ordinal, &mut meshes)
-                {
-                    land.section(left, right);
-                }
-            }
-        }
-    }
+    paving.renew(
+        map,
+        Paint {
+            config: layout_config,
+            spacing,
+            sampling: map.metadata.sampling,
+        },
+    );
+    let mut out = paving.lay(map, map_name, &mut ordinal, &mut land);
+    let mut meshes = Vec::new();
     crate::crosswalks::paint(map, map_name, config, &mut ordinal, &mut meshes);
     // The land the map states, where it states one; otherwise the flattest land
     // under the roads, which is all a road network says about it.
@@ -257,7 +444,8 @@ pub(crate) fn build_with(
             config.verge_width.min(crate::ground::STATED_VERGE),
         ),
         None => (
-            crate::ground::Field::under(map, &meshes, config).map(crate::ground::Ground::Field),
+            crate::ground::Field::under(map, out.iter().map(|drawn| &drawn.mesh), config)
+                .map(crate::ground::Ground::Field),
             config.verge_width,
         ),
     };
@@ -270,8 +458,9 @@ pub(crate) fn build_with(
         Some(_) => Some(crate::terrain::named(map_name, &mut ordinal)),
         None => land.mesh(ground.as_ref(), verge, map_name, &mut ordinal),
     };
-    meshes.retain(|mesh| !mesh.is_empty());
-    let at = meshes.len();
+    out.retain(|drawn| !drawn.mesh.is_empty());
+    meshes.retain(|mesh: &Mesh| !mesh.is_empty());
+    let at = out.len() + meshes.len();
     if let Some(mut terrain) = whole {
         // One mesh over every surface the map states, so it is the first's only
         // where there is no other.
@@ -293,10 +482,11 @@ pub(crate) fn build_with(
         &mut ordinal,
     ));
     meshes.extend(crate::barriers::berms(map, map_name, &mut ordinal));
+    out.extend(meshes.into_iter().map(Drawn::new));
     let mut index = 0..;
     let its_own = |index| in_blocks.as_ref().is_some_and(|&(at, _)| Some(at) == index);
-    meshes.retain(|mesh| its_own(index.next()) || !mesh.is_empty());
-    (meshes, in_blocks)
+    out.retain(|drawn| its_own(index.next()) || !drawn.mesh.is_empty());
+    (out, in_blocks)
 }
 
 /// The runs of `within` that are on the ground, each with at least two rungs: the
@@ -335,16 +525,14 @@ fn at_grade<'c, 'r>(map: &Map, road: &Road, within: &'c [Cross<'r>]) -> Vec<&'c 
 ///
 /// A road through a junction has other roads, not land, on the side that faces the
 /// junction, and this is what a verge is checked against to find that side.
-fn junction_centres(
-    map: &Map,
-    all_rungs: &[Option<Vec<Rung>>],
+fn junction_centres<'m>(
+    middles: impl Iterator<Item = (&'m Road, Option<Point3>)>,
 ) -> HashMap<roadgen_core::id::JunctionId, Point3> {
     let mut sums: HashMap<roadgen_core::id::JunctionId, (Vector3, f64)> = HashMap::new();
-    for (road, rungs) in map.roads.iter().zip(all_rungs) {
-        let (Some(junction), Some(rungs)) = (&road.junction, rungs) else {
+    for (road, middle) in middles {
+        let (Some(junction), Some(middle)) = (&road.junction, middle) else {
             continue;
         };
-        let middle = rungs[rungs.len() / 2].frame.origin;
         let (sum, count) = sums.entry(junction.clone()).or_insert((Vector3::ZERO, 0.0));
         *sum = *sum + middle.to_vector();
         *count += 1.0;
@@ -378,6 +566,7 @@ impl Ordinals {
 }
 
 /// One station of a road, with its banked frame.
+#[derive(Debug)]
 struct Rung {
     station: f64,
     frame: Frame3,
@@ -1153,7 +1342,6 @@ impl<'a> Layout<'a> {
         map: &Map,
         rungs: &[Cross],
         map_name: &str,
-        config: &SurfaceConfig,
         ordinals: &mut Ordinals,
         out: &mut Vec<Mesh>,
     ) {
@@ -1180,7 +1368,7 @@ impl<'a> Layout<'a> {
                     let lane = self.lanes[cut.checked_sub(1)?];
                     map.marking_style(&lane.id, LateralSide::Right)
                 });
-            let mut config = *config;
+            let mut config = self.config;
             let mut aside = 0.0;
             let mut phase = None;
             if let Some(style) = style {

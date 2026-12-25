@@ -78,6 +78,7 @@ pub mod barriers;
 mod blocks;
 pub mod brief;
 pub mod crosswalks;
+mod depend;
 pub mod dressing;
 pub mod environment;
 pub mod error;

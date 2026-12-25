@@ -181,8 +181,18 @@ move. What is in a block is worked out from the roads, breaklines, measured poin
 heights that come to it, and the block is kept under a digest of those: an edit makes again
 the blocks whose digest is another, however far from it they are, and takes the others as
 they were. The land as the IR states it, its validation, the land as it is drawn and the
-tiles it is cut into are all kept so, and every road's and object's mesh by what it is made
-from. Where two blocks meet both have the same nodes, worked out from the same lines. The
+tiles it is cut into are all kept so.
+
+The roads go by a graph of what each was made from: itself, its lanes and how their lines are
+painted, what is worn into it, and for a movement through a junction the roads at its ends,
+which say whether it is on a bridge. What is not in the IR as it was is looked up in the
+graph, and the roads that depend on it are made again and no others; so are those
+through a junction whose middle has moved, since they are turned to or from it. An edit thus
+reaches as far as what depends on it does, and not a number of tiles. Whatever else is drawn
+is kept by a digest of what it was made from, and a `SceneManager` is told of the meshes that
+are different and of no others (`m.meshes_since`).
+
+Where two blocks meet both have the same nodes, worked out from the same lines. The
 map after any number of edits is, to the last bit, the map that is told the same from the
 start: `tests/python/test_incremental.py` says so of every kind of edit.
 
@@ -445,13 +455,15 @@ What an edit makes again does not grow with the map, and what goes to Blender do
 | blocks of the IR's land made, of all | 8 of 100 | 7 of 324 | 8 of 2209 |
 | blocks of the drawn land | 10 of 100 | 8 of 324 | 8 of 2209 |
 | tiles of the land looked at, its light being shared with those beside it | 52 of 121 | 50 of 441 | 48 of 3136 |
+| roads made, movements through junctions among them | 19 of 60 | 13 of 516 | 13 of 5640 |
 | meshes of roads and objects | 16 of 205 | 15 of 1621 | 14 of 17161 |
 | bytes of mesh that are new | 405 kB | 385 kB | 403 kB |
-| to find what is different | 75 ms | 199 ms | 1370 ms |
+| to find what is different, without Blender | 88 ms | 114 ms | 1010 ms |
 
-The last line does grow, by about 8 ms a kilometre of road: every element is still built from
-what the map was told, and has its digest compared. That is what there is left to do again
-whatever was edited.
+The last line does grow, by about 6 ms a kilometre of road: every element of the IR is still
+built from what the map was told, validated and compared with what it was. That is what there
+is left to do again whatever was edited. Before the roads went by a graph it was 70, 149 and
+1330 ms on the same machine: on a small map there is nothing to gain by it.
 
 `python examples/benchmark_scene.py --blocks 2 6 --assets 1000 --render` measures it, each part of
 an edit by itself, a hundred edits in a row, tiles that come and go with a camera, and a checkpoint;
@@ -828,8 +840,10 @@ give points, pictures and poses.
 - An edit makes only the land it reaches again if the ground is fixed and there is no pit, heap,
   river, corridor, bridge or tunnel on the map; the whole of it otherwise. Every element of
   the IR is built again after any edit but an asset's.
-- `manager.dependencies()` is to be asked. What is made again is decided by the digests of
-  what each thing is made from, and not by that graph.
+- `manager.dependencies()` is to be asked beforehand, and has more in it than an edit makes
+  again. What is made again goes by the graph the generator keeps of the roads, and for the
+  rest by the digests of what each thing is made from. Crossings, lights, signs, water,
+  structures and barriers are all made at every edit and then compared.
 - `inspect_joins` finds two assets in one another by lines straight up, forty each way over
   where their boxes meet: a part thinner than there is between those can be missed, and a
   model that is open, whose surface closes nothing in, stands in nothing. `floating`, `gap` and `penetration` are of the ground: of what is joined sideways or to

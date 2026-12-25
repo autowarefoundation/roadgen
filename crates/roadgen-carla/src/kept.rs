@@ -8,6 +8,7 @@ use roadgen_core::terrain::TinError;
 use crate::blocks::{Bare, Held, Place};
 use crate::environment::tin::Triangulated;
 use crate::scene::SceneMesh;
+use crate::surfaces::Paving;
 use crate::terrain::Made;
 
 /// What came of generating a map, for the next time one is: whatever would come out the
@@ -15,6 +16,7 @@ use crate::terrain::Made;
 /// it takes, whatever maps it was used for before.
 #[derive(Debug, Default)]
 pub struct Kept {
+    pub(crate) paving: Mutex<Paving>,
     pub(crate) bare: Held<Place, Bare>,
     pub(crate) tin: Held<Place, Result<Triangulated, TinError>>,
     pub(crate) pieces: Held<Place, Made>,
@@ -46,7 +48,9 @@ impl Kept {
     /// them were worked out the last time.
     pub fn renewed(&self) -> Vec<(&'static str, usize, usize)> {
         let of = |name, (parts, made)| (name, parts, made);
+        let paving = self.paving.lock().expect("no thread panicked with it");
         vec![
+            of("roads", paving.renewed()),
             of("country", self.bare.renewed()),
             of("land", self.tin.renewed()),
             of("land mesh", self.pieces.renewed()),

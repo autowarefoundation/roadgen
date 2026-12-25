@@ -35,6 +35,7 @@ mod patchwork;
 
 use roadgen_core::geometry::{Grid, Point3};
 use spade::{ConstrainedDelaunayTriangulation, HasPosition, Point2, Triangulation};
+use std::sync::Arc;
 
 use crate::ground::Ground;
 use crate::materials;
@@ -58,7 +59,8 @@ pub struct Flank {
 }
 
 /// One road section as the land sees it: its outline and the toes beside it.
-struct Section {
+#[derive(Debug)]
+pub(crate) struct Section {
     /// The outline, closed: the left rail, then the right rail back. Every edge
     /// of it is a constraint the land's triangles do not cross.
     ring: Vec<Point3>,
@@ -68,29 +70,8 @@ struct Section {
     footprint: Polygon,
 }
 
-/// What the land is built round: every road section's outline, every tunnel's
-/// bore, which it stays over and whose mouths it leaves open, and every bridge's
-/// deck, which it stays under.
-#[derive(Default)]
-pub struct Land {
-    sections: Vec<Section>,
-    bores: Vec<Bore>,
-    decks: Vec<Deck>,
-}
-
-impl Land {
-    /// Adds the tunnels' bores.
-    pub fn bores(&mut self, bores: Vec<Bore>) {
-        self.bores.extend(bores);
-    }
-
-    /// Adds the bridges' decks.
-    pub fn decks(&mut self, decks: Vec<Deck>) {
-        self.decks.extend(decks);
-    }
-
-    /// Adds one road section from its left and right flanks.
-    pub fn section(&mut self, left: Flank, right: Flank) {
+impl Section {
+    pub(crate) fn between(left: Flank, right: Flank) -> Section {
         let ring: Vec<Point3> = left
             .rail
             .iter()
@@ -113,11 +94,43 @@ impl Land {
             )
             .collect();
         let footprint = Polygon::new(ring.iter().map(|point| [point.x, point.y]).collect());
-        self.sections.push(Section {
+        Section {
             ring,
             toes,
             footprint,
-        });
+        }
+    }
+}
+
+/// What the land is built round: every road section's outline, every tunnel's
+/// bore, which it stays over and whose mouths it leaves open, and every bridge's
+/// deck, which it stays under.
+#[derive(Default)]
+pub struct Land {
+    sections: Vec<Arc<Section>>,
+    bores: Vec<Bore>,
+    decks: Vec<Deck>,
+}
+
+impl Land {
+    /// Adds the tunnels' bores.
+    pub fn bores(&mut self, bores: Vec<Bore>) {
+        self.bores.extend(bores);
+    }
+
+    /// Adds the bridges' decks.
+    pub fn decks(&mut self, decks: Vec<Deck>) {
+        self.decks.extend(decks);
+    }
+
+    /// Adds one road section from its left and right flanks.
+    pub fn section(&mut self, left: Flank, right: Flank) {
+        self.sections.push(Arc::new(Section::between(left, right)));
+    }
+
+    /// Adds road sections that were made before.
+    pub(crate) fn sections(&mut self, sections: &[Arc<Section>]) {
+        self.sections.extend(sections.iter().cloned());
     }
 
     /// The land as one mesh, tagged as terrain, with the ground's height `verge`
@@ -194,7 +207,7 @@ impl Land {
             .chain(mouths.iter())
             .collect();
         let roads = Index::new(&footprints);
-        let sections: Vec<&Section> = self.sections.iter().collect();
+        let sections: Vec<&Section> = self.sections.iter().map(|held| &**held).collect();
         let edges = Edges::new(&sections, verge.max(0.0));
         let clear = |p: &Point3| !roads.contains(p.x, p.y) && !edges.within(p, None);
 
@@ -640,6 +653,7 @@ impl HasPosition for Vertex {
 }
 
 /// A closed outline in plan, with the box round it.
+#[derive(Debug)]
 struct Polygon {
     points: Vec<[f64; 2]>,
     min: [f64; 2],
@@ -828,7 +842,10 @@ mod tests {
         // The toes stand a hair under the verge from the rail, as they do from the
         // chords of a bend.
         land.section(flank(rail(4.0), rail(11.9)), flank(rail(-4.0), Vec::new()));
-        let edges = Edges::new(&land.sections.iter().collect::<Vec<_>>(), 8.0);
+        let edges = Edges::new(
+            &land.sections.iter().map(|held| &**held).collect::<Vec<_>>(),
+            8.0,
+        );
         assert!(edges.within(&Point3::new(50.0, 11.9, 0.0), None));
         assert!(!edges.within(&Point3::new(50.0, 12.1, 0.0), None));
         assert!(

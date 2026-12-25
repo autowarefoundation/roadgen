@@ -38,6 +38,7 @@ use crate::error::ExportError;
 use crate::integration::{self, Around, Contact, Ground, Hole, Join, Joined, Squares};
 use crate::mesh::Mesh;
 use crate::parts::{parts_written, written, Written};
+use crate::surfaces::Drawn;
 use crate::tags::Role;
 use crate::terrain::Patchwork;
 use crate::{furniture, surfaces, Kept, PackageConfig};
@@ -306,9 +307,13 @@ impl Surface {
         let mut bare = map.as_map().clone();
         bare.assets.clear();
         let map = &bare;
-        let (mut meshes, land) = kept.time("surfaces", || {
-            surfaces::build_with(map, &config.map, &config.surfaces, wanted, kept)
+        let mut paving =
+            std::mem::take(&mut *kept.paving.lock().expect("no thread panicked with it"));
+        let (mut out, land) = kept.time("surfaces", || {
+            let config = (&config.map, &config.surfaces);
+            surfaces::build_with(map, config.0, config.1, wanted, &mut paving, kept)
         });
+        let mut meshes = Vec::new();
         if config.buildings != crate::BuildingPlacement::Omitted {
             let mut ordinals = surfaces::Ordinals::default();
             meshes.extend(surfaces::buildings(map, &config.map, &mut ordinals));
@@ -321,7 +326,10 @@ impl Surface {
                 }
             }
         }
-        let meshes = kept.time("scene", || entries(map, meshes, land, tile, wanted, kept));
+        out.extend(meshes.into_iter().map(Drawn::new));
+        let meshes = kept.time("scene", || entries(map, out, land, tile, wanted, kept));
+        paving.on(bare);
+        *kept.paving.lock().expect("no thread panicked with it") = paving;
         Surface {
             meshes,
             within: wanted.map(|wanted| wanted.boxes.clone()),
@@ -649,18 +657,18 @@ fn tiles(mesh: &Mesh, size: f64, near: Option<&Wanted>, settle: bool) -> Vec<([i
 /// Those meshes as entries of the scene, each by what it is and draws, and cut into tiles.
 fn entries(
     map: &Map,
-    meshes: Vec<Mesh>,
+    meshes: Vec<Arc<Drawn>>,
     land: Option<(usize, Patchwork)>,
     tile: Option<f64>,
     near: Option<&Wanted>,
     kept: &Kept,
 ) -> Vec<Arc<SceneMesh>> {
     let mut taken: HashMap<String, usize> = HashMap::new();
-    let named: Vec<(Mesh, SemanticClass, String)> = meshes
+    let named: Vec<(Arc<Drawn>, SemanticClass, String)> = meshes
         .into_iter()
-        .map(|mesh| {
-            let class = class_of(map, &mesh);
-            let base = match mesh.elements.first() {
+        .map(|drawn| {
+            let class = class_of(map, &drawn.mesh);
+            let base = match drawn.mesh.elements.first() {
                 Some(element) => format!("{}/{element}", class.as_str()),
                 None => class.as_str().to_owned(),
             };
@@ -670,7 +678,7 @@ fn entries(
                 1 => base,
                 _ => format!("{base}#{count}"),
             };
-            (mesh, class, id)
+            (drawn, class, id)
         })
         .collect();
     let in_blocks = |index: usize| {
@@ -679,10 +687,11 @@ fn entries(
     };
     let every: Vec<usize> = (0..named.len()).collect();
     let wanted: Vec<(String, Key)> = crate::blocks::each(&every, |&index| {
-        let (mesh, class, id) = &named[index];
+        let (drawn, class, id) = &named[index];
+        let mesh = &drawn.mesh;
         let mut key = Keyed::new();
         key.value(tile.unwrap_or(0.0)).text(class.as_str());
-        mesh.read(&mut key);
+        key.text(&mesh.name).key(drawn.key());
         if let Some(near) = near {
             key.text("near");
             near.read(plan_of(bounds_of(mesh.positions.iter().copied())), &mut key);
@@ -693,7 +702,8 @@ fn entries(
         (id.clone(), key.done())
     });
     let made = kept.meshes.renew(&wanted, |index| {
-        let (mesh, class, id) = &named[index];
+        let (drawn, class, id) = &named[index];
+        let mesh = &drawn.mesh;
         let Some(size) = tile else {
             let mut mesh = mesh.clone();
             if let Some(land) = in_blocks(index) {
@@ -712,10 +722,10 @@ fn entries(
             .collect()
     });
     let mut out = Vec::new();
-    for (index, ((mesh, _, id), made)) in named.iter().zip(made).enumerate() {
+    for (index, ((drawn, _, id), made)) in named.iter().zip(made).enumerate() {
         match (in_blocks(index), tile) {
             (Some(land), Some(size)) => {
-                out.extend(land.tiles(mesh, id, size, &kept.squares));
+                out.extend(land.tiles(&drawn.mesh, id, size, &kept.squares));
             }
             _ => out.extend(made.iter().cloned()),
         }
