@@ -70,6 +70,80 @@ def test_edits_one_after_another_come_to_what_the_map_is_from_the_start(town):
         assert digests(town) == digests(fresh), name
 
 
+def told(road_map):
+    """All that is said of the generated meshes, in their order."""
+    meshes = road_map.meshes(tile_size=100.0)
+    return [(mesh.id, mesh.name, mesh.digest, mesh.elements) for mesh in meshes]
+
+
+def rut(road_map, name, station):
+    return road_map.add_surface_feature("road/" + name, "ruts", station, 20.0, width=1.8)
+
+
+# With each how many roads are made again of it. Of the fourteen there are, nine are the
+# crossing's: a movement each way between a street from the south or the west and one to the
+# north or the east, and the pavement round the one corner that has one on both its sides.
+REACHES = {
+    "nothing of the roads": (lambda m: m.add_stop_line(m.road("road/far").lane(0)) and None, 0),
+    "a lane of a road by itself": (lambda m: m.update_lane("lane/far/0", width=3.9), 1),
+    "how a line is painted": (lambda m: m.set_marking_style("lane/far/0", "left", width=0.3), 1),
+    "how it is painted again": (lambda m: m.set_marking_style("lane/far/0", "left", width=0.2), 1),
+    "a rut": (lambda m: rut(m, "far", 30.0) and None, 1),
+    "a rut over it": (lambda m: rut(m, "far", 40.0) and None, 1),
+    "a rut less": (lambda m: m.remove_surface_feature(m.surface_features()[0][0]), 1),
+    # Which moves the middle of the crossing, that all in it are turned to or from.
+    "the end of a street": (
+        lambda m: m.update_road("road/west", start=(-300, 0, 0), end=(-20, 3, 1)),
+        1 + 9,
+    ),
+    "no land for a bridge to be in the way of": (lambda m: m.generate_land(enabled=False), None),
+    # A movement is on a bridge once the streets at both its ends are, and not before.
+    "one end on a bridge": (
+        lambda m: m.add_bridge([("road/west", 200.0, m.reference_line("road/west")[-1][0])]),
+        1 + 4,
+    ),
+    "both ends on one": (lambda m: m.add_bridge([("road/east", 0.0, 60.0)]), 1 + 5),
+    "a street less": (lambda m: m.remove_road("road/north"), 9 - 4),
+    "one that comes first less": (lambda m: m.remove_road("road/west"), None),
+    "how it is all built": (lambda m: m.set_surface(kerb_height=0.2), None),
+}
+
+
+def test_a_road_is_made_again_when_what_it_is_made_from_is_different(town):
+    manager = SceneManager(town, tile_size=100.0)
+    manager.update()
+    for name, (edit, reach) in REACHES.items():
+        edit(town)
+        state = manager.update().state
+        kept = town.timings()["kept"]["roads"]
+        fresh = roadgen.read_construction(town.construction())
+        fresh.set_surface(**town.surface())
+        fresh.asset_root = town.asset_root
+        assert told(town) == told(fresh), name
+        whole = SceneManager(fresh, tile_size=100.0).whole()
+        assert state.objects == whole.objects, name
+        assert list(state.objects) == list(whole.objects), name
+        assert state.document == whole.document and state.revision == whole.revision, name
+        if reach is not None:
+            assert kept["made"] == reach, (name, kept)
+
+
+def test_only_what_is_different_is_told_of_since_the_last_time(town):
+    seen, names, meshes = town.meshes_since(None, tile_size=100.0)
+    assert names == [mesh.id for mesh in meshes]
+    before = {mesh.id: mesh.digest for mesh in meshes}
+    again, same, none = town.meshes_since(seen, tile_size=100.0)
+    assert same == names and none == []
+    town.update_lane("lane/far/0", width=4.0)
+    _, names, meshes = town.meshes_since(again, tile_size=100.0)
+    after = digests(town)
+    assert names == list(after)
+    assert {mesh.id for mesh in meshes} == {n for n in after if after[n] != before.get(n)}
+    # As they were for one that was told before that, and none for a map without them.
+    region = (-5000.0, -5000.0, -4000.0, -4000.0)
+    assert town.meshes_since(seen, tile_size=100.0, region=region)[1:] == ([], [])
+
+
 @pytest.mark.parametrize("name", ["a road higher", "a lane wider"])
 def test_an_edit_of_a_road_makes_the_land_beside_it_and_no_other(town, name):
     before = digests(town)

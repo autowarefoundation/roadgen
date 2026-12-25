@@ -423,6 +423,16 @@ class Map:
         `classes` and touching `region`, `(west, south, east, north)`; cut into tiles;
         with the assets' own. Kept until the map is edited. With tiles and a region, on
         fixed ground, no land is generated that is not there."""
+    def meshes_since(
+        self,
+        seen: Optional[Seen],
+        buildings: Optional[str] = None,
+        furniture: Optional[bool] = None,
+        region: Optional[tuple[float, float, float, float]] = None,
+        tile_size: Optional[float] = None,
+    ) -> tuple[Seen, list[str], list[Mesh]]:
+        """The IDs of the meshes there are, and those meshes that are not among the `seen`
+        of another time as they are now; and what to give the next time."""
     surface_revision: int
     revision: int
     editable: bool
@@ -908,6 +918,9 @@ class Attachment:
         toward: Optional[Point] = None,
     ) -> None: ...
     def to_dict(self) -> dict[str, Any]: ...
+
+class Seen:
+    """What `Map.meshes_since` told of."""
 
 class Mesh:
     """One mesh of the map's scene, in the map's frame: metres, right-handed, x east,

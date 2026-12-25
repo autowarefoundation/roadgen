@@ -4013,6 +4013,7 @@ fn _roadgen(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyAlignment>()?;
     module.add_class::<trace::PyTrace>()?;
     module.add_class::<scene::PyMesh>()?;
+    module.add_class::<scene::PySeen>()?;
     module.add_class::<assets::PyAttachment>()?;
     module.add_function(wrap_pyfunction!(scene::mesh_materials, module)?)?;
     module.add_function(wrap_pyfunction!(scene::measure, module)?)?;

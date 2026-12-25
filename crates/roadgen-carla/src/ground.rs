@@ -86,7 +86,11 @@ impl Field {
     /// Lays the field out under `surface` — the roads built so far — reaching
     /// `config.ground_extent` past them and past every building. `None` when there
     /// is nothing to lay it under or the configuration asks for none.
-    pub fn under(map: &Map, surface: &[Mesh], config: &SurfaceConfig) -> Option<Field> {
+    pub fn under<'m>(
+        map: &Map,
+        surface: impl IntoIterator<Item = &'m Mesh>,
+        config: &SurfaceConfig,
+    ) -> Option<Field> {
         if config.ground_extent <= 0.0 || config.ground_cell <= 0.0 {
             return None;
         }
@@ -94,7 +98,7 @@ impl Field {
         // stand above the road beside them and are left out, or the ground under
         // a pavement would come up through the road.
         let samples: Vec<Point3> = surface
-            .iter()
+            .into_iter()
             .filter(|mesh| matches!(mesh.role, Role::Road | Role::Gutter))
             .flat_map(|mesh| mesh.positions.iter().copied())
             .collect();

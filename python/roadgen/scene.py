@@ -405,7 +405,10 @@ class Numbers:
         """Gives a number to all in a `SceneState` that has none yet."""
         if state is self._given:
             return
+        seen = {} if self._given is None else self._given.objects
         for name, entry in state.objects.items():
+            if seen.get(name) is entry:
+                continue
             held = self.objects.get(name)
             number = len(self.objects) + 1 if held is None else held["number"]
             if held is None or held["elements"] != entry["elements"]:
@@ -430,6 +433,7 @@ class Numbers:
         self.elements.update(told["elements"])
         self.materials.update(told.get("materials", {}))
         self.assets.update(told.get("assets", {}))
+        self._given = None
 
     def to_dict(self, names=None):
         """The table, or what of it is of the objects `names`."""
@@ -738,8 +742,8 @@ class SceneManager:
         self.cache = cache
         self._files = {}
         self._joined = {}
-        # What the generated meshes were given, for the ones that are as they were.
-        self._given = (None, {})
+        # What the generated meshes were given and by what, and which those were.
+        self._given = (None, None, {})
         # What the last look was at, what was seen, and the files that were read for it.
         self._seen = (None, None)
         self._read = {}
@@ -992,7 +996,7 @@ class SceneManager:
         evidence = {name: dict(held) for name, held in road_map.evidence().items()}
         known = mesh_materials()
         base = {}
-        objects, materials, meshes = {}, {}, {}
+        materials = {}
         looked = self._sorted_looks()
         overlays = [self._overlay(name, held) for name, held in self.overlays.items()]
 
@@ -1012,34 +1016,30 @@ class SceneManager:
                 materials[key] = look
             return key
 
-        generated = road_map.meshes(
+        worn = {
+            target: self._dressed({"images": {}, "overlays": []}, change)
+            for target, change in self.looks.items()
+        }
+        told = _digest([worn, overlays, evidence, self.textures, self._textures()])
+        by, seen, before = self._given
+        if by != told:
+            seen, before = None, {}
+        # Only the meshes that are not what they were are looked at.
+        seen, names, different = road_map.meshes_since(
+            seen,
             buildings=self.buildings,
             furniture=self.furniture,
             region=self.region,
             tile_size=self.tile_size,
         )
-        worn = {
-            target: self._dressed({"images": {}, "overlays": []}, change)
-            for target, change in self.looks.items()
-        }
-        told = _digest([worn, overlays, evidence, self._textures()])
-        before = self._given[1] if self._given[0] == told else {}
-        self._given = (told, {})
-        for mesh in generated:
-            held = before.get(mesh.id)
-            if held is not None and held[0]["mesh"] == mesh.digest:
-                entry, worn = held
-                objects[mesh.id] = entry
-                meshes[entry["mesh"]] = mesh
-                materials.update(worn)
-                self._given[1][mesh.id] = held
-                continue
+        given = {}
+        for mesh in different:
             kind, elements = mesh.semantic_class, mesh.elements
             laid = [held for held in overlays if _under(held, kind, elements, mesh.bounds)]
             slots = mesh.materials
             whole = [kind] if kind in looked["class"] else []
             entry = {
-                "name": mesh.name,
+                "name": mesh.id,
                 "class": kind,
                 "class_id": classes[kind],
                 "generation": "procedural",
@@ -1067,10 +1067,17 @@ class SceneManager:
             # Of the one thing it is, if it is one.
             if len(elements) == 1 and elements[0] in evidence:
                 entry["evidence"] = evidence[elements[0]]
-            objects[mesh.id] = entry
-            meshes[mesh.digest] = mesh
+            was = None if last is None else last.objects.get(mesh.id)
             worn = {*entry["materials"], *(key for keys in own.values() for key in keys)}
-            self._given[1][mesh.id] = entry, {key: materials[key] for key in worn}
+            worn = {key: materials[key] for key in worn}
+            given[mesh.id] = was if was == entry else entry, worn, mesh
+        # In the map's order, whichever of them were there before.
+        given = {name: given[name] if name in given else before[name] for name in names}
+        self._given = told, seen, given
+        objects = {name: entry for name, (entry, _, _) in given.items()}
+        meshes = {entry["mesh"]: mesh for entry, _, mesh in given.values()}
+        for _, worn, _ in given.values():
+            materials.update(worn)
         self._assets(objects, materials, meshes, classes, evidence)
         latitude, longitude, altitude = road_map.origin
         document = {
@@ -1088,8 +1095,9 @@ class SceneManager:
         }
         if last is not None:
             # An asset that is as it was is the entry it had, whose digest is known.
-            for name, was in last.objects.items():
-                if name in objects and objects[name] is not was and objects[name] == was:
+            for name in list(objects)[len(given) :]:
+                was = last.objects.get(name)
+                if objects[name] == was:
                     objects[name] = was
         return SceneState(document, meshes, last)
 

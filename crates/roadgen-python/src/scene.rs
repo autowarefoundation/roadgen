@@ -6,6 +6,7 @@
 //! `numpy.frombuffer` and Blender's `foreach_set` take without a copy per number and
 //! which need nothing of Python but itself.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use pyo3::exceptions::PyValueError;
@@ -369,7 +370,43 @@ pub(crate) struct KeptScene {
     pub(crate) surface: Surface,
 }
 
+/// What `Map.meshes_since` told of.
+#[pyclass(name = "Seen", module = "roadgen", frozen, skip_from_py_object)]
+pub struct PySeen(Vec<Arc<SceneMesh>>);
+
+/// Where the buildings are put, whether there is furniture, and what of it all is wanted,
+/// in tiles of what size.
+type Asked<'a> = (Option<&'a str>, Option<bool>, Option<Box4>, Option<f64>);
+
 impl PyMap {
+    /// What is generated, as it is drawn with the assets there are, and those if they are
+    /// asked for or it takes them to tell.
+    fn drawn(
+        &mut self,
+        py: Python<'_>,
+        name: Option<&str>,
+        (buildings, furniture, region, tile): Asked,
+        assets: bool,
+    ) -> PyResult<(Vec<Arc<SceneMesh>>, Vec<SceneAsset>)> {
+        if tile.is_some_and(|size| !(size.is_finite() && size >= 1.0)) {
+            return Err(PyValueError::new_err("a tile is a metre across at least"));
+        }
+        let config = self.carla_config(name, None, buildings, None, None, None, None, furniture)?;
+        let reaches = self.ensure_surface(py, &config, tile, region);
+        let map = self.built.as_ref().expect("just built");
+        let surface = &self.scene.as_ref().expect("just generated").surface;
+        // Nothing of a model shows in what is generated but where the ground is cut for
+        // it, so a map with none that has it cut is drawn without reading any.
+        let cut = |asset: &roadgen_core::Asset| asset.attachments.iter().any(|held| held.cut);
+        let standing = match assets || map.assets.iter().any(cut) {
+            true => surface
+                .stand(map, &config, &mut self.shelf, false, &reaches)
+                .map_err(value_error)?,
+            false => Vec::new(),
+        };
+        Ok((surface.drawn(map, &standing), standing))
+    }
+
     /// Generates the scene's surface, unless the one that is kept is it. With a `region`,
     /// what of it touches that and what the assets there need, where it is cut into tiles:
     /// the ground is otherwise one mesh, and in the region or not. Has what the assets reach
@@ -522,9 +559,6 @@ impl PyMap {
         tile_size: Option<f64>,
         assets: bool,
     ) -> PyResult<Vec<PyMesh>> {
-        if tile_size.is_some_and(|size| !(size.is_finite() && size >= 1.0)) {
-            return Err(PyValueError::new_err("a tile is a metre across at least"));
-        }
         let classes = classes
             .into_iter()
             .flatten()
@@ -533,24 +567,9 @@ impl PyMap {
                     .ok_or_else(|| PyValueError::new_err(format!("{class:?} is no semantic class")))
             })
             .collect::<PyResult<Vec<_>>>()?;
-        let config = self.carla_config(name, None, buildings, None, None, None, None, furniture)?;
-        let reaches = self.ensure_surface(py, &config, tile_size, region);
-        let map = self.built.as_ref().expect("just built");
-        let surface = &self.scene.as_ref().expect("just generated").surface;
-        // Nothing of a model shows in what is generated but where the ground is cut for
-        // it, so a map with none that has it cut is drawn without reading any.
-        let cut = |asset: &roadgen_core::Asset| asset.attachments.iter().any(|held| held.cut);
-        let standing = match assets || map.assets.iter().any(cut) {
-            true => surface
-                .stand(map, &config, &mut self.shelf, false, &reaches)
-                .map_err(value_error)?,
-            false => Vec::new(),
-        };
-        let mut meshes: Vec<PyMesh> = surface
-            .drawn(map, &standing)
-            .into_iter()
-            .map(PyMesh::generated)
-            .collect();
+        let drawn = (buildings, furniture, region, tile_size);
+        let (generated, standing) = self.drawn(py, name, drawn, assets)?;
+        let mut meshes: Vec<PyMesh> = generated.into_iter().map(PyMesh::generated).collect();
         if assets {
             meshes.extend(standing.into_iter().flat_map(PyMesh::of_asset));
         }
@@ -563,6 +582,33 @@ impl PyMap {
                 && touches(inner.bounds, region)
         });
         Ok(meshes)
+    }
+
+    /// Which meshes are generated, by their IDs, and those of them that are not among the
+    /// `seen` of another time: `(seen, ids, meshes)`. What a scene is kept up to date with.
+    #[pyo3(signature = (seen, buildings = None, furniture = None, region = None, tile_size = None))]
+    fn meshes_since(
+        &mut self,
+        py: Python<'_>,
+        seen: Option<&PySeen>,
+        buildings: Option<&str>,
+        furniture: Option<bool>,
+        region: Option<Box4>,
+        tile_size: Option<f64>,
+    ) -> PyResult<(PySeen, Vec<String>, Vec<PyMesh>)> {
+        let drawn = (buildings, furniture, region, tile_size);
+        let (mut meshes, _) = self.drawn(py, None, drawn, false)?;
+        meshes.retain(|mesh| touches(mesh.bounds, region));
+        let before = seen.into_iter().flat_map(|seen| &seen.0);
+        let before: HashMap<&str, _> = before.map(|mesh| (mesh.id.as_str(), mesh)).collect();
+        let different = |mesh: &&Arc<SceneMesh>| {
+            let was = before.get(mesh.id.as_str());
+            was.is_none_or(|was| !Arc::ptr_eq(was, mesh) && was.digest != mesh.digest)
+        };
+        let different = meshes.iter().filter(different);
+        let different = different.cloned().map(PyMesh::generated).collect();
+        let ids = meshes.iter().map(|mesh| mesh.id.clone()).collect();
+        Ok((PySeen(meshes), ids, different))
     }
 
     /// A number that changes when what is generated may have: when the map is edited or
