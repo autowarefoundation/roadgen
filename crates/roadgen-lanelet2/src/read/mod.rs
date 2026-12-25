@@ -17,13 +17,16 @@
 //!   connecting roads, one per movement. Movements that share a road end are one
 //!   junction.
 //!
+//! - **Rules.** Traffic lights, stop signs, stop lines and right of way are read off
+//!   the regulatory elements onto the lanes that keep them ([`regulations`]).
+//!
 //! # What is not read
 //!
-//! Regulatory elements, traffic lights, stop lines, signs and crosswalks: this
-//! reads where the lanes are and how they join, and [`Imported::approximations`]
-//! says what was left out. Nothing one lanelet does wrong refuses the map: a strip
+//! Crosswalks and the lights over them, signs other than stop signs, and areas to
+//! keep clear; [`Imported::approximations`] says what was left out. Nothing one lanelet does wrong refuses the map: a strip
 //! that cannot be laid out, or a link whose lanes do not meet, is left out and said.
 
+mod regulations;
 mod ribbon;
 mod source;
 mod strips;
@@ -32,6 +35,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
+use ll2_io::osm::Document;
 use roadgen_core::builder::LaneSpec;
 use roadgen_core::geometry::{
     Bezier3, Curve3, Frame3, Point3, Poly3Profile, SamplingConfig, Taper, UnitVector3, Vector3,
@@ -132,20 +136,13 @@ pub fn from_osm_xml(xml: &str, options: &ReadOptions) -> Result<Imported, Import
     let (document, _) = ll2_io::osm::parse(xml).map_err(ImportError::Parse)?;
     let mut notes = Notes::default();
     let source = source::read(&document, &mut notes)?;
-    let elements = document
-        .relations
-        .values()
-        .filter(|relation| {
-            relation.tags.get("type").map(String::as_str) == Some("regulatory_element")
-        })
-        .count();
-    if elements > 0 {
-        notes.note(format!(
-            "{elements} regulatory elements (traffic lights, stop lines, right of way) are \
-             not read"
-        ));
+    Reader::new(&source, options, notes).run(&document)
+}
+
+fn push_unique<T: PartialEq>(held: &mut Vec<T>, item: T) {
+    if !held.contains(&item) {
+        held.push(item);
     }
-    Reader::new(&source, options, notes).run()
 }
 
 /// What the reading could not keep, collected as it goes.
@@ -286,7 +283,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn run(mut self) -> Result<Imported, ImportError> {
+    fn run(mut self, document: &Document) -> Result<Imported, ImportError> {
         let successors = successors(self.source);
         let connecting = connecting(self.source, &successors);
         self.strips = strips::strips(&self.source.lanelets, self.handedness, |lanelet| {
@@ -364,6 +361,7 @@ impl<'a> Reader<'a> {
         }
         self.join(&plan, &stubs)?;
         self.drop_unmet();
+        self.regulate(document, &self.source.vertex_of, successors)?;
         Ok(Imported {
             map: UnvalidatedMap::from_map(self.map),
             approximations: self.notes.0,

@@ -31,6 +31,7 @@ use opendrive::object::lane_validity::LaneValidity;
 use opendrive::object::orientation::{ObjectType, Orientation};
 use opendrive::object::outline::Outline;
 use opendrive::object::Object;
+use opendrive::signal::position::Position;
 use opendrive::signal::signal_reference::SignalReference;
 use opendrive::signal::Signal;
 use uom::si::angle::radian;
@@ -741,6 +742,34 @@ impl Reader<'_> {
         // lanes behind it are the ones it is about.
         if kind.is_traffic_light() {
             lanes = self.onto_approaches(lanes);
+        }
+        let width = signal.width.map(|width| width.get::<meter>());
+        // A signal that says how wide its bar is and where on the map it stands is
+        // one its road's own coordinates could not reach.
+        if let (Some(width), Some(Position::Inertial(at)), false) = (
+            width.filter(|width| *width > 0.0),
+            &signal.choice,
+            lanes.is_empty(),
+        ) {
+            let (sin, cos) = at.hdg.get::<radian>().sin_cos();
+            let end = |across: f64| {
+                Point3::new(
+                    at.x.get::<meter>() + sin * across,
+                    at.y.get::<meter>() - cos * across,
+                    at.z.get::<meter>(),
+                )
+            };
+            // From the driver's left to the right, the driver looking the other way
+            // from the signal.
+            let geometry =
+                ObjectGeometry::Line(Curve3::polyline([end(width / 2.0), end(-width / 2.0)])?);
+            return Ok(Some(self.place(
+                kind,
+                geometry,
+                lanes,
+                signal.name.as_deref(),
+                &signal.id,
+            )));
         }
         self.place_across(
             road,

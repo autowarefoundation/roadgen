@@ -970,8 +970,8 @@ def read_lanelet2(
     and cannot be added to. The file has no roads, so they and the junctions are worked
     out from which lanelets share a bound and which follow one another. `handedness`
     is `"right"` or `"left"`, for a map with no two-way road to read it off. Traffic
-    lights, stop lines and crosswalks are not read yet; `Map.read_warnings()` says what
-    was left out or moved."""
+    lights, stop signs, stop lines and right of way come with the lanes, crosswalks do
+    not yet; `Map.read_warnings()` says what was left out or moved."""
 
 def read_proto(path: str) -> Map:
     """The IR document at `path`, as written by `Map.export_proto` or by any other

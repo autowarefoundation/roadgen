@@ -71,6 +71,8 @@ impl SourceLanelet {
 pub struct Source {
     pub origin: GeoOrigin,
     pub points: Vec<Point3>,
+    /// Where each node of the document is in `points`.
+    pub vertex_of: HashMap<i64, Vertex>,
     pub lanelets: Vec<SourceLanelet>,
 }
 
@@ -156,6 +158,7 @@ pub fn read(document: &Document, notes: &mut Notes) -> Result<Source, ImportErro
     Ok(Source {
         origin,
         points,
+        vertex_of,
         lanelets,
     })
 }

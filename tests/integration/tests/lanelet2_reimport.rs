@@ -6,9 +6,10 @@
 use std::collections::{BTreeSet, HashMap};
 
 use roadgen_core::geometry::{Polyline3, Vector3};
+use roadgen_core::id::ObjectId;
 use roadgen_core::map::{Map, TrafficHandedness};
 use roadgen_core::prelude::*;
-use roadgen_core::semantics::LaneType;
+use roadgen_core::semantics::{LaneType, LightColor, ObjectGeometry, TrafficRule};
 use roadgen_core::topology::RoadLinkTarget;
 use roadgen_core::trace::{IrRef, Relation, Trace};
 use roadgen_integration_tests::scenarios;
@@ -94,6 +95,44 @@ fn movements(map: &Map, lanes: &HashMap<String, LaneId>) -> BTreeSet<(String, St
     found
 }
 
+/// The lights' and the right-of-way rules of a map, by the lanelets they name.
+fn rules(map: &Map, lanes: &HashMap<String, LaneId>) -> BTreeSet<String> {
+    let named: HashMap<&LaneId, &String> = lanes.iter().map(|(name, lane)| (lane, name)).collect();
+    let names = |lanes: &[LaneId]| -> BTreeSet<&String> {
+        lanes
+            .iter()
+            .filter_map(|lane| named.get(lane).copied())
+            .collect()
+    };
+    let across = |line: &ObjectId| names(&map.objects.get(line).unwrap().lanes);
+    map.rules
+        .iter()
+        .filter_map(|rule| match rule {
+            TrafficRule::TrafficLight {
+                lights,
+                stop_lines,
+                lanes,
+            } => Some(format!(
+                "{} lights over {:?} at {:?}",
+                lights.len(),
+                names(lanes),
+                stop_lines.iter().map(across).collect::<Vec<_>>()
+            )),
+            TrafficRule::RightOfWay {
+                right_of_way,
+                yielding,
+                stop_line,
+            } => Some(format!(
+                "{:?} before {:?} at {:?}",
+                names(right_of_way),
+                names(yielding),
+                stop_line.iter().map(across).collect::<Vec<_>>()
+            )),
+            TrafficRule::SpeedLimit { .. } => None,
+        })
+        .collect()
+}
+
 /// How far `point` is across from `line`, which goes on straight past its ends: a
 /// road's end is square to it, so a vertex may move along the road to get there.
 fn off(point: Point3, line: &Polyline3) -> f64 {
@@ -172,6 +211,11 @@ fn every_lanelet_comes_back_as_a_lane_in_its_place_joined_to_the_same_ones() {
             movements(&original, &before),
             movements(&map, &after),
             "{name}"
+        );
+        assert_eq!(
+            rules(&original, &before),
+            rules(&map, &after),
+            "{name}: rules"
         );
 
         // Each of the two maps counts its metres from an origin of its own.
@@ -348,6 +392,169 @@ fn a_road_that_leaves_an_intersection_and_comes_back_ends_in_two_junctions() {
         .map(|(from, to)| (format!("lanelet:{from}"), format!("lanelet:{to}")))
         .into();
     assert_eq!(movements(&map, &lanes), expected);
+}
+
+/// An approach that goes on left (lanelet 2) or straight ahead (3), a light with one
+/// lamp across the junction for the left turn alone, its stop line two metres short
+/// of the approach's end, and a crossing movement (5) that has right of way over it.
+fn signalled() -> String {
+    let element =
+        |id: i32| format!("<member type='relation' ref='{id}' role='regulatory_element'/>");
+    let turn = |way: &str| format!("<tag k='turn_direction' v='{way}'/>");
+    let (a, b) = ((0.0, 0.0), (3.5, 0.0));
+    let (c, d) = ((-20.0, 16.5), (-20.0, 20.0));
+    let xml = drawn(&[
+        (&[(0.0, -60.0), a], &[(3.5, -60.0), b], ""),
+        (
+            &[a, (-6.0, 13.0), c],
+            &[b, (-4.0, 17.0), d],
+            &(turn("left") + &element(50)),
+        ),
+        (&[a, (0.0, 30.0)], &[b, (3.5, 30.0)], &turn("straight")),
+        (&[c, (-60.0, 16.5)], &[d, (-60.0, 20.0)], ""),
+        (
+            &[(20.0, 16.5), c],
+            &[(20.0, 20.0), d],
+            &(turn("straight") + &element(51)),
+        ),
+        (
+            &[(60.0, 16.5), (20.0, 16.5)],
+            &[(60.0, 20.0), (20.0, 20.0)],
+            "",
+        ),
+        (&[(0.0, 30.0), (0.0, 60.0)], &[(3.5, 30.0), (3.5, 60.0)], ""),
+    ]);
+    let node = |id: i32, x: f64, y: f64, z: f64, tags: &str| {
+        let (lat, lon) =
+            ll2_projection::utmups::reverse(54, true, 500_000.0 + x, 3_900_000.0 + y).unwrap();
+        format!(
+            "<node id='{id}' lat='{lat:.11}' lon='{lon:.11}'><tag k='ele' v='{z}'/>{tags}</node>"
+        )
+    };
+    let extra = node(901, 0.2, -2.0, 0.0, "")
+        + &node(902, 3.3, -2.0, 0.0, "")
+        + &node(903, 1.0, 24.0, 5.0, "")
+        + &node(904, 2.2, 24.0, 5.0, "")
+        + &node(
+            905,
+            1.6,
+            24.0,
+            5.2,
+            "<tag k='color' v='green'/><tag k='arrow' v='left'/>",
+        )
+        + "<way id='801'><nd ref='901'/><nd ref='902'/><tag k='type' v='stop_line'/></way>\
+           <way id='802'><nd ref='903'/><nd ref='904'/><tag k='type' v='traffic_light'/>\
+           <tag k='height' v='0.45'/></way>\
+           <way id='803'><nd ref='905'/><tag k='type' v='light_bulbs'/>\
+           <tag k='traffic_light_id' v='802'/></way>\
+           <relation id='50'><member type='way' ref='802' role='refers'/>\
+           <member type='way' ref='801' role='ref_line'/>\
+           <member type='way' ref='803' role='light_bulbs'/>\
+           <tag k='type' v='regulatory_element'/><tag k='subtype' v='traffic_light'/></relation>\
+           <relation id='51'><member type='relation' ref='5' role='right_of_way'/>\
+           <member type='relation' ref='2' role='yield'/>\
+           <tag k='type' v='regulatory_element'/><tag k='subtype' v='right_of_way'/></relation>";
+    xml.replace("</osm>", &(extra + "</osm>"))
+}
+
+#[test]
+fn a_light_for_one_movement_is_a_rule_about_that_movement() {
+    let imported = read(&signalled(), None);
+    let map = check_sound("signalled", &imported);
+    let lanes = lanes_of(&imported.trace);
+    let approach = &lanes["lanelet:1"];
+    let [TrafficRule::TrafficLight {
+        lights,
+        stop_lines,
+        lanes: governed,
+    }, TrafficRule::RightOfWay {
+        right_of_way,
+        yielding,
+        stop_line: None,
+    }] = &map.rules[..]
+    else {
+        panic!("{:?}", map.rules);
+    };
+
+    let light = map.objects.get(&lights[0]).unwrap();
+    assert_eq!(&light.lanes, std::slice::from_ref(approach));
+    let head = light.kind.light_head().unwrap();
+    assert_eq!(head.height, Some(0.45));
+    assert_eq!(head.bulbs.len(), 1);
+    assert_eq!(head.bulbs[0].color, LightColor::Green);
+    let line = map.objects.get(&stop_lines[0]).unwrap();
+    assert_eq!(&line.lanes, std::slice::from_ref(approach));
+
+    // The left turn and not the way straight ahead.
+    let [through] = &governed[..] else {
+        panic!("{governed:?}");
+    };
+    assert!(map.is_connector_lane(through));
+    let left = &lanes["lanelet:2"];
+    assert!(through == left || map.successors(through).contains(left));
+    assert!(right_of_way.contains(&lanes["lanelet:5"]));
+    assert!(yielding.contains(left));
+}
+
+#[test]
+fn a_light_across_the_junction_is_where_it_stands_in_the_opendrive_too() {
+    let map = check_sound("signalled", &read(&signalled(), None));
+    let xml = roadgen_opendrive::to_xml(&map).unwrap();
+    assert!(xml.contains("<positionInertial"), "{xml}");
+    assert!(xml.contains("<priority"), "{xml}");
+    let back = roadgen_opendrive::from_xml(&xml).unwrap().map;
+    let bar = |map: &Map| {
+        let light = map
+            .objects
+            .iter()
+            .find(|object| object.kind.is_traffic_light())
+            .unwrap();
+        let ObjectGeometry::Line(bar) = &light.geometry else {
+            panic!("{light:?}");
+        };
+        [bar.start_point(), bar.end_point()]
+    };
+    for (here, there) in bar(&map).into_iter().zip(bar(back.as_map())) {
+        assert!(here.distance_to(there) < 0.02, "{here:?} {there:?}");
+    }
+}
+
+#[test]
+fn a_light_over_two_roads_is_referred_to_by_the_second() {
+    let mut map = scenarios::controlled_crossroads().into_map();
+    let light = map
+        .objects
+        .iter()
+        .find(|object| object.kind.is_traffic_light())
+        .unwrap()
+        .clone();
+    let other = map
+        .lanes
+        .iter()
+        .find(|lane| {
+            lane.road != map.lanes.get(&light.lanes[0]).unwrap().road
+                && lane.direction == Direction::Forward
+                && !map.is_connector_lane(&lane.id)
+        })
+        .unwrap()
+        .id
+        .clone();
+    map.objects
+        .get_mut(&light.id)
+        .unwrap()
+        .lanes
+        .push(other.clone());
+    let map = UnvalidatedMap::from_map(map).validate().unwrap();
+    let xml = roadgen_opendrive::to_xml(&map).unwrap();
+    assert_eq!(xml.matches("<signalReference").count(), 1);
+    let back = roadgen_opendrive::from_xml(&xml).unwrap().map;
+    let read = back
+        .as_map()
+        .objects
+        .iter()
+        .find(|object| object.kind.is_traffic_light())
+        .unwrap();
+    assert_eq!(read.lanes.len(), 2);
 }
 
 #[test]

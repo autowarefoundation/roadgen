@@ -3745,8 +3745,9 @@ fn read_opendrive(
 ///
 /// The file has lanes and no roads, so the roads and junctions are worked out from
 /// which lanelets share a bound and which follow one another. `handedness` is
-/// `"right"` or `"left"`, for a map with no two-way road to read it off. Lanes and
-/// how they join are read; traffic lights, stop lines and crosswalks are not yet.
+/// `"right"` or `"left"`, for a map with no two-way road to read it off. Lanes,
+/// how they join, and their lights, stop signs, stop lines and right of way are read;
+/// crosswalks are not yet.
 /// `Map.read_warnings()` says what was left out or moved.
 #[pyfunction]
 #[pyo3(name = "read_lanelet2")]

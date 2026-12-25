@@ -309,7 +309,7 @@ carry identifiers, not state: there is one model of the map and it is in Rust.
 | `road_ids()`, `lane_ids()`, `connections()`, `successors(lane)`, `lane_centerline(lane)` | inspect the built map |
 | `render_opendrive(path)` / `render_sumo(directory)` / `render_carla(path)` / `render_clipgt(directory)` / `render_gpudrive(path)` | read a written export back and draw it, as an SVG document |
 | `read_opendrive(path, sampling=, origin=, projection=)` | read an OpenDRIVE file as a `Map` — one that exports like any other and cannot be added to |
-| `read_lanelet2(path, sampling=, handedness=)` | read an Autoware Lanelet2 file as a `Map`: its lanes and how they join |
+| `read_lanelet2(path, sampling=, handedness=)` | read an Autoware Lanelet2 file as a `Map`: its lanes, how they join, and their lights, stop lines and right of way |
 | `read_warnings()` | what the file a map was read from said that the map could not keep |
 | `building_presets()` / `building_rules(name=None)` | the built-in rule sets, and one of them as text to edit |
 
@@ -654,6 +654,11 @@ A crosswalk's outline is written as `<cornerLocal>` corners in the object's own 
 first corner repeated to close the ring — rather than as `<cornerRoad>` corners in
 road coordinates, which the standard also allows. CARLA reads only the first kind
 into its pedestrian navigation; a crossing it cannot read is one nobody crosses at.
+
+A light that stands where its road's `(s, t)` do not reach — on the far side of the
+junction, usually — is written with its place on the map as a `<positionInertial>`
+as well, and one that stops lanes of several roads is on the first of them, with a
+`<signalReference>` on each of the others.
 
 A signal's `type` is a code from a *country's* catalogue rather than a name of its own,
 so a traffic sign passes the caller's code straight through (the CARLA package is the
@@ -2967,12 +2972,17 @@ vertices of an end follow one another. Where a lane splits or merges there is a
 junction: an Autoware `turn_direction` lanelet between two others is a connecting
 road as it stands, and any other split gets its connecting roads out of the last
 metre of the road before it. The trace (`write_read_trace`) says which lane each
-lanelet became.
+lanelet became, which object each way did and which rule each regulatory element
+did; with `write_trace` of the OpenDRIVE it leads on to the road and the signal.
 
 - **A road ends square to itself.** Lanelets often end askew; their last vertices
   are moved along the road onto one line, and a note says by how much at most.
-- **Lanes only, so far.** Traffic lights, stop lines, right of way and crosswalks
-  are not read, and neither are lanelets for pedestrians.
+- **Rules go to the lanes that keep them.** A traffic light hangs on the lanelets
+  through the intersection; it is read onto the approaches those are entered from,
+  and where it is for some of an approach's movements only, its rule names the
+  connecting lanes of those. Stop signs, stop lines and right of way are read too.
+- **Not read:** crosswalks and the lights over them, lanelets for pedestrians, signs
+  other than stop signs, and areas to keep clear. A note counts each.
 - **A lane nowhere 1.5 m wide is a shoulder.** CARLA's traffic manager does not come
   back from a lane narrower than that with nothing after it.
 - The metres are UTM metres about the middle of the map, and the side it drives on is
