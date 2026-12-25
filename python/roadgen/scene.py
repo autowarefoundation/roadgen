@@ -579,6 +579,7 @@ def _changes(name, was, entry):
         asset["sha256"] != before["sha256"]
         or asset["file"] != before["file"]
         or asset.get("texture_size") != before.get("texture_size")
+        or asset.get("parts") != before.get("parts")
         or (entry["mesh"] is None) != (was["mesh"] is None)
     ):
         drawn = True
@@ -1184,6 +1185,10 @@ class SceneManager:
                 entry["component"] = held["component"]
             if held["collision"] is not None:
                 entry["asset"]["collision"] = held["collision"]
+            if held["parts"]:
+                # As the masks have it: from one, and what is in none of them zero.
+                place = {element: at for at, element in enumerate(held["elements"], 1)}
+                entry["asset"]["parts"] = {p: place[e] for p, e in held["parts"].items()}
             if held["levels"]:
                 files = {w: os.path.join(root, file) for w, file in held["levels"].items()}
                 entry["asset"]["levels"] = {w: self._model(file) for w, file in files.items()}

@@ -95,6 +95,9 @@ message Asset {
   // Files, each as `uri` is, of the same model with fewer triangles, if there are any: by
   // `middle`, `low` and `proxy`, which is hardly more than its size and its colour.
   map<string, string> levels = 13;
+  // Which of `elements` the parts of the model are, by `material:` or `node:` and its name
+  // in the file. What is in neither is of no element that is known.
+  map<string, string> parts = 14;
 }
 
 // Where a model came from, in the words of whoever put it on the map.

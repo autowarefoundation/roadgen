@@ -474,7 +474,20 @@ So a mask of last week, of another process, or of a scene that was drawn anew ca
 with today's: what is new gets a number nobody had, what is gone keeps its own, and restoring a
 checkpoint changes none. The classes have the same numbers everywhere, `semantic_classes()`.
 
-A pixel whose element is not known is 0, never a guess. Two processes that add things to one
+A pixel whose element is not known is 0, never a guess. That is so for a model of several
+elements, until it is said which part is which:
+
+```python
+town.add_asset("gantry", "gantry.glb", elements=[left, right], position=(50, 0, 0),
+               parts={"material:Left sign": left, "node:Right sign": right})
+```
+
+A part is a material or a node of the file by its name, with all that is under the node; a
+surface in a material that is a part is the material's before it is a node's. It is so in the
+masks, in the meshes of `asset_meshes` and in the levels a `Detail` makes. A name that is not in
+the file is an error, and so is one that Blender could take for another.
+
+Two processes that add things to one
 project at the same time may give one number to two of them; let one do it, and save.
 
 ### Not rendering what is the same

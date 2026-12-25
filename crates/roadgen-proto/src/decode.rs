@@ -542,6 +542,12 @@ fn asset(message: &v1::Asset) -> Result<Asset> {
             })
             .collect::<Result<_>>()
             .within("levels")?,
+        parts: message
+            .parts
+            .iter()
+            .map(|(part, text)| Ok((part.clone(), element(text)?)))
+            .collect::<Result<_>>()
+            .within("parts")?,
     })
 }
 

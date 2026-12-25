@@ -42,6 +42,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -355,9 +356,9 @@ def _read(held):
         "drawn_by": held.get("drawn_by"),
         "touched": held.get("touched", False),
         "models": {
-            # One kept before pictures could be made smaller says nothing of it.
-            (file, digest, *(size or (None,))): model
-            for file, digest, *size, model in held.get("models", ())
+            # One kept by an older roadgen says nothing of its pictures' size or its parts.
+            (file, digest, *said, *[None] * (2 - len(said))): model
+            for file, digest, *said, model in held.get("models", ())
         },
         "masks": held.get("masks", {}),
     }
@@ -1031,9 +1032,8 @@ class Scene(_Follower):
         mesh.polygons.foreach_set("loop_start", numpy.arange(0, triangles.size, 3, dtype="i4"))
         layer = mesh.uv_layers.new(name="UVMap")
         layer.data.foreach_set("uv", arrays["uvs"][triangles.ravel()].astype("f4").ravel())
-        attribute = mesh.attributes.new(_ELEMENT, "FLOAT", "FACE")
         # Which of the entry's own elements, from one: 0 is none of them.
-        attribute.data.foreach_set("value", (arrays["elements"] + 1).astype("f4"))
+        _write_elements(mesh, (arrays["elements"] + 1).astype("f4"))
         self._slots(mesh, entry, arrays, state)
         mesh.update()
         mesh.validate()
@@ -1180,6 +1180,8 @@ class Scene(_Follower):
             bpy.data.scenes.remove(aside)
         for image in fresh("images"):
             self._share(image, asset.get("texture_size"))
+        if asset.get("parts"):
+            self._mark(parts, asset["parts"])
         # Parents before what is under them.
         depth = {thing.name: 0 for thing in parts}
         for thing in parts:
@@ -1203,6 +1205,39 @@ class Scene(_Follower):
                 self._changes.note(kind, item)
         self._models[key] = held
         return [(bpy.data.objects[name], parent) for name, parent in held["parts"]]
+
+    @staticmethod
+    def _mark(things, parts):
+        """Says of every face of a model's which of the asset's elements it is of: by its
+        material or else the nearest object it is under that is one of the `parts`."""
+        import numpy
+
+        def of(kind, name):
+            # One that was there already has a number after it.
+            plain = re.sub(r"\.\d{3,}$", "", name)
+            return parts.get("%s:%s" % (kind, name)) or parts.get("%s:%s" % (kind, plain))
+
+        # A mesh that several objects have is another for each that is of another element.
+        copies = {}
+        for thing in things:
+            if thing.type != "MESH":
+                continue
+            mesh, up, under = thing.data, thing, None
+            while up is not None and under is None:
+                up, under = up.parent, of("node", up.name)
+            worn = [of("material", m.name) if m else None for m in mesh.materials] or [None]
+            table = numpy.array([number or under or 0 for number in worn], "f4")
+            held = copies.setdefault(mesh.name, {})
+            words = table.tobytes()
+            if words in held:
+                thing.data = held[words]
+                continue
+            if held:
+                mesh = thing.data = mesh.copy()
+            held[words] = mesh
+            slots = numpy.empty(len(mesh.polygons), "i4")
+            mesh.polygons.foreach_get("material_index", slots)
+            _write_elements(mesh, table[numpy.minimum(slots, len(table) - 1)])
 
     def _share(self, image, most):
         """Has a model's picture be the one that is there already, if another model has the
@@ -2357,7 +2392,8 @@ def _write_png(path, array):
 
 
 def _model_key(asset):
-    return asset["file"], asset["sha256"], asset.get("texture_size")
+    parts = json.dumps(asset["parts"], sort_keys=True) if asset.get("parts") else None
+    return asset["file"], asset["sha256"], asset.get("texture_size"), parts
 
 
 def _shrink(image, most):
@@ -2368,6 +2404,14 @@ def _shrink(image, most):
         share = most / max(wide, high)
         image.scale(max(1, round(wide * share)), max(1, round(high * share)))
         image.pack()
+
+
+def _write_elements(mesh, numbers):
+    """Writes which element each face is of where the masks' materials read it."""
+    held = mesh.attributes.get(_ELEMENT)
+    if held is not None:
+        mesh.attributes.remove(held)
+    mesh.attributes.new(_ELEMENT, "FLOAT", "FACE").data.foreach_set("value", numbers)
 
 
 def _import(bpy, path):

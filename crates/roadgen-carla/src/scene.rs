@@ -152,7 +152,7 @@ impl SceneAsset {
     pub fn mesh(&self) -> Mesh {
         let placement = &self.asset.placement;
         let mut mesh = placed(&self.model.mesh, placement, self.draped.as_ref());
-        assets::claim(&mut mesh, &self.asset);
+        assets::claim(&mut mesh, &self.asset, &self.model);
         mesh
     }
 

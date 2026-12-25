@@ -334,11 +334,12 @@ class Levels:
 
     def _model(self, asset, word):
         """A model at a level: its file, made unless it is there, and the digest of it."""
-        folder = self.manager._folder("levels")
-        name = os.path.join(folder, "%s-%%s-%s.glb" % (asset["sha256"], _MADE))
+        folder, parts = self.manager._folder("levels"), bool(asset.get("parts"))
+        made = "%s-parts" % _MADE if parts else _MADE
+        name = os.path.join(folder, "%s-%%s-%s.glb" % (asset["sha256"], made))
         file = name % word
         if not os.path.exists(file):
-            for other, data in _roadgen._model_levels(asset["file"]).items():
+            for other, data in _roadgen._model_levels(asset["file"], parts).items():
                 _write(name % other, data)
         self._files.add(file)
         return {"file": file, "sha256": _roadgen.model_digest(file)}
