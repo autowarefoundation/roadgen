@@ -2973,7 +2973,7 @@ junction: an Autoware `turn_direction` lanelet between two others is a connectin
 road as it stands, and any other split gets its connecting roads out of the last
 metre of the road before it. The trace (`write_read_trace`) says which lane each
 lanelet became, which object each way did and which rule each regulatory element
-did; with `write_trace` of the OpenDRIVE it leads on to the road and the signal.
+did; the `.trace.json` written beside the OpenDRIVE leads on to the road and the signal.
 
 - **A road ends square to itself.** Lanelets often end askew; their last vertices
   are moved along the road onto one line, and a note says by how much at most.
