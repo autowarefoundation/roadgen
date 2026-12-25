@@ -11,7 +11,7 @@ use std::hash::Hash;
 use roadgen_core::arena::{Arena, DuplicateId};
 use roadgen_core::asset::{
     Asset, AssetMode, Attachment, Evidence, EvidenceKind, JoinMode, JoinTarget, MarkingStyle,
-    Placement,
+    Placement, Provenance,
 };
 use roadgen_core::buildings::{
     Building, BuildingPart, Footprint, Frontage, Roof, RoofShape, Solid,
@@ -522,6 +522,16 @@ fn asset(message: &v1::Asset) -> Result<Asset> {
             .chain(&message.further_attachments)
             .map(|held| attachment(held).within("attachment"))
             .collect::<Result<_>>()?,
+        provenance: message
+            .provenance
+            .clone()
+            .map(|held| Provenance {
+                version: held.version,
+                method: held.method,
+                source: held.source,
+                observations: held.observations,
+            })
+            .unwrap_or_default(),
     })
 }
 

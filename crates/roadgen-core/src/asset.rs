@@ -235,7 +235,8 @@ pub struct Asset {
     /// folders; or an absolute path.
     pub uri: String,
     /// The file's SHA-256 in lower-case hex, when whoever put it here took one, so
-    /// that a model changed since can be told from the one that was meant.
+    /// that a model changed since can be told from the one that was meant. Of a model in
+    /// several files, a `.gltf` and its pictures, it is of all of them.
     pub sha256: Option<String>,
     /// What it is the model of. Empty for something the IR has no element for.
     pub elements: Vec<IrRef>,
@@ -256,6 +257,23 @@ pub struct Asset {
         serde(alias = "attachment", default, deserialize_with = "one_or_many")
     )]
     pub attachments: Vec<Attachment>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub provenance: Provenance,
+}
+
+/// Where a model came from, in the words of whoever put it here. How sure anybody is of
+/// it is its [`Evidence`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Provenance {
+    /// Which version of the model it is.
+    pub version: Option<String>,
+    /// How it was made: `photogrammetry`, `modelled by hand`, a program's name.
+    pub method: Option<String>,
+    /// What it was made from or taken from: a survey, a catalogue, a licence.
+    pub source: Option<String>,
+    /// What it was seen in: frames of a log, by whatever they are called there.
+    pub observations: Vec<String>,
 }
 
 /// An asset had one attachment or none before it had a list, and is read from what was
@@ -944,6 +962,7 @@ mod tests {
             component: None,
             collision: None,
             attachments: Vec::new(),
+            provenance: Provenance::default(),
         }
     }
 

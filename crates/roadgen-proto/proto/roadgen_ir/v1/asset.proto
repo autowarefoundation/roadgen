@@ -70,7 +70,9 @@ message Asset {
   string id = 1;
   // The file, relative to wherever the map's assets are kept, or absolute.
   string uri = 2;
-  // The file's SHA-256 in lower-case hex, when one was taken.
+  // The file's SHA-256 in lower-case hex, when one was taken. Of a model in several
+  // files, the SHA-256 of these lines without a last newline: the hex SHA-256 of the
+  // file, and for each file it names, by name, `<its hex SHA-256> <name>`.
   optional string sha256 = 3;
   // The identifiers of what it is the model of, of any kind. Several assets may
   // name one element, and one asset several; none for something the IR has no
@@ -88,6 +90,19 @@ message Asset {
   optional Attachment attachment = 10;
   // How it meets what is round it anywhere else, after the first: a gantry's other leg.
   repeated Attachment further_attachments = 11;
+  // Where the model came from, if anybody said.
+  optional Provenance provenance = 12;
+}
+
+// Where a model came from, in the words of whoever put it on the map.
+message Provenance {
+  optional string version = 1;
+  // How it was made.
+  optional string method = 2;
+  // What it was made from or taken from.
+  optional string source = 3;
+  // What it was seen in, such as a log's frames.
+  repeated string observations = 4;
 }
 
 // What is done where an asset meets the ground.

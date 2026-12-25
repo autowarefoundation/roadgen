@@ -513,10 +513,12 @@ class Project:
 
     def _files(self, state):
         """Every file the scene is of, or is told of."""
+        models = {asset[name] for asset in self.map.assets() for name in ("uri", "collision")}
         files = {
-            os.path.join(self.directory, asset["collision"])
-            for asset in self.map.assets()
-            if asset["collision"]
+            os.path.abspath(held["path"])
+            for model in models - {None}
+            for held in _roadgen.model_files(self.path(model))
+            if held["there"]
         }
         files.update(saved_files(self.path("appearance")))
         told = [self.manager.looks, self.manager.overlays, state.document]
@@ -532,11 +534,14 @@ class Project:
     def _digest(self, name):
         return "sha256:" + _file_digest(self.path(name))
 
+    def _inside(self, path):
+        return not _relative(path, self.directory).startswith("../")
+
     def _bring(self, file):
         """The file inside the folder, copied there if it is not in it. Two of one name
         and other contents are two files."""
         file = os.path.abspath(os.fspath(file))
-        if not _relative(file, self.directory).startswith("../"):
+        if self._inside(file):
             return file
         with open(file, "rb") as held:
             data = held.read()
@@ -552,11 +557,72 @@ class Project:
         _write(target, data)
         return target
 
+    def _bring_model(self, file):
+        """A model inside the folder, with the files it names where it looks for them."""
+        file = os.path.abspath(file)
+        parts = _roadgen.model_files(file)[1:]
+        missing = [held["name"] for held in parts if not held["there"]]
+        if missing:
+            text = "%s names files that are not there: %s" % (file, ", ".join(missing))
+            warnings.warn(text, stacklevel=2)
+        parts = [held for held in parts if held["there"]]
+        if not parts:
+            return self._bring(file)
+        paths = {held["name"]: os.path.abspath(held["path"]) for held in parts}
+        astray = {name: path for name, path in paths.items() if os.path.isabs(name)}
+        if self._inside(file) and all(map(self._inside, paths.values())) and not astray:
+            return file
+        # All of them under one folder, as they are to one another.
+        beside = [file, *(path for name, path in paths.items() if name not in astray)]
+        root = os.path.commonpath([os.path.dirname(path) for path in beside])
+        stem = os.path.splitext(os.path.basename(file))[0]
+        target = self.path("assets", "%s-%s" % (stem, _roadgen.model_digest(file)[:8]))
+        at = os.path.join(target, os.path.relpath(file, root))
+        if os.path.exists(at):
+            return at
+        with tempfile.TemporaryDirectory(dir=self.directory) as waiting:
+            waiting = os.path.join(waiting, "model")
+            for path in beside:
+                copy = os.path.join(waiting, os.path.relpath(path, root))
+                os.makedirs(os.path.dirname(copy), exist_ok=True)
+                _copy(path, copy)
+            self._bring_astray(waiting, [os.path.relpath(path, root) for path in beside], astray)
+            if os.path.isdir(target):
+                shutil.rmtree(target)
+            os.replace(waiting, target)
+        return at
+
+    def _bring_astray(self, folder, files, astray):
+        """Has the files that a copied model names by where they were on this machine beside
+        what names them, under names that are good anywhere."""
+        names = {
+            name: "part%d%s" % (number, os.path.splitext(path)[1])
+            for number, (name, path) in enumerate(sorted(astray.items()))
+        }
+        if not names:
+            return
+        # A library brought so names its pictures from where it was.
+        waiting, found = [(file, "") for file in files], set()
+        while waiting:
+            file, name = waiting.pop()
+            file = os.path.join(folder, file)
+            text, named = _roadgen._renamed(file, name, names)
+            if named:
+                _write(file, text)
+            for held in named:
+                copy = os.path.join(os.path.dirname(file), names[held])
+                _copy(astray[held], copy)
+                if held not in found:
+                    waiting.append((os.path.relpath(copy, folder), held))
+                found.add(held)
+        for name in sorted(names.keys() - found):
+            warnings.warn("%s is named by a path that is this machine's alone" % name, stacklevel=2)
+
     def _bring_textures(self, folder):
         """The folder of `fetch_textures` inside this one, copied there if it is not."""
         if folder is None or not os.path.isdir(folder):
             return folder
-        if not _relative(folder, self.directory).startswith("../"):
+        if self._inside(folder):
             return folder
         files = sorted(held.path for held in os.scandir(folder) if held.is_file())
         digests = [os.path.basename(file) + self.manager._hash(file) for file in files]
@@ -571,12 +637,16 @@ class Project:
     def _bring_assets(self):
         """Has the map find its models in the folder."""
         root = os.path.abspath(os.fspath(self.map.asset_root))
-        moved = []
+        moved, held = [], {}
         for asset in self.map.assets():
             change = {}
             for name in ("uri", "collision"):
                 if asset[name]:
-                    brought = _relative(self._bring(os.path.join(root, asset[name])), self.directory)
+                    # Once for each file, whatever number of assets are of it.
+                    brought = held.get(asset[name])
+                    if brought is None:
+                        brought = self._bring_model(os.path.join(root, asset[name]))
+                        brought = held[asset[name]] = _relative(brought, self.directory)
                     if root != self.directory or brought != asset[name]:
                         change["file" if name == "uri" else name] = brought
             if change:

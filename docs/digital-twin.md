@@ -57,6 +57,17 @@ know no shapes are the same to the byte. The file stays where it is, known by it
 the map has its path and its pose. `.glb`, `.gltf` and `.obj` are read by the core;
 `blender.convert` makes a `.glb` of what Blender reads, FBX and USD among it.
 
+A model may be several files: a `.gltf` has its buffers and pictures beside it, an `.obj` an
+`.mtl` that names pictures of its own. `roadgen.model_files(file)` lists them and says which
+are missing. The digest is of all of them, so a picture painted again is another model: the
+map says so until `update_asset(id, file=…)` takes it as it is now, and the scene then draws
+that asset again. A map from before, with the digest of the one file, is still read.
+
+`version`, `method`, `source` and `observations` say where a model came from, and are kept
+with the map; nothing is worked out from them, and how sure anyone is of it is
+`set_evidence`'s to say. `m.asset_model(id)` has the model's files, materials, triangles and
+bounds.
+
 Roads, land and markings cannot be replaced: they are what everything else is measured from.
 
 ## Where a model meets the ground
@@ -517,8 +528,11 @@ give points, pictures and poses.
   joined to by its ID or the asset's.
 - What is cut off along the ground is taken to be straight between the corners of each of the
   asset's triangles, and an apron does not climb a kerb: `boundary_discontinuity` says so.
-- A `.gltf`'s buffers and pictures, and an `.obj`'s materials, are files of their own that a
-  project does not bring along. Use `.glb`, which has them inside.
+- A project copies the files that a `.glb`, `.gltf`, `.obj` or `.mtl` names. A `.blend`, FBX
+  or USD is no model of a map's until `blender.convert` has made a `.glb` of it. A file named
+  by its full path is renamed in the copy, but not in a `.glb`: there is a warning.
+- A map with the digest of an `.obj` or `.gltf` alone, from before the digest was of all of
+  a model's files, does not say that a picture changed until the asset's `file` is given again.
 - There are no levels of detail; tiles and `region` are what keeps a large scene small.
 - An asset's `collision` model is kept with the map and is not written to CARLA's package,
   which says so: CARLA makes its own.
