@@ -1572,6 +1572,49 @@ def test_an_opendrive_file_reads_back_as_the_map_that_wrote_it(joined, tmp_path)
     assert (tmp_path / "map.osm").stat().st_size > 0
 
 
+def test_a_lanelet2_file_is_read_as_a_map(tmp_path):
+    m = roadgen.Map(origin=(35.6, 139.7, 0.0))
+    first = m.add_road(start=(0.0, 0.0, 0.0), end=(50.0, 0.0, 0.0), lanes=two_way())
+    second = m.add_road(start=(50.0, 0.0, 0.0), end=(90.0, 0.0, 0.0), lanes=two_way())
+    m.connect(first, second)
+    m.export_lanelet2(tmp_path / "map.osm")
+    back = roadgen.read_lanelet2(str(tmp_path / "map.osm"), handedness="right")
+    back.export_opendrive(tmp_path / "map.xodr")
+    again = roadgen.read_opendrive(str(tmp_path / "map.xodr"))
+    assert len(again.road_ids()) == len(back.road_ids()) == 2
+    with pytest.raises(ValueError, match="read from a file"):
+        back.add_junction()
+    with pytest.raises(ValueError, match="handedness"):
+        roadgen.read_lanelet2(str(tmp_path / "map.osm"), handedness="both")
+
+
+def test_a_lanelet2_light_is_followed_to_its_opendrive_signal(tmp_path):
+    """What a consumer holding only the Lanelet2 map's ids needs: the element's rule,
+    the rule's light, and the signal the light is in the OpenDRIVE written from it."""
+    m = roadgen.Map(origin=(35.6, 139.7, 0.0))
+    north = m.add_road(start=(0.0, 70.0, 0.0), end=(0.0, 14.0, 0.0), lanes=two_way())
+    south = m.add_road(start=(0.0, -14.0, 0.0), end=(0.0, -70.0, 0.0), lanes=two_way())
+    m.connect(north, south, junction=m.add_junction())
+    lane = north.lane(0)
+    light = m.add_traffic_light(lane)
+    m.add_traffic_light_rule([light], [lane], stop_line=m.add_stop_line(lane))
+    m.export_lanelet2(tmp_path / "map.osm")
+    back = roadgen.read_lanelet2(str(tmp_path / "map.osm"), handedness="right")
+    back.export_opendrive(tmp_path / "map.xodr")
+    read = json.loads(back.write_read_trace().read_text())["links"]
+    written = json.loads((tmp_path / "map.xodr.trace.json").read_text())["links"]
+
+    assert sum(link["ref"].startswith("regulatory_element:") for link in read) == 1
+    signals = {
+        str(link["ir"]): link["ref"]
+        for link in written
+        if link["ref"].startswith("signal:")
+    }
+    ways = [link for link in read if link["ref"].startswith("linestring:")]
+    assert len(ways) == 2  # the light and the stop line
+    assert [str(way["ir"]) in signals for way in ways].count(True) == 1
+
+
 def test_a_map_read_from_a_file_cannot_be_added_to(joined, tmp_path):
     joined.export_opendrive(tmp_path / "map.xodr")
     back = roadgen.read_opendrive(str(tmp_path / "map.xodr"))

@@ -154,6 +154,7 @@ use opendrive::signal::control::Control;
 use opendrive::signal::controller::Controller;
 use opendrive::signal::position::inertial::PositionInertial;
 use opendrive::signal::position::Position;
+use opendrive::signal::signal_reference::SignalReference;
 use opendrive::signal::signals::Signals;
 use opendrive::signal::Signal;
 use uom::si::angle::radian;
@@ -164,7 +165,7 @@ use vec1::Vec1;
 
 use ll2_projection::utmups;
 use roadgen_core::buildings::{Building, BuildingPart};
-use roadgen_core::geometry::{Curve3, Point3, Sample};
+use roadgen_core::geometry::{Curve3, Point3, Sample, Vector3};
 use roadgen_core::id::ObjectId;
 use roadgen_core::id::{BuildingId, ConnectionId, JunctionId, LaneId, RoadId, StructureId};
 use roadgen_core::map::{Lane, Map, Projection, Road, TrafficHandedness};
@@ -710,7 +711,18 @@ struct Exporter<'a> {
     trace: RefCell<Trace>,
     /// The OpenCRG files the roads' `<surface>`s refer to.
     crg: &'a [CrgDocument],
+    /// The lanes each lane goes on into and by which junction, worked out once:
+    /// every junction asks it of every rule.
+    onward: HashMap<&'a LaneId, Vec<(&'a LaneId, Option<&'a JunctionId>)>>,
+    /// The signals each road refers to because their lanes are on it too, the
+    /// signal itself being on another road.
+    referred: HashMap<RoadId, Vec<&'a MapObject>>,
 }
+
+/// How far a signal may stand from where its road's `(s, t, zOffset)` puts it, metres,
+/// before its place is written as a `<positionInertial>` too. A light across the
+/// junction from the road it stops is out of that road's reach.
+const SIGNAL_OUT_OF_REACH: f64 = 0.5;
 
 impl<'a> Exporter<'a> {
     fn new(map: &'a ValidatedMap, options: &'a Options, crg: &'a [CrgDocument]) -> Self {
@@ -721,7 +733,31 @@ impl<'a> Exporter<'a> {
                 buildings.entry(road.id.clone()).or_default().push(building);
             }
         }
+        let mut onward: HashMap<&LaneId, Vec<(&LaneId, Option<&JunctionId>)>> = HashMap::new();
+        for connection in map.connections.iter() {
+            onward
+                .entry(&connection.from.lane)
+                .or_default()
+                .push((&connection.to.lane, connection.junction.as_ref()));
+        }
+        let mut referred: HashMap<RoadId, Vec<&MapObject>> = HashMap::new();
+        for object in map.objects.iter() {
+            if !object.kind.is_traffic_light() {
+                continue;
+            }
+            let mut roads: Vec<&RoadId> = Vec::new();
+            for lane in object.lanes.iter().filter_map(|lane| map.lanes.get(lane)) {
+                if !roads.contains(&&lane.road) {
+                    roads.push(&lane.road);
+                }
+            }
+            for road in roads.into_iter().skip(1) {
+                referred.entry(road.clone()).or_default().push(object);
+            }
+        }
         Exporter {
+            onward,
+            referred,
             numbering: Numbering::new(map),
             groups: signal_groups(map),
             buildings,
@@ -1589,6 +1625,78 @@ impl<'a> Exporter<'a> {
         Some((from.lerp(to, 0.5), from.distance_to(to)))
     }
 
+    /// Where a signal stands and which way it faces, when that is not a place its
+    /// road's own coordinates can say.
+    fn out_of_reach(
+        &self,
+        object: &MapObject,
+        road: &Road,
+        centre: Point3,
+    ) -> Result<Option<SignalPlacement>, ExportError> {
+        let Some(at) = road_coordinates::locate(self.map, road, centre) else {
+            return Ok(None);
+        };
+        let frame = road
+            .frame_at(at.s, self.map.metadata.sampling)
+            .map_err(ExportError::Geometry)?;
+        if frame.to_global([0.0, at.t, at.height]).distance_to(centre) <= SIGNAL_OUT_OF_REACH {
+            return Ok(None);
+        }
+        // It faces the traffic it governs: square to its own bar where it has one.
+        let travel = match self.orientation(object) {
+            Orientation::Minus => -frame.tangent.get(),
+            _ => frame.tangent.get(),
+        };
+        let facing = match &object.geometry {
+            ObjectGeometry::Line(bar) => {
+                let along = bar.end_point() - bar.start_point();
+                let square = Vector3::new(-along.y, along.x, 0.0);
+                if square.dot(travel) > 0.0 {
+                    -square
+                } else {
+                    square
+                }
+            }
+            _ => -travel,
+        };
+        Ok(Some(SignalPlacement {
+            position: centre,
+            applies_at: None,
+            heading: Some(facing.y.atan2(facing.x)),
+            catalogue: None,
+        }))
+    }
+
+    /// The signals on other roads that stop lanes of this one too, each where its
+    /// lanes leave the road.
+    fn signal_references(&self, road: &Road) -> Result<Vec<SignalReference>, ExportError> {
+        let mut references = Vec::new();
+        for object in self.referred.get(&road.id).into_iter().flatten() {
+            let Some(lane) = object
+                .lanes
+                .iter()
+                .filter_map(|lane| self.map.lanes.get(lane))
+                .find(|lane| lane.road == road.id)
+            else {
+                continue;
+            };
+            let length = road.horizontal_length().map_err(ExportError::Geometry)?;
+            let (orientation, s) = match lane.direction {
+                Direction::Backward => (Orientation::Minus, 0.0),
+                _ => (Orientation::Plus, length),
+            };
+            references.push(SignalReference {
+                validity: self.validity(object, road)?,
+                id: self.object_id(&object.id)?.to_owned(),
+                orientation,
+                s: Length::new::<meter>(s),
+                t: Length::new::<meter>(0.0),
+                additional_data: AdditionalData::default(),
+            });
+        }
+        Ok(references)
+    }
+
     fn signals(&self, road: &Road) -> Result<Option<Signals>, ExportError> {
         let mut signals = Vec::new();
         for object in self.objects_of(road) {
@@ -1609,7 +1717,12 @@ impl<'a> Exporter<'a> {
             // Where the signal applies is the object's own geometry; where it
             // stands is the caller's to say, and the caller's word puts the post
             // where the `t` and the `zOffset` say and the `s` where the bar is.
-            let placement = self.options.signals.get(&object.id);
+            let told = self.options.signals.get(&object.id);
+            let found = match told {
+                Some(_) => None,
+                None => self.out_of_reach(object, road, centre)?,
+            };
+            let placement = told.or(found.as_ref());
             let applies_at = placement
                 .and_then(|placement| placement.applies_at)
                 .unwrap_or(centre);
@@ -1685,7 +1798,7 @@ impl<'a> Exporter<'a> {
                 r#type: kind,
                 unit,
                 value,
-                width: (placement.is_none() && width > 0.0).then(|| Length::new::<meter>(width)),
+                width: (told.is_none() && width > 0.0).then(|| Length::new::<meter>(width)),
                 z_offset: Length::new::<meter>(stands.height),
                 additional_data: AdditionalData {
                     user_data: object
@@ -1696,12 +1809,13 @@ impl<'a> Exporter<'a> {
                 },
             });
         }
-        if signals.is_empty() {
+        let references = self.signal_references(road)?;
+        if signals.is_empty() && references.is_empty() {
             return Ok(None);
         }
         Ok(Some(Signals {
             signal: signals,
-            signal_reference: Vec::new(),
+            signal_reference: references,
             additional_data: AdditionalData::default(),
         }))
     }
@@ -2053,7 +2167,7 @@ impl<'a> Exporter<'a> {
     /// `<priority>` entries for a junction, from the map's right-of-way rules.
     ///
     /// OpenDRIVE says which *connecting road* has priority over which, so a rule
-    /// written over lanes becomes the pairs of connectors those lanes feed.
+    /// written over lanes becomes the pairs of connectors those lanes feed, or are.
     fn priorities(&self, junction: &JunctionId) -> Result<Vec<Priority>, ExportError> {
         let Some(entry) = self.map.junction(junction) else {
             return Ok(Vec::new());
@@ -2062,11 +2176,16 @@ impl<'a> Exporter<'a> {
         let connectors_for = |lanes: &[LaneId]| -> Vec<&RoadId> {
             let mut found: Vec<&RoadId> = Vec::new();
             for lane in lanes {
-                for connection in self.map.connections_from(lane) {
-                    if connection.junction.as_ref() != Some(junction) {
-                        continue;
-                    }
-                    if let Some(target) = self.map.lanes.get(&connection.to.lane) {
+                // A lane that is on a connecting road already is that movement.
+                let through = self
+                    .onward
+                    .get(lane)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, by)| *by == Some(junction))
+                    .map(|(to, _)| *to);
+                for to in std::iter::once(lane).chain(through) {
+                    if let Some(target) = self.map.lanes.get(to) {
                         if entry.connecting_roads.contains(&target.road)
                             && !found.contains(&&target.road)
                         {
@@ -2091,6 +2210,9 @@ impl<'a> Exporter<'a> {
             let before = priorities.len();
             for high in connectors_for(right_of_way) {
                 for low in connectors_for(yielding) {
+                    if high == low {
+                        continue;
+                    }
                     priorities.push(Priority {
                         high: Some(self.road_id(high)?.to_owned()),
                         low: Some(self.road_id(low)?.to_owned()),

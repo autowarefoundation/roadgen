@@ -3850,6 +3850,35 @@ fn read_opendrive(
     ))
 }
 
+/// Reads an Autoware Lanelet2 file as a map.
+///
+/// The file has lanes and no roads, so the roads and junctions are worked out from
+/// which lanelets share a bound and which follow one another. `handedness` is
+/// `"right"` or `"left"`, for a map with no two-way road to read it off. Lanes,
+/// how they join, and their lights, stop signs, stop lines and right of way are read;
+/// crosswalks are not yet.
+/// `Map.read_warnings()` says what was left out or moved.
+#[pyfunction]
+#[pyo3(name = "read_lanelet2")]
+#[pyo3(signature = (path, sampling = 2.0, handedness = None))]
+fn read_lanelet2(path: PathBuf, sampling: f64, handedness: Option<&str>) -> PyResult<PyMap> {
+    let options = roadgen_lanelet2::read::ReadOptions {
+        sampling: SamplingConfig::new(sampling).map_err(value_error)?,
+        handedness: handedness
+            .map(|text| {
+                TrafficHandedness::parse(text)
+                    .ok_or_else(|| PyValueError::new_err(format!("unknown handedness {text:?}")))
+            })
+            .transpose()?,
+    };
+    let imported = roadgen_lanelet2::read::read_with(&path, &options).map_err(value_error)?;
+    Ok(PyMap::from_read(
+        imported.map,
+        imported.approximations,
+        imported.trace,
+    ))
+}
+
 /// Reads the IR document at `path` — the one `Map.export_proto` wrote, or one
 /// any other program wrote to the same schema — as the map it describes. What
 /// comes back exports like any other map and cannot be added to. A map first read
@@ -3996,6 +4025,7 @@ fn _roadgen(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(assets::_picture_size, module)?)?;
     module.add_function(wrap_pyfunction!(scene::semantic_classes, module)?)?;
     module.add_function(wrap_pyfunction!(read_opendrive, module)?)?;
+    module.add_function(wrap_pyfunction!(read_lanelet2, module)?)?;
     module.add_function(wrap_pyfunction!(read_proto, module)?)?;
     module.add_function(wrap_pyfunction!(proto_schema, module)?)?;
     module.add_function(wrap_pyfunction!(render_opendrive, module)?)?;

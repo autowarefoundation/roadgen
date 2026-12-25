@@ -469,10 +469,15 @@ fn a_carla_junction_light_governs_the_approaches_and_stops_them_at_the_mouth() {
     let reread = from_xml(&document).unwrap().map.validate().unwrap();
     let rules = light_rules(&reread);
     assert_eq!(rules.len(), 1, "read back as one rule");
-    // The writer puts a light's validity on the road of its first lane and writes
-    // no `<signalReference>`, so the light comes back over road 1's lanes only —
-    // and its rule, stopping them at the line the document now draws there.
-    assert_eq!(rules[0].1, &vec![ObjectId::new("stopline/1/end")]);
+    // The light is on the road of its first lane, with a `<signalReference>` on the
+    // other, so it comes back over both and its rule stops at both lines.
+    assert_eq!(
+        rules[0].1,
+        &vec![
+            ObjectId::new("stopline/1/end"),
+            ObjectId::new("stopline/3/end")
+        ]
+    );
     let sumo = roadgen_sumo::to_plain_xml(&map).expect("SUMO writes");
     assert!(sumo.traffic_lights.is_some(), "the junction is signalised");
     every_other_export(&map, true);
