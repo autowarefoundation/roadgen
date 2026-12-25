@@ -3882,6 +3882,9 @@ fn _roadgen(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(assets::model_files, module)?)?;
     module.add_function(wrap_pyfunction!(assets::model_digest, module)?)?;
     module.add_function(wrap_pyfunction!(assets::_renamed, module)?)?;
+    module.add_function(wrap_pyfunction!(assets::_model_levels, module)?)?;
+    module.add_function(wrap_pyfunction!(assets::_model_cost, module)?)?;
+    module.add_function(wrap_pyfunction!(assets::_picture_size, module)?)?;
     module.add_function(wrap_pyfunction!(scene::semantic_classes, module)?)?;
     module.add_function(wrap_pyfunction!(read_opendrive, module)?)?;
     module.add_function(wrap_pyfunction!(read_proto, module)?)?;

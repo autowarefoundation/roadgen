@@ -36,6 +36,8 @@ main one. On a machine with no screen and no GPU, Cycles renders on the CPU, whi
 default.
 """
 
+import contextlib
+import hashlib
 import json
 import math
 import os
@@ -184,7 +186,7 @@ def render(scene, cameras, out, blender=None, log=None, blend=None, **settings):
     `bev_camera`s. `blend` is a `.blend` to keep the scene in as well. The settings are
     `Scene.render`'s, which also says what files there are.
     """
-    entries = [_plain(camera) for camera in cameras]
+    entries = [_scene._plain(camera) for camera in cameras]
     os.makedirs(os.fspath(out), exist_ok=True)
     with tempfile.TemporaryDirectory() as scratch:
         path = os.path.join(scratch, "cameras.json")
@@ -217,10 +219,6 @@ def bev_camera(name, centre, extent, metres_per_pixel=0.1, height=200.0):
     }
 
 
-def _plain(camera):
-    return dict(camera) if isinstance(camera, dict) else camera.to_dict()
-
-
 def _as_camera(name, intrinsics, extrinsics, size, camera):
     """A camera as plain values, however it was given to `set_camera`."""
     if camera is None:
@@ -238,7 +236,7 @@ def _as_camera(name, intrinsics, extrinsics, size, camera):
             cy=intrinsics[1][2],
             pose=extrinsics,
         )
-    return {**_plain(camera), "name": name}
+    return {**_scene._plain(camera), "name": name}
 
 
 # ---------------------------------------------------------------------------
@@ -345,7 +343,11 @@ def _read(held):
         "state": _scene.SceneState(held["document"], {}),
         # An older roadgen's has these in the registry alone, or not at all.
         "numbers": held.get("numbers", numbers),
-        "models": {(file, digest): model for file, digest, model in held.get("models", ())},
+        "models": {
+            # One kept before pictures could be made smaller says nothing of it.
+            (file, digest, *(size or (None,))): model
+            for file, digest, *size, model in held.get("models", ())
+        },
         "masks": held.get("masks", {}),
     }
 
@@ -460,6 +462,8 @@ class _Follower:
         self.folder = None
         # The number of the last patch there was from each manager.
         self._last = {}
+        # Whether all of the scene is wanted, whatever the manager's `detail`.
+        self._all = False
 
     @property
     def revision(self):
@@ -472,7 +476,19 @@ class _Follower:
         Blender is put back."""
         if self.manager is None:
             raise BlenderError("this scene was read from a folder: sync() it with that")
-        return self.apply(self.manager.update(road_map))
+        return self.apply(self.manager.update(road_map, self.cameras.values(), self._all))
+
+    @contextlib.contextmanager
+    def whole(self):
+        """Within it all of the scene is there, as it is, whatever its manager's `detail`
+        says: for a render that is measured or compared."""
+        self._all = True
+        try:
+            self.update()
+            yield self
+        finally:
+            self._all = False
+            self.update()
 
     def sync(self, directory):
         """Brings the scene to what is written in a folder, by the difference."""
@@ -528,7 +544,7 @@ class _Follower:
 
     def set_cameras(self, cameras):
         """Has these cameras and no others."""
-        cameras = {camera["name"]: camera for camera in map(_plain, cameras)}
+        cameras = {camera["name"]: camera for camera in map(_scene._plain, cameras)}
         for name in set(self.cameras) - set(cameras):
             self.remove_camera(name)
         for name, camera in cameras.items():
@@ -553,7 +569,7 @@ class _Follower:
             cameras = list(self.cameras.values())
         elif isinstance(cameras, (str, dict)) or hasattr(cameras, "to_dict"):
             cameras = [cameras]
-        cameras = [self.cameras[c] if isinstance(c, str) else _plain(c) for c in cameras]
+        cameras = [self.cameras[c] if isinstance(c, str) else _scene._plain(c) for c in cameras]
         if not cameras:
             raise ValueError("there is no camera to render from: set_camera() or cameras=")
         names = [camera["name"] for camera in cameras]
@@ -976,7 +992,7 @@ class Scene(_Follower):
         """The objects of a model's file, each with the name of the one it is under:
         read once, and in no collection, to be copied for every asset of the file. A
         copy has an object's own place and shares everything else."""
-        key = (asset["file"], asset["sha256"])
+        key = _model_key(asset)
         held = self._models.get(key)
         if held is not None:
             try:
@@ -1007,6 +1023,8 @@ class Scene(_Follower):
             raise
         finally:
             bpy.data.scenes.remove(aside)
+        for image in fresh("images"):
+            self._share(image, asset.get("texture_size"))
         # Parents before what is under them.
         depth = {thing.name: 0 for thing in parts}
         for thing in parts:
@@ -1030,6 +1048,27 @@ class Scene(_Follower):
                 self._changes.note(kind, item)
         self._models[key] = held
         return [(bpy.data.objects[name], parent) for name, parent in held["parts"]]
+
+    def _share(self, image, most):
+        """Has a model's picture be the one that is there already, if another model has the
+        same: its other levels do. Otherwise it is there from now on, no larger than `most`."""
+        data = image.packed_file.data if image.packed_file else None
+        file = self.bpy.path.abspath(image.filepath)
+        if data is None and os.path.isfile(file):
+            with open(file, "rb") as held:
+                data = held.read()
+        if data is None:
+            return
+        words = hashlib.sha256(data).hexdigest(), image.colorspace_settings.name, image.alpha_mode
+        key = "%s %s %s %s" % (*words, most)
+        for held in self.bpy.data.images:
+            if held.get("roadgen_picture") == key:
+                image.user_remap(held)
+                self.bpy.data.images.remove(image)
+                return
+        image["roadgen_picture"] = key
+        if most is not None:
+            _shrink(image, most)
 
     # What they are made of
 
@@ -1071,6 +1110,8 @@ class Scene(_Follower):
         images = self.bpy.data.images
         data = kind not in _scene._LIGHT
         key = "%s %s" % (picture["sha256"], "data" if data else "color")
+        if "limit" in picture:
+            key += " %d" % picture["limit"]
         held = next((image for image in images if image.get("roadgen_image") == key), None)
         if held is None:
             held = images.load(picture["file"], check_existing=False)
@@ -1079,6 +1120,8 @@ class Scene(_Follower):
                 held.colorspace_settings.name = "Non-Color"
                 # Its numbers are what they are, whatever the alpha beside them.
                 held.alpha_mode = "CHANNEL_PACKED"
+            if "limit" in picture:
+                _shrink(held, picture["limit"])
         node.image = held
         return node
 
@@ -1260,11 +1303,9 @@ class Scene(_Follower):
         bpy = self.bpy
         worn, files = set(), set()
         for entry in state.objects.values() if state is not None else ():
-            worn.update(entry["materials"])
-            for keys in entry.get("own", {}).values():
-                worn.update(keys)
+            worn.update(_scene._keys(entry))
             if "asset" in entry and entry["mesh"] is None:
-                files.add((entry["asset"]["file"], entry["asset"]["sha256"]))
+                files.add(_model_key(entry["asset"]))
         for key in set(self._materials) - worn:
             material = bpy.data.materials.get(self._materials.pop(key))
             if material is not None and material.users == 0:
@@ -1279,8 +1320,9 @@ class Scene(_Follower):
                     item = items.get(name)
                     if item is not None and item.users == 0:
                         items.remove(item)
-        for image in [i for i in bpy.data.images if i.get("roadgen_image") and i.users == 0]:
-            bpy.data.images.remove(image)
+        for image in [i for i in bpy.data.images if i.users == 0]:
+            if image.get("roadgen_image") or image.get("roadgen_picture"):
+                bpy.data.images.remove(image)
         # A tile's folders before the tile's own.
         folders = [c for c in bpy.data.collections if c.get("roadgen_collection")]
         for folder in sorted(folders, key=lambda c: -len(c.name)):
@@ -1940,7 +1982,7 @@ class Worker(_Follower):
         )
         there = self._ask("open", path=self._path)["revision"]
         if self.state is None and self.manager is not None:
-            state = self.manager.look()
+            state = self.manager.look(self.cameras.values())
             if state.revision == there:
                 self.state = self.manager.state = state
 
@@ -2140,6 +2182,20 @@ def _write_png(path, array):
             + chunk(b"IDAT", zlib.compress(rows, 6))
             + chunk(b"IEND", b"")
         )
+
+
+def _model_key(asset):
+    return asset["file"], asset["sha256"], asset.get("texture_size")
+
+
+def _shrink(image, most):
+    """Has a picture be no more than so many texels wide or high, in this Blender and in
+    the file it saves; the picture's own file is left alone."""
+    wide, high = image.size
+    if max(wide, high) > most:
+        share = most / max(wide, high)
+        image.scale(max(1, round(wide * share)), max(1, round(high * share)))
+        image.pack()
 
 
 def _import(bpy, path):

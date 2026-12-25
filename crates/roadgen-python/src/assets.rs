@@ -1,7 +1,7 @@
 //! 3D models from outside, put on the map from Python; and what else is said of an
 //! element beside what it is.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -11,11 +11,12 @@ use pyo3::types::{PyBytes, PyDict};
 
 use roadgen_carla::assets as models;
 use roadgen_carla::inspect::{inspect, Limits};
+use roadgen_carla::levels;
 use roadgen_carla::parts::{self, Files, Part};
 use roadgen_core::arena::Arena;
 use roadgen_core::asset::{
-    Asset, AssetMode, Attachment, Evidence, EvidenceKind, JoinMode, JoinTarget, MarkingStyle, Note,
-    Placement, Provenance,
+    Asset, AssetMode, Attachment, Evidence, EvidenceKind, JoinMode, JoinTarget, Level,
+    MarkingStyle, Note, Placement, Provenance,
 };
 use roadgen_core::buildings::{Footprint, Frontage, Roof, RoofShape, Solid};
 use roadgen_core::geometry::Point3;
@@ -48,6 +49,7 @@ struct Change {
     collision: Option<String>,
     attachment: Option<Attachments>,
     provenance: Said,
+    levels: Option<HashMap<String, PathBuf>>,
 }
 
 /// What a call says of where a model came from; an empty word takes it away.
@@ -365,6 +367,18 @@ impl PyMap {
                 Attachments::Many(many) => many.into_iter().map(|held| held.inner).collect(),
             };
         }
+        if let Some(files) = change.levels {
+            asset.levels.clear();
+            for (word, file) in files {
+                let level = Level::parse(&word).ok_or_else(|| {
+                    let known = Level::ALL.map(Level::as_str).join(", ");
+                    PyValueError::new_err(format!("a level is one of {known}, not {word:?}"))
+                })?;
+                let uri = file.to_string_lossy().replace('\\', "/");
+                looked_at(&self.asset_root.join(&uri))?;
+                asset.levels.insert(level, uri);
+            }
+        }
         let said = change.provenance;
         for (held, word) in [
             (&mut asset.provenance.version, said.version),
@@ -419,6 +433,40 @@ fn looked_at(file: &std::path::Path) -> PyResult<Arc<Files>> {
         .map_err(|error| PyFileNotFoundError::new_err(format!("{}: {error}", file.display())))
 }
 
+/// A model at each level that is made of it, by its name, as the bytes of a `.glb`.
+#[pyfunction]
+pub fn _model_levels(py: Python<'_>, file: PathBuf) -> PyResult<Bound<'_, PyDict>> {
+    let made = py.detach(|| levels::made(&file)).map_err(value_error)?;
+    let out = PyDict::new(py);
+    for (level, bytes) in made {
+        out.set_item(level.as_str(), PyBytes::new(py, &bytes))?;
+    }
+    Ok(out)
+}
+
+/// What a model takes: its vertices, its triangles, and of each of its pictures the digest
+/// and how many texels wide and high it is.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+pub fn _model_cost(file: PathBuf) -> PyResult<(usize, usize, Vec<(String, (u32, u32))>)> {
+    let model = models::load(&file).map_err(value_error)?;
+    let pictures = model.images.iter().filter_map(|image| {
+        let [wide, high] = levels::picture_size(&image.bytes)?;
+        Some((models::digest(&image.bytes), (wide, high)))
+    });
+    Ok((
+        model.mesh.positions.len(),
+        model.mesh.triangle_count(),
+        pictures.collect(),
+    ))
+}
+
+/// How many texels wide and high a PNG or a JPEG is.
+#[pyfunction]
+pub fn _picture_size(file: PathBuf) -> PyResult<Option<(u32, u32)>> {
+    Ok(levels::picture_size(&std::fs::read(file)?).map(|[wide, high]| (wide, high)))
+}
+
 /// The bytes of `file`, which a model has as `name`, with other names for the files it
 /// names; and which of those it did.
 #[pyfunction]
@@ -455,6 +503,11 @@ fn asset_dict<'py>(py: Python<'py>, asset: &Asset) -> PyResult<Bound<'py, PyDict
     out.set_item("method", from.method.as_deref())?;
     out.set_item("source", from.source.as_deref())?;
     out.set_item("observations", &from.observations)?;
+    let levels = PyDict::new(py);
+    for (level, file) in &asset.levels {
+        levels.set_item(level.as_str(), file)?;
+    }
+    out.set_item("levels", levels)?;
     // As `add_asset` takes it: none, the one, or the list.
     let wrapped = |inner: &Attachment| PyAttachment {
         inner: inner.clone(),
@@ -517,6 +570,9 @@ impl PyMap {
     /// the model came from: which one it is, how and from what it was made, and what it was
     /// seen in. Nothing is worked out from them.
     ///
+    /// `levels` has the files of plainer models of the same thing, by `middle`, `low` and
+    /// `proxy`, for a `Detail` to draw it by from far away.
+    ///
     /// The same `asset_id` again puts the new model in place of the old one.
     #[pyo3(signature = (
         asset_id,
@@ -535,6 +591,7 @@ impl PyMap {
         method = None,
         source = None,
         observations = None,
+        levels = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn add_asset(
@@ -555,6 +612,7 @@ impl PyMap {
         method: Option<String>,
         source: Option<String>,
         observations: Option<Vec<String>>,
+        levels: Option<HashMap<String, PathBuf>>,
     ) -> PyResult<String> {
         let id = self::asset_id(asset_id)?;
         let elements = elements.unwrap_or_default();
@@ -576,6 +634,7 @@ impl PyMap {
             collision: None,
             attachments: Vec::new(),
             provenance: Provenance::default(),
+            levels: BTreeMap::new(),
         };
         if let ([only], true) = (&elements[..], unplaced) {
             let only = element(only)?;
@@ -615,6 +674,7 @@ impl PyMap {
                     source,
                     observations,
                 },
+                levels,
             },
         )?;
         self.note(Note::Asset(Box::new(asset)));
@@ -667,6 +727,7 @@ impl PyMap {
         method = None,
         source = None,
         observations = None,
+        levels = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn update_asset(
@@ -687,6 +748,7 @@ impl PyMap {
         method: Option<String>,
         source: Option<String>,
         observations: Option<Vec<String>>,
+        levels: Option<HashMap<String, PathBuf>>,
     ) -> PyResult<()> {
         let asset = self.asset_held(asset_id)?;
         let asset = self.changed(
@@ -709,6 +771,7 @@ impl PyMap {
                     source,
                     observations,
                 },
+                levels,
             },
         )?;
         self.note(Note::Asset(Box::new(asset)));

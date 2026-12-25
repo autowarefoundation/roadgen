@@ -30,6 +30,7 @@ two, and what an agent needs to go round the loop of *look, change, look again*.
 | `roadgen.frames` | transforms, cameras, Unreal's axes | nothing |
 | `roadgen.environment` | the sky, the sun, the air | nothing |
 | `roadgen.scene` | the scene as data, and what is different in it | nothing (numpy for `arrays`) |
+| `roadgen.detail` | what of it is loaded, and how plain | nothing |
 | `roadgen.blender` | that scene in Blender, and rendered | the `bpy` package, or a `blender` |
 | `roadgen.evaluate`, `roadgen.fitting` | numbers from observations, and back | numpy |
 | `roadgen.appearance` | photographs, laid on the scene | numpy, Pillow |
@@ -332,6 +333,53 @@ triangle is in one tile, and the vertices along a border are the same numbers on
 Each mesh has its vertices about a point of its own, so single precision is enough far
 from the origin. `region=(west, south, east, north)` loads part of a map.
 
+### What a camera needs of it
+
+A `roadgen.detail.Detail` leaves out of a scene what its cameras do not see, and draws what
+is far with fewer triangles:
+
+```python
+from roadgen.detail import Detail
+
+manager.detail = Detail(reach=400.0, memory=4e9)
+scene.set_camera("front", camera=camera)
+scene.update()                     # tiles are loaded and let go as the camera moves
+
+with scene.whole():                # all of it, as it is, to measure or compare
+    scene.render("evaluation/")
+```
+
+- With `reach`, a tile is loaded if a camera has it in view within that many metres, or if it
+  is within `around` metres of one. Without, everything is.
+- Things are `original`, `middle`, `low` or `proxy` by their distance, `distances`, for a
+  focal length of 1000 pixels. `level="original"` has everything as it is, and any other
+  word everything at that one.
+- `keep` are the classes that are always as they are, beyond `reach` too where they are in
+  view: roads, markings, pavements, kerbs, lights and signs, unless it is told others.
+- `triangles` and `memory` are what there is room for. The farthest is brought down first,
+  then pictures are halved, then the farthest is left out; `manager.levels.report` says what
+  came of it, and `over` if it is still too much. `texture_size` limits pictures from the
+  start, but not those of lights, signs and markings. The memory is an estimate: 48 bytes a
+  vertex, 100 a triangle, 4 a texel, and a mesh or picture many have once.
+
+An asset's levels are made when they are first wanted, by collapsing edges, and are kept in the
+manager's `cache` until they are more than `Detail(cache=…)` bytes. A glTF's materials go with
+them whole. A model whose parts are not joined to one another, a tree's leaves, is its box at
+`proxy`. Yours are used instead where there are any:
+`m.add_asset(…, levels={"middle": "house-1.glb", "low": "house-2.glb"})`. Of generated meshes,
+land, buildings and trees have a `middle` and a `low` level, whose open edges are the
+original's, so that tiles at two levels meet.
+
+The scene is what is thinned out, and never the map: `manager.whole()` is all of it, and is what
+a project saves and compares. `session.apply(project.update())` goes by the project's cameras,
+and `scene.update()` by the scene's. An object that is let go and comes back has the number it had.
+`Mesh.simplified(share, error)` is there for other uses, and `detail.SpatialIndex` finds what is
+near a point or in a region.
+
+On 20 000 assets of five models along 80 km of road, choosing takes 0.05 s with a `reach` of
+300 m and 0.2 s for all of it, once the levels are made. Making the three for a model of
+490 000 triangles takes 4 s.
+
 ### How long it takes
 
 On four cores of a 2.1 GHz Xeon with no graphics card, Blender 5.3.1, an optimised build,
@@ -513,8 +561,7 @@ give points, pictures and poses.
 
 ## What it does not do
 
-- A Blender session draws the whole scene the manager looks at. Tiles are not loaded and let go
-  by where a camera is, and what a user undoes in Blender's window is not followed: `resync`.
+- What a user undoes in Blender's window is not followed by a session: `resync`.
 - An edit makes only the land it reaches again if the ground is fixed and there is no pit, heap,
   river, corridor, bridge or tunnel on the map; the whole of it otherwise. Every element of
   the IR is built again after any edit but an asset's.
@@ -533,7 +580,10 @@ give points, pictures and poses.
   by its full path is renamed in the copy, but not in a `.glb`: there is a warning.
 - A map with the digest of an `.obj` or `.gltf` alone, from before the digest was of all of
   a model's files, does not say that a picture changed until the asset's `file` is given again.
-- There are no levels of detail; tiles and `region` are what keeps a large scene small.
+- A coarser level that is made has one set of texture coordinates and is one object, without
+  the model's own nodes. What joins an asset to the ground is the original's at every level.
+- The `memory` of a `Detail` is not read from a GPU: it is what the caller says there is, and
+  what is counted against it is an estimate.
 - An asset's `collision` model is kept with the map and is not written to CARLA's package,
   which says so: CARLA makes its own.
 - Photographs are undistorted beforehand, and their poses are taken as they are: nothing

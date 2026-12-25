@@ -92,6 +92,9 @@ message Asset {
   repeated Attachment further_attachments = 11;
   // Where the model came from, if anybody said.
   optional Provenance provenance = 12;
+  // Files, each as `uri` is, of the same model with fewer triangles, if there are any: by
+  // `middle`, `low` and `proxy`, which is hardly more than its size and its colour.
+  map<string, string> levels = 13;
 }
 
 // Where a model came from, in the words of whoever put it on the map.
