@@ -5,7 +5,7 @@ import math
 
 import pytest
 
-from roadgen.environment import PRESETS, Environment, sun_position
+from roadgen.environment import PRESETS, WEATHERS, Environment, sun_position
 
 
 def test_every_preset_is_one_and_survives_a_file(tmp_path):
@@ -79,3 +79,59 @@ def test_the_sun_is_where_the_almanac_has_it():
 def test_an_azimuth_is_a_compass_s():
     east = Environment(sun_azimuth_deg=90, sun_elevation_deg=0).sun_direction()
     assert east == pytest.approx((1, 0, 0), abs=1e-12)
+
+
+def test_a_later_setting_is_written_only_where_it_says_something():
+    assert "hdri" not in Environment().to_dict() and "fog" not in Environment().to_dict()
+    said = Environment(fog="volume", fog_height=40, sun_temperature_k=3000)
+    assert Environment.from_dict(said.to_dict()) == said
+
+
+def test_the_light_is_of_one_picture_and_the_background_of_another(tmp_path):
+    day, field = tmp_path / "day.hdr", tmp_path / "field.hdr"
+    for file in (day, field):
+        file.write_bytes(b"")
+    lit = Environment(sun=True).replace(hdri=field)
+    # It has its own sun in it.
+    assert not lit.sun and lit.skybox is None
+    assert lit.replace(skybox=day).hdri == str(field)
+    with pytest.raises(ValueError, match="a world"):
+        world = tmp_path / "a.blend"
+        world.write_bytes(b"")
+        Environment(hdri=world)
+
+
+def test_the_hour_moves_the_sun_and_nothing_else():
+    dull = Environment.preset("clear").with_weather("overcast")
+    noon = datetime.datetime(2024, 6, 21, 3, tzinfo=datetime.timezone.utc)
+    moved = dull.with_sun_at(noon, 35.0, 135.0)
+    assert moved.sun_elevation_deg == pytest.approx(78.4, abs=0.2)
+    before, after = dull.to_dict(), moved.to_dict()
+    assert {k for k in after if after[k] != before[k]} == {"sun_azimuth_deg", "sun_elevation_deg"}
+    night = dull.with_sun_at(noon + datetime.timedelta(hours=12), 35.0, 135.0)
+    assert not night.sun and night.with_sun_at(noon, 35.0, 135.0).sun
+
+
+def test_the_weather_is_of_any_hour():
+    evening = Environment.preset("sunset")
+    for name in WEATHERS:
+        there = evening.with_weather(name)
+        assert there.sun_azimuth_deg == evening.sun_azimuth_deg
+        assert there.sun_strength <= evening.sun_strength
+    assert evening.with_weather("clear") == evening
+    rain = evening.with_weather("rain")
+    # Greyer, and as bright as the whole was, less what the clouds keep.
+    assert max(rain.horizon) - min(rain.horizon) < 0.2 * max(evening.horizon)
+    with pytest.raises(ValueError, match="no weather"):
+        evening.with_weather("hail")
+
+
+def test_a_temperature_is_a_colour():
+    assert Environment(sun_color=(1, 1, 1)).sun_light() == (1, 1, 1)
+    red, white, blue = (
+        Environment(sun_color=(1, 1, 1), sun_temperature_k=k).sun_light()
+        for k in (2500, 6500, 12000)
+    )
+    # Rec. 709's white is daylight at 6500 K, which a glowing body is nearly.
+    assert white == pytest.approx((1, 1, 1), abs=0.09)
+    assert red[0] == 1 and red[2] < 0.2 and blue[2] == 1 and blue[0] < 0.7

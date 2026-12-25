@@ -377,6 +377,21 @@ def test_the_environment_is_the_daylight_of_the_level(town, tmp_path, monkeypatc
     haze = actors["ExponentialHeightFog"]
     haze = haze.get_component_by_class(unreal.ExponentialHeightFogComponent).settings
     assert 2 ** (-haze["fog_density"] / 10) == pytest.approx(math.exp(-0.01))
+    # The light may be of another picture than what is seen.
+    other = tmp_path / "noon.hdr"
+    other.write_bytes(b"#?RADIANCE noon\n")
+    held.environment = held.environment.replace(hdri=other, hdri_rotation_deg=20.0, fog="volume")
+    monkeypatch.setenv(
+        "ROADGEN_ENVIRONMENT", held.export_carla(tmp_path / "Import", name="T")["sky"]
+    )
+    runpy.run_path(str(SCRIPT.with_name("_unreal_sky.py")))
+    actors = {actor.kind.__name__: actor for actor in unreal.actors}
+    light = actors["SkyLight"].get_component_by_class(unreal.SkyLightComponent).settings
+    assert light["cubemap"].settings["data"] == other.read_bytes()
+    assert light["source_cubemap_angle"] == 20.0 and "StaticMeshActor" in actors
+    haze = actors["ExponentialHeightFog"]
+    haze = haze.get_component_by_class(unreal.ExponentialHeightFogComponent).settings
+    assert haze["enable_volumetric_fog"]
     # And with it gone, what was its own is gone from the level.
     monkeypatch.setenv("ROADGEN_ENVIRONMENT", "")
     runpy.run_path(str(SCRIPT.with_name("_unreal_sky.py")))

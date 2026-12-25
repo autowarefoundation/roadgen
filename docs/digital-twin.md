@@ -29,6 +29,7 @@ two, and what an agent needs to go round the loop of *look, change, look again*.
 | `roadgen.modeling` | small models from Python, as `.glb` | nothing |
 | `roadgen.frames` | transforms, cameras, Unreal's axes | nothing |
 | `roadgen.environment` | the sky, the sun, the air | nothing |
+| `roadgen.lens` | what a real camera's lens does to a picture, there and back | numpy |
 | `roadgen.scene` | the scene as data, and what is different in it | nothing (numpy for `arrays`) |
 | `roadgen.detail` | what of it is loaded, and how plain | nothing |
 | `roadgen.renders` | pictures that are not made twice | numpy |
@@ -219,7 +220,7 @@ look = project.appearance                      # or Appearance(manager, folder)
 look.add_ground("crossing", position=(40, 0, 0), size=(20, 20), pixel=0.02)
 look.add_wall("shop", position=(30, 10, 3), size=(8, 6), normal=(0, -1, 0))
 look.add_asset("asset/kiosk", pixels=1024)     # in the model's own UVs
-for camera, file, mask in log:                 # undistorted, `roadgen.frames.Camera`
+for camera, file, mask in log:                 # `roadgen.frames.Camera`, with its lens
     look.observe(Observation(camera, file, mask=mask))
 look.balance()                                 # one exposure, one white
 look.apply()                                   # overlays and looks of the scene
@@ -233,7 +234,10 @@ it through the scene, so what is behind a wall is not painted with the wall. Nor
 on, how near and how far from the picture's edge they are, times the `quality` given:
 
 - They are put together by their `median`, which a car that nobody masked in one of five
-  photographs does not change, or by `mean` or `best`: `Appearance(how=)`.
+  photographs does not change, or by `mean` or `best`: `Appearance(how=)`. `blend` takes the
+  fine detail of the best view that agrees with the median, on the mean colour of all that do over half a
+  metre round: as sharp as one photograph where poses are a little off, and with no line where
+  the next one begins.
 - Drives on other days are added to the same canvas. An observation of a name again is in
   place of the first, and `forget(name)` takes it out.
 - `balance()` compares photographs where they show the same, and finds what each one's
@@ -425,10 +429,11 @@ The last line does grow, by about 7 ms a kilometre of road: every element is sti
 what the map was told, and has its digest compared. That is what there is left to do again
 whatever was edited.
 
-`python examples/benchmark_scene.py --blocks 2 6 --assets 1000 --render` measures it,
-`--worker` the same in a process of its own, and
-`--no-blender` the map's side alone, for `--blocks 20` and more. The file of `--out` has the
-stages too.
+`python examples/benchmark_scene.py --blocks 2 6 --assets 1000 --render` measures it, each part of
+an edit by itself, a hundred edits in a row, tiles that come and go with a camera, and a checkpoint;
+`--against` an earlier `--out` says what changed. `--worker` measures the same in a process of
+its own, and `--no-blender` the map's side alone, for `--blocks 20` and more. The file of `--out`
+has the stages too.
 
 ## The sky
 
@@ -437,7 +442,24 @@ file. `skybox=` takes an `.hdr`, an `.exr`, a panorama, six faces of a cube, or 
 whose world it is. What a camera sees (`background_strength`) and what lights the scene
 (`ambient_strength`) are apart. A photograph's sky has its own sun, so it is given no other
 unless one is asked for. `Environment.at(time, latitude, longitude)` puts the sun where it
-was. The sky has no shape: depth is infinite there, its class is `sky`, and changing it is
+was, and `environment.with_sun_at(…)` does that to one that is there already. Each of these is
+changed by itself, and none makes a mesh again:
+
+| What | Setting |
+| --- | --- |
+| the background | `skybox`, `rotation_deg`, `background_strength`; or `zenith`, `horizon`, `ground`, `cloudiness` |
+| the light round it | `hdri`, `hdri_rotation_deg`, `ambient_strength`: the background's own unless given |
+| the sun | `sun_azimuth_deg`, `sun_elevation_deg`, `sun_strength`, `sun_color`, `sun_temperature_k`, `sun_angle_deg` |
+| the time | `with_sun_at(when, latitude, longitude)` |
+| the weather | `with_weather("cloudy")`, `overcast`, `rain`, `fog`: of a clear sky of any hour |
+| the fog | `fog_density`, `fog_color`, `fog` |
+| the picture | `exposure`, `white_balance_k`, `view_transform`, `gamma` |
+
+`fog="depth"` is put over the finished picture by how far everything is: quick, and with no light
+in it. `fog="volume"` is a box of air, `fog_height` high, that Blender follows the light through:
+the sun fades and glows in it. It wants some 10 times the samples. Either lets through
+`exp(-fog_density * metres)`. The weather is light and air: no rain falls, and a wet road is a
+look of its material or an overlay. The sky has no shape: depth is infinite there, its class is `sky`, and changing it is
 one operation.
 
 ## Frames
@@ -452,13 +474,45 @@ one operation.
 | Blender | the map's | the same numbers |
 | Unreal, CARLA | y south, left-handed, cm | `frames.to_unreal` |
 
-`Camera.along(poses, mount)` is a camera at each of a log's poses, with its time. There is no
-lens distortion: undistort the photograph, and compare with that.
+`Camera.along(poses, mount)` is a camera at each of a log's poses, with its time.
+
+### Lenses
+
+A camera is a pinhole unless its `model` is `brown_conrady` or `fisheye` (equidistant), with
+the `distortion` in OpenCV's numbers and order. What it sees is compared in either of two ways:
+
+```python
+from roadgen import lens
+from roadgen.frames import Camera
+
+front = Camera("front", 1920, 1080, fx=1100, cx=955, cy=546, pose=camera_to_map,
+               model="brown_conrady", distortion=(-0.31, 0.12, 0.0004, -0.0002, -0.02))
+
+scene.render("as_taken/", [front])                          # the lens is in the render
+
+straight = lens.undistorted(front)                          # or it is taken out of the photograph
+photograph = lens.remap(photograph, front, straight, "rgb")
+labels = lens.remap(labels, front, straight, "semantic")    # the nearest: no class is made up
+scene.render("straight/", [straight])
+```
+
+`project.evaluate` and `Appearance` do the second for themselves when they are given a
+photograph through a lens. What a lens does not see, or bends back over what is there already, is
+no part of the picture: black, 0 in each mask, and `lens.covers` says where.
+
+A picture through a lens is put together from pinhole renders, one where the view is less than
+120° across and otherwise the sides of a cube, so it takes longer than a flat one. All its passes
+are of the same rays. A depth or a number is that of the nearest of pixels half as wide, never a
+mixture; so an edge is right to a quarter of a pixel or so.
 
 ## Rendering
 
 `scene.render(out, passes=…)` writes `rgb`, `depth`, `normal`, `semantic`, `instance` and
-`element`, the last being which IR element each pixel is of. The masks are one exact sample
+`element`, the last being which IR element each pixel is of. On request there are `albedo` and
+`roughness`, which have no light in them, `material` and `asset`, numbered as `renders.json` says,
+`position` on the map, `object_position` within the object, and `flow` to the next of the
+cameras: where the point is in that one's picture, in pixels from here. The flow is the camera's
+movement alone, since nothing in the scene moves, and says nothing of what hides what. The masks are one exact sample
 a pixel, with no blending at an edge. `blender.bev_camera` looks straight down.
 `quality="preview"` is quick and `"final"` is not; `scale`, `region` and `cameras` do less of
 it. Cycles on the processor is the default and is what is tested; `gpu=True` asks for a
@@ -506,7 +560,8 @@ scene.render("c/")                       # all of it: for a last comparison
 
 A picture is known by the revision of the scene, the environment, what a `Detail` asks for, the
 camera with its pose and size, the engine, every setting, the pass, and the versions of Blender
-and of the code that draws. The same again is taken from the cache, in every mode and by any process, with its
+and of the code that draws; and all but `rgb` whatever the environment is, since what a pixel is of
+is so in any light. The same again is taken from the cache, in every mode and by any process, with its
 instance and element numbers made those of the scene that takes it.
 
 After a change, `mode` says what else is not made again:
@@ -771,7 +826,7 @@ give points, pictures and poses.
 - A model that is bent to the ground or replaces one `component` has no solids and no levels
   in CARLA's package, and `carla_notices` says so. How far off each level is drawn from there
   is what Unreal works out, and not a `Detail`'s distances.
-- Photographs are undistorted beforehand, and their poses are taken as they are: nothing
+- The poses of photographs are taken as they are, and so are the numbers of their lenses: nothing
   is registered to the map, so a pose that is 5 cm off paints 5 cm off. No real drive was
   tried; the tests photograph scenes whose colours are known.
 - A canvas is up to 8192 texels on a side. The upright sides of a kerb under a canvas on

@@ -21,7 +21,7 @@ _STATES = 8
 # Pictures are kept as soon as so many cameras are done.
 _BATCH = 16
 # The passes that have in them the numbers of things.
-_NUMBERED = ("instance", "element")
+_NUMBERED = ("instance", "element", "material", "asset")
 
 
 class RenderCache:
@@ -68,6 +68,10 @@ class RenderCache:
             told = scene._read_json(self._told(key))
             kept = os.path.join(self.folder, told["file"])
             was = told.get("numbers", {}) if kind in _NUMBERED else {}
+            if kind == "material":
+                # Whoever draws gives those their numbers, and here nobody drew.
+                for name in was:
+                    numbers.setdefault(name, len(numbers) + 1)
             if all(numbers.get(name) == number for name, number in was.items()):
                 shutil.copyfile(kept, path)
             elif all(name in numbers for name in was):
@@ -133,35 +137,50 @@ def render(session, cache, stamp, mode, cameras, passes, out, settings):
     numbers = {
         "instance": {name: session.numbers.objects[name]["number"] for name in state.objects},
         "element": session.numbers.elements,
+        "material": session.numbers.materials,
+        "asset": session.numbers.assets,
     }
-    names = {kind: {number: name for name, number in numbers[kind].items()} for kind in _NUMBERED}
+    # What a pixel is of is so in any light: only the colours are of the environment.
+    dark = {**stamp, "revision": state.things, "environment": None}
     out_of, patches, jobs, keys = [], {}, {}, {}
     for camera in cameras:
-        view = {key: value for key, value in camera.items() if key != "name"}
+        view = {key: value for key, value in camera.items() if key not in ("name", "flow_to")}
+        following = {**view, "flow_to": camera.get("flow_to")}
         made, reached, windows = {}, {}, {}
         for kind in passes:
             path, of = os.path.join(out, scene.picture_file(camera, kind)), (view, settings, kind)
-            key, seen = scene._digest([stamp, *of]), scene._digest(of)
+            if kind == "flow":
+                of = following, settings, kind
+            lit = kind == "rgb"
+            under = stamp if lit else dark
+            key, seen = scene._digest([under, *of]), scene._digest(of)
             here = kind, path, numbers.get(kind)
             how, revision = "cached", cache.take(key, *here)
             if revision is None and mode != "full" and seen in last:
                 was, stamped = last[seen]
-                if id(was) not in patches:
-                    patches[id(was)] = scene.ScenePatch.between(was, state)
-                if id(was) not in reached:
-                    reached[id(was)] = scene.reached(patches[id(was)], camera, mode)
-                window = reached[id(was)]
+                since = id(was), lit
+                if since not in patches:
+                    patches[since] = patch = scene.ScenePatch.between(was, state)
+                    if not lit:
+                        patch.operations = [
+                            held for held in patch.operations if held["op"] != "UPDATE_ENVIRONMENT"
+                        ]
+                if since not in reached:
+                    reached[since] = scene.reached(patches[since], camera, mode)
+                window = reached[since]
                 if window is None or (mode == "fast" and window != scene.EVERYWHERE):
                     how = "kept" if window is None else "patched"
                     revision = cache.take(scene._digest([stamped, *of]), *here)
             if revision is None:
-                how, revision, window = "drawn", state.revision, None
+                how, window = "drawn", None
                 keys[camera["name"], kind] = key, path
             if how in ("drawn", "patched"):
                 windows.setdefault(window, []).append(kind)
             if how in ("drawn", "cached"):
+                # What it was drawn from may have had another light, and this pass none.
+                revision = state.revision
                 last.pop(seen, None)
-                last[seen] = state, stamp
+                last[seen] = state, under
             made[kind] = {"how": how, "revision": revision}
         out_of.append(made)
         for window, kinds in windows.items():
@@ -171,6 +190,8 @@ def render(session, cache, stamp, mode, cameras, passes, out, settings):
             batch = asked[start : start + _BATCH]
             windows = {camera["name"]: window for camera, window in batch if window is not None}
             session._draw(out, [camera for camera, _ in batch], kinds, settings, windows)
+            # Of the materials, only now is every one's known.
+            names = {kind: {n: name for name, n in numbers[kind].items()} for kind in _NUMBERED}
             for name, kind in ((camera["name"], kind) for camera, _ in batch for kind in kinds):
                 if (name, kind) in keys:
                     key, path = keys[name, kind]

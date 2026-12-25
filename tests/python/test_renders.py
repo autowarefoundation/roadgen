@@ -164,8 +164,10 @@ def test_the_same_picture_is_made_once(scene, town, tmp_path):
     assert drawn([down(21)]) and drawn([{**down(20), "width": 50}])
     assert drawn(samples=3) and drawn(seed=1) and drawn(scale=0.5) and drawn(quality="final")
     assert drawn(region=(0, -50, 50, 50)) and drawn(denoise=True) and drawn(cache=False)
+    # Another light is only another picture of it: what is there is as it was.
     scene.set_environment(fog_density=0.01)
-    assert drawn()
+    foggy = how(scene.render(tmp_path / "c", [down(20)], **settings))
+    assert {kind for (_, kind), how_ in foggy.items() if how_ == "drawn"} == {"rgb"}
     scene.set_environment(fog_density=0.0)
     assert not drawn()
     town.update_asset("far", position=(80, 9, 0))

@@ -23,6 +23,7 @@ import math
 import os
 
 from . import evaluate as measures
+from . import lens as _lens
 from ._roadgen import semantic_classes
 from .evaluate import _numpy, statistics
 from .frames import Camera, Transform
@@ -711,7 +712,8 @@ def _pictures(out, seen, renders, revision, lpips):
             ((camera.cx + 0.5) / times - 0.5, other.cx),
             ((camera.cy + 0.5) / times - 0.5, other.cy),
         )
-        same = all(abs(a - b) <= 1e-3 * other.width for a, b in lens)
+        through = (camera.model, camera.distortion) != (other.model, other.distortion)
+        same = through or all(abs(a - b) <= 1e-3 * other.width for a, b in lens)
         if moved > 1e-3 or dot < 1.0 - 1e-8 or not same:
             out.fail(
                 "another-view",
@@ -724,6 +726,12 @@ def _pictures(out, seen, renders, revision, lpips):
             out.warn("another-revision", name, "%s was rendered from another scene" % name)
         shape = other.height, other.width
         of, found = {"camera": name}, {}
+        if through:
+            # One is through a lens and the other is not: the photograph is made to be as
+            # the render is. This is the camera with as many pixels as the render has.
+            (fx, _), (fy, _), (cx, _), (cy, _) = lens
+            size = {"width": other.width, "height": other.height}
+            small = {**camera.to_dict(), **size, "fx": fx, "fy": fy, "cx": cx, "cy": cy}
 
         def given(what, mix=False):
             picture = held.values.get(what)
@@ -733,7 +741,11 @@ def _pictures(out, seen, renders, revision, lpips):
                 picture = measures._picture(picture) if mix else measures._numbers(picture)
             elif mix:
                 picture = measures._picture(picture)
-            return _smaller(picture, shape, mix)
+            picture = _smaller(picture, shape, mix)
+            if through:
+                kind = "rgb" if mix else "semantic"
+                picture = _lens.remap(picture, small, other, kind)
+            return picture
 
         def rendered(kind):
             picture = renders.picture(name, kind)
@@ -751,6 +763,8 @@ def _pictures(out, seen, renders, revision, lpips):
             out.fail("another-size", held.id, str(wrong))
             continue
         kept = numpy.ones(shape, bool) if mask is None else mask
+        if through:
+            kept = kept & _lens.covers(small, other)
         elements = renders.picture(name, "element")
 
         def group(where, groups, errors):

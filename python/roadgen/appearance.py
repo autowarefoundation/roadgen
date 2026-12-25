@@ -25,7 +25,7 @@ import math
 import os
 import tempfile
 
-from . import _roadgen
+from . import _roadgen, lens
 from .evaluate import Surface, _numbers, _numpy, _picture
 from .frames import Camera, frame_of
 from .scene import (
@@ -55,13 +55,17 @@ NOTHING, UNOBSERVED, OBSERVED, COMPLETED = range(4)
 
 # A surface seen flatter than this is a smear, and not looked at.
 _FLATTEST = 0.08
+# Of `blend`: how far a view may be from the median, as a picture has it, and still be of the
+# same thing; and over how many metres a colour is of all the views.
+_AGREES, _ROUND = 0.15, 0.5
 _LARGEST = 8192
 
 
 class Observation:
     """A photograph, and what is known of it.
 
-    `image` is a file or an array of rows, undistorted, of the camera's size. `images` are
+    `image` is a file or an array of rows, of the camera's size; one that a lens distorts is
+    undistorted here, and so is all that comes with it. `images` are
     the other channels, by name, from whatever estimates them. `mask` is true, or up to 1,
     where the picture may be used: not on a vehicle or a pedestrian. `labels` is a picture
     of class numbers instead, those of `exclude` not being used. `depth` is how far along
@@ -83,7 +87,10 @@ class Observation:
         name=None,
         source="measured",
     ):
-        self.camera = camera if isinstance(camera, Camera) else Camera.from_dict(camera)
+        self.taken_by = camera if isinstance(camera, Camera) else Camera.from_dict(camera)
+        self.camera = self.taken_by
+        if lens.is_distorted(self.taken_by):
+            self.camera = lens.undistorted(self.taken_by)
         self.images = dict(images or {})
         if image is not None:
             self.images["color"] = image
@@ -112,6 +119,8 @@ class Observation:
         """How far each pixel may be used, from 0 to 1."""
         numpy = _numpy()
         out = numpy.ones((self.camera.height, self.camera.width), "f4")
+        if self.camera is not self.taken_by:
+            out[~lens.covers(self.taken_by, self.camera)] = 0.0
         if self.mask is not None:
             out *= self._sized(_picture(self.mask)[..., 0], "mask").astype("f4")
         if self.labels is not None:
@@ -127,7 +136,10 @@ class Observation:
                 "the %s of %r is %d by %d and its camera %d by %d"
                 % (what, self.name, *picture.shape[1::-1], self.camera.width, self.camera.height)
             )
-        return picture
+        if self.camera is self.taken_by:
+            return picture
+        kind = "rgb" if what in CHANNELS else "semantic"
+        return lens.remap(picture, self.taken_by, self.camera, kind)
 
     def told(self):
         """Where it is from, for whoever asks later what a texture was made of."""
@@ -254,8 +266,10 @@ class Canvas:
     def merged(self, channel, how="median", gains=None):
         """What the views of each texel come to, from 0 to 1 as the pictures were, and 0
         where there is none. `how` is `median`, by weight, which one view of a car that
-        went by does not change; `mean`; or `best`, the one of most weight. `gains` are
-        what the light of each observation is multiplied by."""
+        went by does not change; `mean`; `best`, the one of most weight; or `blend`, the
+        fine detail of the best of those that agree with the median, on the mean of them all
+        over half a metre round it: as sharp as one view, with no line where another begins.
+        `gains` are what the light of each observation is multiplied by."""
         numpy = _numpy()
         out = numpy.zeros((*self.shape, CHANNELS[channel]), "f4")
         rows, columns = numpy.nonzero(self.seen(channel))
@@ -270,7 +284,11 @@ class Canvas:
         if lit:
             if gains is not None and channel == "color":
                 values = values * gains[held["sources"][:, rows, columns]]
-        if how == "best":
+        if how == "blend" and channel != "normal":
+            values = self._blended(
+                values, weights, held["sources"][:, rows, columns], rows, columns
+            )
+        elif how == "best":
             best = weights.argmax(axis=0)
             values = values[best, numpy.arange(len(rows))]
         elif how == "mean" or channel == "normal":
@@ -278,11 +296,49 @@ class Canvas:
         elif how == "median":
             values = _median(values, weights)
         else:
-            raise ValueError("views are put together by median, mean or best")
+            raise ValueError("views are put together by median, mean, best or blend")
         if channel == "normal":
             values = _shown(_unit(values * 2.0 - 1.0))
         out[rows, columns] = _encoded(values) if lit else values
         return out
+
+    def _blended(self, values, weights, sources, rows, columns):
+        numpy = _numpy()
+        middle, each = _median(values, weights), numpy.arange(len(rows))
+        # One that has something else there, a car, is not the best however near it was.
+        off = numpy.abs(_encoded(values) - _encoded(middle)).max(axis=2)
+        agrees = (off < _AGREES) & (weights > 0.0)
+        shares = numpy.where(agrees, weights, 0.0)
+        best = shares.argmax(axis=0)
+        chosen = numpy.where(agrees[best, each], sources[best, each], -1)
+        mean = (values * shares[..., None]).sum(axis=0)
+        mean = numpy.where(
+            agrees.any(axis=0)[:, None],
+            mean / numpy.maximum(shares.sum(axis=0), 1e-12)[:, None],
+            middle,
+        )
+        out = middle.copy()  # where none agrees with it
+        reach = numpy.median(self.pitch[rows, columns])
+        reach = int(numpy.clip(round(_ROUND / max(reach, 1e-6)), 2, 256))
+        for source in numpy.unique(chosen[chosen >= 0]).tolist():
+            mine = chosen == source
+            # The part of the canvas that it is taken for, and what is round that.
+            top, low = max(rows[mine].min() - reach, 0), rows[mine].max() + reach + 1
+            left, right = max(columns[mine].min() - reach, 0), columns[mine].max() + reach + 1
+            its = (sources == source) & agrees
+            near = (rows >= top) & (rows < low) & (columns >= left) & (columns < right)
+            near &= its.any(axis=0)
+            slot = its.argmax(axis=0)
+            size = min(low, self.shape[0]) - top, min(right, self.shape[1]) - left
+            there = numpy.zeros(size, bool)
+            there[rows[near] - top, columns[near] - left] = True
+            # How far it is from the mean, but for what is fine.
+            apart = numpy.zeros((*size, values.shape[2]), "f4")
+            apart[there] = (mean - values[slot, each])[near]
+            apart = _smooth(apart, there, reach)
+            at = rows[mine] - top, columns[mine] - left
+            out[mine] = values[best[mine], each[mine]] + apart[at]
+        return numpy.maximum(out, 0.0)
 
 
 class PlaneCanvas(Canvas):
@@ -1129,6 +1185,31 @@ def _median(values, weights):
         each = numpy.arange(values.shape[1])
         out[:, channel] = (ranked[low, each] + ranked[high, each]) / 2
     return out
+
+
+def _smooth(picture, there, reach):
+    """The mean round each pixel of those that are `there`, over about `reach` pixels."""
+    numpy = _numpy()
+    share = there.astype("f8")
+    total = picture * share[..., None]
+    size = max(1, reach // 2)
+    # Twice over a square is over something rounder.
+    for _ in range(2):
+        for axis in (0, 1):
+            total, share = (_sums(held, axis, size) for held in (total, share))
+    return (total / numpy.maximum(share, 1e-9)[..., None]).astype("f4")
+
+
+def _sums(values, axis, size):
+    """The sum of the `size` on either side of each, and of it, along an axis."""
+    numpy = _numpy()
+    long = values.shape[axis]
+    ends = [(0, 0)] * values.ndim
+    ends[axis] = (1, 0)
+    so_far = numpy.pad(values.cumsum(axis=axis, dtype="f8"), ends)
+    at = numpy.arange(long)
+    last, first = numpy.minimum(at + size + 1, long), numpy.maximum(at - size, 0)
+    return so_far.take(last, axis=axis) - so_far.take(first, axis=axis)
 
 
 def _overlaps(canvas, most=200000):

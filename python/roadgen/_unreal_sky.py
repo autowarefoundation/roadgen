@@ -166,6 +166,8 @@ def daylight_sky():
     settings.set_editor_property("auto_exposure_max_brightness", 16.0)
     settings.set_editor_property("override_auto_exposure_bias", True)
     settings.set_editor_property("auto_exposure_bias", 0.0)
+    settings.set_editor_property("override_white_temp", True)
+    settings.set_editor_property("white_temp", 6500.0)
     if ENVIRONMENT:
         scene_sky(light, sun, capture, settings)
     volume.set_editor_property("settings", settings)
@@ -187,6 +189,7 @@ def scene_sky(light, sun, capture, settings):
     light.set_light_color(unreal.LinearColor(*said["sun_color"], 1.0))
     capture.set_editor_property("intensity", said["ambient_strength"])
     settings.set_editor_property("auto_exposure_bias", said["exposure"])
+    settings.set_editor_property("white_temp", said.get("white_balance_k", 6500.0))
 
     fog = one(unreal.ExponentialHeightFog, "ExponentialHeightFog")
     haze = fog.get_component_by_class(unreal.ExponentialHeightFogComponent)
@@ -195,38 +198,55 @@ def scene_sky(light, sun, capture, settings):
     haze.set_editor_property("fog_density", 10.0 * said["fog_density"] / math.log(2.0))
     haze.set_editor_property("fog_height_falloff", 0.001)
     haze.set_editor_property("fog_inscattering_luminance", unreal.LinearColor(*said["fog_color"], 1.0))
+    if said.get("fog") == "volume":
+        haze.set_editor_property("enable_volumetric_fog", True)
+        ahead = said.get("fog_anisotropy", 0.5)
+        haze.set_editor_property("volumetric_fog_scattering_distribution", ahead)
     for actor in (sun, fog):
         actor.set_editor_property("tags", [unreal.Name(DOME)])
-    if said["skybox"]:
-        surround(said, capture)
+    seen = sky_picture(said["skybox"], "T_Sky")
+    lit = sky_picture(said.get("hdri"), "T_SkyLight")
+    by = said["rotation_deg"]
+    if lit is not None:
+        by = said.get("hdri_rotation_deg", by)
+    if seen is not None or lit is not None:
+        capture.set_editor_property("real_time_capture", False)
+        capture.set_editor_property("source_type", unreal.SkyLightSourceType.SLS_SPECIFIED_CUBEMAP)
+        capture.set_editor_property("cubemap", lit or seen)
+        capture.set_editor_property("source_cubemap_angle", by)
+    if seen is not None:
+        surround(said, seen)
 
 
-def surround(said, capture):
-    """The picture of a sky, on a dome behind everything and as what the sky light casts."""
-    path = os.path.join(os.path.dirname(ENVIRONMENT), said["skybox"])
+def sky_picture(file, called):
+    """A picture of a sky as a cube of Unreal's, or `None` if there is none."""
+    if not file:
+        return None
+    path = os.path.join(os.path.dirname(ENVIRONMENT), file)
     folder = "/Game/%s/Static/Sky" % os.environ["ROADGEN_PACKAGE"]
     task = unreal.AssetImportTask()
     for name, value in {
         "filename": path,
         "destination_path": folder,
-        "destination_name": "T_Sky",
+        "destination_name": called,
         "automated": True,
         "replace_existing": True,
         "save": True,
     }.items():
         task.set_editor_property(name, value)
-    tools = unreal.AssetToolsHelpers.get_asset_tools()
-    tools.import_asset_tasks([task])
-    assets, library = unreal.EditorAssetLibrary, unreal.MaterialEditingLibrary
-    cube = assets.load_asset(folder + "/T_Sky")
+    unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
+    cube = unreal.EditorAssetLibrary.load_asset(folder + "/" + called)
     if not isinstance(cube, unreal.TextureCube):
         say("%s did not come in as a sky; the atmosphere stays" % path)
-        return
-    capture.set_editor_property("real_time_capture", False)
-    capture.set_editor_property("source_type", unreal.SkyLightSourceType.SLS_SPECIFIED_CUBEMAP)
-    capture.set_editor_property("cubemap", cube)
-    capture.set_editor_property("source_cubemap_angle", said["rotation_deg"])
+        return None
+    return cube
 
+
+def surround(said, cube):
+    """The picture of a sky on a dome behind everything."""
+    folder = "/Game/%s/Static/Sky" % os.environ["ROADGEN_PACKAGE"]
+    tools = unreal.AssetToolsHelpers.get_asset_tools()
+    assets, library = unreal.EditorAssetLibrary, unreal.MaterialEditingLibrary
     if assets.does_asset_exist(folder + "/M_Sky"):
         material = assets.load_asset(folder + "/M_Sky")
         library.delete_all_material_expressions(material)

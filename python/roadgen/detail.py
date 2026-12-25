@@ -27,6 +27,7 @@ from .scene import (
     _in_view,
     _keys,
     _plain,
+    _pinholes,
     _planes,
     _touches,
     _write,
@@ -175,7 +176,7 @@ class _Eye:
 
     def __init__(self, camera):
         held = _camera(camera)
-        self.planes = _planes(held)
+        self.planes = [_planes(part) for part in _pinholes(held)]
         self.flat = isinstance(held, dict)
         if self.flat:
             self.at = held["position"]
@@ -185,7 +186,8 @@ class _Eye:
             self.at, self.scale = held.pose.position, 1000.0 / max(held.fx, held.fy)
 
     def sees(self, box):
-        return _in_view(self.planes, _corners(box))
+        corners = _corners(box)
+        return any(_in_view(planes, corners) for planes in self.planes)
 
     def reaches(self, box, reach, around):
         near = _apart(self.at, box)

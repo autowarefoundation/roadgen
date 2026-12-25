@@ -492,3 +492,60 @@ def test_every_kind_of_picture_is_laid_on(town, tmp_path):
     scene.render(tmp_path, [down()], passes=("rgb",), samples=4)
     seen = scene._pixels(str(tmp_path / "down_rgb.png"))
     assert at(36, -1.5) > 0.6
+
+
+def test_the_light_the_fog_and_the_picture_are_each_changed_alone(town, scene, tmp_path):
+    def seen(name, **settings):
+        scene.set_environment("clear", **{"sun": False, **settings})
+        scene.render(tmp_path / name, [camera], passes=("rgb", "instance"), samples=32)
+        rgb = scene._pixels(str(tmp_path / name / "eye_rgb.png"))[..., :3]
+        numbers = numpy.load(tmp_path / name / "eye_instance.npy")
+        return rgb[:40][numbers[:40] == 0].mean(axis=0), rgb[140:].mean(axis=(0, 1))
+
+    camera = Camera("eye", 160, 160, 100, pose=Transform.looking_at((0, 0, 3), (30, 0, 1)))
+    # Blender works out where things are when it is asked to.
+    bpy.context.view_layer.update()
+    before, revision = fingerprint(), town.surface_revision
+    blue = tmp_path / "blue.png"
+    blender._write_png(blue, numpy.full((8, 16, 3), (0, 0, 255)))
+    sky, ground = seen("plain")
+    lit_sky, lit = seen("lit", hdri=blue)
+    assert numpy.abs(lit_sky - sky).max() < 0.02
+    assert lit[2] > 5 * lit[0] and ground[2] < 2 * ground[0]
+    back, ground_too = seen("back", skybox=blue, hdri=blue, ambient_strength=0.5)
+    assert back[2] > 0.9 and ground_too[2] < lit[2]
+    # A colder white makes all of it bluer.
+    cold = seen("cold", white_balance_k=3500)[1]
+    assert cold[2] / cold[0] > 1.3 * ground[2] / ground[0]
+    soft = seen("soft", view_transform="AgX")[1]
+    assert numpy.abs(soft - ground).max() > 0.02
+    assert town.surface_revision == revision
+    after = fingerprint()
+    for held in (before, after):
+        held.pop("RoadGen Sun", None)
+    assert after == before
+
+
+def test_a_volume_of_fog_takes_as_much_as_the_quick_one_says(town, scene, tmp_path):
+    def road(name, **settings):
+        # In no light but the box's own colour, to see what is left of it.
+        dark = dict(sun=False, zenith=(0, 0, 0), horizon=(0, 0, 0), ground=(0, 0, 0))
+        scene.set_environment("clear", **{**dark, **settings})
+        scene.render(tmp_path / name, [camera], passes=("rgb", "instance"), samples=16)
+        rgb = scene._pixels(str(tmp_path / name / "eye_rgb.png"))[..., :3]
+        return blender._scene._linear(rgb)[80, 80]
+
+    glow = tmp_path / "glow.png"
+    blender._write_png(glow, numpy.full((2, 2, 3), 255))
+    scene.manager.set_overlay("glow", None, (30, 1.75), (60, 30), emission_image=glow)
+    scene.update()
+    camera = Camera("eye", 160, 160, 100, pose=Transform.looking_at((10, 1.75, 30), (30, 1.75, 0)))
+    clear = road("none")
+    assert clear[0] > 0.9
+    far = math.hypot(20, 30)
+    thick = dict(fog_density=0.03, fog_height=60, fog_color=(0, 0, 0))
+    for kind in ("depth", "volume"):
+        left = road(kind, fog=kind, **thick)
+        assert left[0] / clear[0] == pytest.approx(math.exp(-0.03 * far), abs=0.02)
+    assert not [held for held in bpy.data.objects if "Fog" in held.name]
+    assert not [held for held in bpy.data.materials if "Fog" in held.name]

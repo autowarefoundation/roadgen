@@ -182,7 +182,8 @@ class Observations:
         **about,
     ):
         """A photograph and what is known of its pixels, as files or arrays of the camera's
-        size, undistorted. `camera` is the `Camera`, in the map, that took it.
+        size. `camera` is the `Camera`, in the map, that took it, with its lens if they are
+        not undistorted: it may be rendered through that, or as a pinhole of the same name.
 
         `labels` has a class at each pixel, and `classes` the number of each by RoadGen's
         names, those of `semantic_classes()`; a number that is not there is of no class of
