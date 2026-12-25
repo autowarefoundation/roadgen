@@ -15,6 +15,7 @@ use pyo3::types::{PyBytes, PyDict};
 use roadgen_carla::assets::{Model, ModelMaterial};
 use roadgen_carla::materials::MATERIALS;
 use roadgen_carla::measure::Measure;
+use roadgen_carla::raster::{self, View};
 use roadgen_carla::{SceneAsset, SceneMesh, Surface, SurfaceConfig};
 use roadgen_core::geometry::Point3;
 use roadgen_core::semantics::SemanticClass;
@@ -599,41 +600,9 @@ pub fn measure<'py>(
     Bound<'py, PyBytes>,
     Bound<'py, PyBytes>,
 )> {
-    let read = |data: &[u8], what: &str| -> PyResult<Vec<Point3>> {
-        if data.len() % 24 != 0 {
-            return Err(PyValueError::new_err(format!(
-                "{what} are three float64 each"
-            )));
-        }
-        let numbers: Vec<f64> = data
-            .chunks_exact(8)
-            .map(|held| f64::from_le_bytes(held.try_into().expect("eight bytes")))
-            .collect();
-        if numbers.iter().any(|number| !number.is_finite()) {
-            return Err(PyValueError::new_err(format!(
-                "{what} have to be finite numbers"
-            )));
-        }
-        Ok(numbers
-            .chunks_exact(3)
-            .map(|at| Point3::new(at[0], at[1], at[2]))
-            .collect())
-    };
-    let positions = read(vertices, "vertices")?;
-    let points = read(points, "points")?;
-    let corners: Vec<u32> = triangles
-        .chunks_exact(4)
-        .map(|held| u32::from_le_bytes(held.try_into().expect("four bytes")))
-        .collect();
-    if triangles.len() % 12 != 0 || corners.iter().any(|&c| c as usize >= positions.len()) {
-        return Err(PyValueError::new_err(
-            "triangles are three uint32 each, and each the place of a vertex",
-        ));
-    }
-    let corners: Vec<[u32; 3]> = corners
-        .chunks_exact(3)
-        .map(|t| [t[0], t[1], t[2]])
-        .collect();
+    let positions = points_of(vertices, "vertices")?;
+    let points = points_of(points, "points")?;
+    let corners = corners_of(triangles, positions.len())?;
     let (mut far, mut nearest) = (Vec::new(), Vec::new());
     let (mut heights, mut under) = (Vec::new(), Vec::new());
     py.detach(|| {
@@ -656,5 +625,77 @@ pub fn measure<'py>(
         PyBytes::new(py, &nearest),
         PyBytes::new(py, &heights),
         PyBytes::new(py, &under),
+    ))
+}
+
+/// Points from little-endian float64 triples.
+fn points_of(data: &[u8], what: &str) -> PyResult<Vec<Point3>> {
+    if data.len() % 24 != 0 {
+        return Err(PyValueError::new_err(format!(
+            "{what} are three float64 each"
+        )));
+    }
+    let numbers: Vec<f64> = data
+        .chunks_exact(8)
+        .map(|held| f64::from_le_bytes(held.try_into().expect("eight bytes")))
+        .collect();
+    if numbers.iter().any(|number| !number.is_finite()) {
+        return Err(PyValueError::new_err(format!(
+            "{what} have to be finite numbers"
+        )));
+    }
+    Ok(numbers
+        .chunks_exact(3)
+        .map(|at| Point3::new(at[0], at[1], at[2]))
+        .collect())
+}
+
+/// Triangles of `count` vertices from little-endian uint32 triples.
+fn corners_of(data: &[u8], count: usize) -> PyResult<Vec<[u32; 3]>> {
+    let corners: Vec<u32> = data
+        .chunks_exact(4)
+        .map(|held| u32::from_le_bytes(held.try_into().expect("four bytes")))
+        .collect();
+    if data.len() % 12 != 0 || corners.iter().any(|&c| c as usize >= count) {
+        return Err(PyValueError::new_err(
+            "triangles are three uint32 each, and each the place of a vertex",
+        ));
+    }
+    Ok(corners
+        .chunks_exact(3)
+        .map(|t| [t[0], t[1], t[2]])
+        .collect())
+}
+
+/// Which triangle is seen at each pixel of a picture, and how far away it is,
+/// `(triangles, depths)`: int32, -1 for none, and float64, infinite there; row by row.
+///
+/// `vertices` and `triangles` are as `measure` takes them, `x` right, `y` down and `z`
+/// away. `lens` is `(fx, fy, cx, cy, near)`; without it `x` and `y` are pixels already.
+#[pyfunction]
+#[pyo3(signature = (vertices, triangles, width, height, lens=None))]
+pub fn seen<'py>(
+    py: Python<'py>,
+    vertices: &[u8],
+    triangles: &[u8],
+    width: usize,
+    height: usize,
+    lens: Option<(f64, f64, f64, f64, f64)>,
+) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+    let positions = points_of(vertices, "vertices")?;
+    let corners = corners_of(triangles, positions.len())?;
+    let view = match lens {
+        None => View::Flat,
+        Some((fx, fy, cx, cy, near)) if near > 0.0 => View::Lens {
+            focal: [fx, fy],
+            middle: [cx, cy],
+            near,
+        },
+        Some(_) => return Err(PyValueError::new_err("nothing is seen nearer than 0")),
+    };
+    let out = py.detach(|| raster::seen(&positions, &corners, [width, height], view));
+    Ok((
+        PyBytes::new(py, &bytes(out.triangles.into_iter().map(i32::to_le_bytes))),
+        PyBytes::new(py, &bytes(out.depths.into_iter().map(f64::to_le_bytes))),
     ))
 }

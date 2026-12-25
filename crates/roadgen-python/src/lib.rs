@@ -3878,6 +3878,7 @@ fn _roadgen(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<assets::PyAttachment>()?;
     module.add_function(wrap_pyfunction!(scene::mesh_materials, module)?)?;
     module.add_function(wrap_pyfunction!(scene::measure, module)?)?;
+    module.add_function(wrap_pyfunction!(scene::seen, module)?)?;
     module.add_function(wrap_pyfunction!(scene::semantic_classes, module)?)?;
     module.add_function(wrap_pyfunction!(read_opendrive, module)?)?;
     module.add_function(wrap_pyfunction!(read_proto, module)?)?;

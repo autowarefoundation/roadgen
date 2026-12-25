@@ -339,3 +339,78 @@ def test_what_blender_reads_is_made_a_glb(town, tmp_path, kind):
     assert low == pytest.approx((9, 9, 0), abs=1e-5) and high == pytest.approx(
         (11, 11, 2), abs=1e-5
     )
+
+
+def test_photographs_are_seen_again_where_they_were_taken(town, tmp_path):
+    """Blender's own picture of a painted scene, laid on the plain one, is Blender's
+    picture of that: the camera, the meshes and the overlays are all of one frame."""
+    pytest.importorskip("PIL")
+    from roadgen.appearance import Appearance, Observation
+
+    town.add_building("hall", [(20, 10, 0), (28, 10, 0), (28, 18, 0), (20, 18, 0)], height=6.0)
+    light = dict(sun=False, zenith=(1, 1, 1), horizon=(1, 1, 1))
+    scene = blender.import_map(town, clear=True, tile_size=50.0)
+    scene.set_environment(**light)
+    pixels = numpy.zeros((6, 8, 3))
+    pixels[:3, :4] = (200, 40, 40)
+    pixels[:3, 4:] = (40, 200, 40)
+    pixels[3:, :4] = (40, 40, 200)
+    pixels[3:, 4:] = (190, 190, 30)
+    blender._write_png(tmp_path / "paint.png", pixels)
+    paint = tmp_path / "paint.png"
+    scene.manager.set_overlay("road", paint, (24, 0), (6, 3))
+    scene.manager.set_overlay(
+        "wall", paint, (24, 10, 3), (6, 4), normal=(0, -1, 0), classes=["building"], reach=0.5
+    )
+    scene.update()
+    eye = Camera("eye", 240, 180, 150, pose=Transform.looking_at((23, -7, 4), (24, 6, 1)))
+    scene.render(tmp_path / "painted", [eye], passes=("rgb",), samples=16)
+    painted = scene._pixels(str(tmp_path / "painted" / "eye_rgb.png"))[..., :3]
+
+    scene.manager.overlays.clear()
+    look = Appearance(scene.manager, tmp_path / "look")
+    look.add_ground("ground", (24, 0), (5, 2.5), pixel=0.05)
+    look.add_wall("front", (24, 10, 3), (5, 3.5), normal=(0, -1, 0), pixel=0.05)
+    seen = look.observe(Observation(eye, tmp_path / "painted" / "eye_rgb.png"))
+    assert set(seen) == {"ground", "front"}
+    look.apply()
+    assert set(scene.update().counts()) == {"UPDATE_TEXTURE"}
+    scene.render(tmp_path / "again", [eye], passes=("rgb",), samples=16)
+    again = scene._pixels(str(tmp_path / "again" / "eye_rgb.png"))[..., :3]
+    # The colours are lit a second time, so it is which is which that is compared.
+    # On the wall, between its windows.
+    places = [(x, y, 0) for x in (22.5, 25.5) for y in (0.7, -0.7)]
+    places += [(x, 10, z) for x in (22, 26) for z in (3.5, 2.5)]
+    for x, y, z in places:
+        u, v, _ = eye.project((x, y, z))
+        one, two = painted[round(v), round(u)], again[round(v), round(u)]
+        assert numpy.ptp(one) > 0.15
+        assert (one > one.mean()).tolist() == (two > two.mean()).tolist(), (x, y, z)
+
+
+def test_every_kind_of_picture_is_laid_on(town, tmp_path):
+    light = dict(sun=False, zenith=(1, 1, 1), horizon=(1, 1, 1))
+    scene = blender.import_map(town, clear=True, tile_size=50.0)
+    scene.set_environment(**light)
+    white, east = tmp_path / "white.png", tmp_path / "east.png"
+    blender._write_png(white, numpy.full((4, 4, 3), 255))
+    # Towards the top of the picture, which is laid with its top to the east.
+    blender._write_png(east, numpy.broadcast_to((128, 218, 218), (4, 4, 3)))
+    place = dict(position=(30, -1.5), size=(4, 2), heading=0.0)
+    scene.manager.set_overlay(
+        "all", image=white, normal_image=east, metallic_image=white, roughness_image=white, **place
+    )
+    scene.update()
+    scene.render(tmp_path, [down()], passes=("normal",))
+    scene.manager.set_overlay("all", emission_image=white, **place)
+    scene.set_environment(zenith=(0, 0, 0), horizon=(0, 0, 0))
+    scene.update()
+    scene.render(tmp_path, [down()], passes=("rgb",), samples=4)
+    seen = scene._pixels(str(tmp_path / "down_rgb.png"))
+    at = lambda x, y: seen[int((15 - y) / 0.25), int((x - 15) / 0.25), 0]  # noqa: E731
+    assert at(30, -1.5) > 0.6 and at(34, -1.5) < 0.05
+    scene.manager.set_look("road", metallic_image=white, opacity_image=white, emission_image=white)
+    scene.update()
+    scene.render(tmp_path, [down()], passes=("rgb",), samples=4)
+    seen = scene._pixels(str(tmp_path / "down_rgb.png"))
+    assert at(36, -1.5) > 0.6

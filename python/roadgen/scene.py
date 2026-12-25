@@ -74,7 +74,17 @@ _ARRAYS = (
     ("elements", "<i4", 1, "triangle_count"),
 )
 
-_PICTURES = {"image": "color", "normal_image": "normal", "roughness_image": "roughness"}
+_PICTURES = {
+    "image": "color",
+    "normal_image": "normal",
+    "roughness_image": "roughness",
+    "metallic_image": "metallic",
+    "emission_image": "emission",
+    "opacity_image": "opacity",
+}
+
+# Those of them that are light, as sRGB; the others are numbers.
+_LIGHT = ("color", "emission")
 
 
 def _digest(value):
@@ -505,7 +515,8 @@ class DependencyGraph:
                     self._add(name, element)
         for key, look in state.materials.items():
             pictures = list(look["images"].values())
-            pictures += [overlay["image"] for overlay in look["overlays"]]
+            for overlay in look["overlays"]:
+                pictures += [overlay[name] for name in _PICTURES if overlay.get(name)]
             for picture in pictures:
                 self._add("material:%s" % key, "image:%s" % picture["file"])
 
@@ -618,6 +629,9 @@ class SceneManager:
         normal_image=None,
         roughness_image=None,
         uv_scale=None,
+        metallic_image=None,
+        emission_image=None,
+        opacity_image=None,
     ):
         """What a surface looks like, in place of what was said of it before, and without
         changing its shape. `target` is one of `roadgen.mesh_materials`, one of
@@ -626,7 +640,8 @@ class SceneManager:
 
         `color` is linear RGB, and `image` a picture laid by the mesh's own UVs, which on
         generated ground are in metres along and across; `uv_scale` lays it that many
-        times as large. Nothing given takes the look away."""
+        times as large. The other pictures are of what they are called. Nothing given takes
+        the look away."""
         look = {}
         if color is not None:
             look["color"] = [float(value) for value in color]
@@ -637,13 +652,16 @@ class SceneManager:
         ):
             if value is not None:
                 look[name] = float(value)
-        for name, file in (
-            ("image", image),
-            ("normal_image", normal_image),
-            ("roughness_image", roughness_image),
-        ):
-            if file is not None:
-                look[name] = _existing(file)
+        look.update(
+            _pictures(
+                image=image,
+                normal_image=normal_image,
+                roughness_image=roughness_image,
+                metallic_image=metallic_image,
+                emission_image=emission_image,
+                opacity_image=opacity_image,
+            )
+        )
         self._target(target)
         if look:
             self.looks[target] = look
@@ -666,38 +684,63 @@ class SceneManager:
     def set_overlay(
         self,
         overlay_id,
-        image,
-        position,
-        size,
+        image=None,
+        position=None,
+        size=None,
         heading=0.0,
         opacity=1.0,
         roughness=None,
         classes=None,
         elements=None,
         reach=2.0,
+        normal=None,
+        normal_image=None,
+        roughness_image=None,
+        metallic_image=None,
+        emission_image=None,
+        opacity_image=None,
     ):
         """Lays a picture on the ground, straight down: `position` is its middle on the
         map, `(x, y)` or `(x, y, z)`; `size` its width and height in metres, the top of
         the picture towards `heading`, radians anticlockwise from east, so that `pi / 2`
         is north up. Its own transparency is kept, and `opacity` multiplies it.
-        `roughness` is what the ground is where the picture is: low for oil or water.
+        `roughness` is what the ground is where the picture is: low for oil or water. The
+        other pictures are of what they are called, each with its own transparency; a
+        `normal_image` is of directions in the picture's frame, right, up and out of it.
 
         It is on what is of `classes` — whatever is walked or driven on, unless said — or
         draws one of `elements`, and with a `z`, on what is within `reach` of it: the
-        road on the bridge and not the one below. The same `overlay_id` again is the same
+        road on the bridge and not the one below. With a `normal` it is laid on what faces
+        that way instead, a wall, with its top up. The same `overlay_id` again is the same
         overlay, changed. No mesh is, and what the map is exported to does not have it.
         """
         from ._roadgen import semantic_classes
 
-        position = [float(value) for value in position]
-        size = [float(value) for value in size]
+        position = [float(value) for value in position or ()]
+        size = [float(value) for value in size or ()]
         if len(position) not in (2, 3) or len(size) != 2 or min(size) <= 0.0:
             raise ValueError("an overlay has a position and a width and a height")
+        pictures = _pictures(
+            image=image,
+            normal_image=normal_image,
+            roughness_image=roughness_image,
+            metallic_image=metallic_image,
+            emission_image=emission_image,
+            opacity_image=opacity_image,
+        )
+        if not pictures:
+            raise ValueError("an overlay has a picture")
+        turned = {}
+        if normal is not None:
+            turned["normal"] = [float(value) for value in normal]
+            if len(position) != 3 or len(turned["normal"]) != 3 or not any(turned["normal"]):
+                raise ValueError("an overlay with a normal has a position (x, y, z)")
         unknown = set(classes or ()) - set(semantic_classes())
         if unknown:
             raise ValueError("no semantic classes %s" % sorted(unknown))
         self.overlays[str(overlay_id)] = {
-            "image": _existing(image),
+            **pictures,
+            **turned,
             "position": position,
             "size": size,
             "heading": float(heading),
@@ -907,7 +950,8 @@ class SceneManager:
         return look
 
     def _overlay(self, name, held):
-        return {**held, "id": name, "image": self._picture(held["image"])}
+        pictures = {key: self._picture(held[key]) for key in _PICTURES if key in held}
+        return {**held, "id": name, **pictures}
 
     def _picture(self, file):
         return {"file": file, "sha256": self._hash(file)}
@@ -1108,11 +1152,31 @@ class SceneManager:
         return out
 
 
+def _linear(values):
+    """What a picture's sRGB numbers are as light."""
+    import numpy
+
+    return numpy.where(values <= 0.04045, values / 12.92, ((values + 0.055) / 1.055) ** 2.4)
+
+
+def _encoded(light):
+    """Light as the sRGB numbers of a picture."""
+    import numpy
+
+    light = numpy.clip(light, 0.0, 1.0)
+    return numpy.where(light <= 0.0031308, light * 12.92, 1.055 * light ** (1 / 2.4) - 0.055)
+
+
 def _existing(file):
     file = os.path.abspath(os.fspath(file))
     if not os.path.isfile(file):
         raise FileNotFoundError(file)
     return file
+
+
+def _pictures(**files):
+    """Those of a look's pictures that are given, by their keyword."""
+    return {name: _existing(file) for name, file in files.items() if file is not None}
 
 
 def _touches(bounds, region):
@@ -1121,23 +1185,28 @@ def _touches(bounds, region):
     return low[0] <= east and high[0] >= west and low[1] <= north and high[1] >= south
 
 
+def _worn_by(overlay, kind, elements):
+    """Whether an overlay is for what is of that class and those elements, anywhere."""
+    if overlay["elements"] is not None:
+        return bool(set(overlay["elements"]).intersection(elements))
+    return kind in (overlay["classes"] or _GROUND)
+
+
 def _under(overlay, kind, elements, bounds):
     """Whether an overlay is on a mesh of that class and those elements, somewhere."""
-    if overlay["elements"] is not None:
-        if not set(overlay["elements"]).intersection(elements):
+    if not _worn_by(overlay, kind, elements):
+        return False
+    from .frames import frame_of
+
+    at, (width, height) = overlay["position"], overlay["size"]
+    right, up, out = frame_of(overlay)
+    # How far it goes from its middle along each axis of the map; one that is said to be
+    # at no height is at every.
+    for axis in range(len(at)):
+        half = abs(right[axis]) * width / 2 + abs(up[axis]) * height / 2
+        half += abs(out[axis]) * overlay["reach"]
+        if bounds[0][axis] > at[axis] + half or bounds[1][axis] < at[axis] - half:
             return False
-    elif kind not in (overlay["classes"] or _GROUND):
-        return False
-    x, y = overlay["position"][:2]
-    turn, (width, height) = overlay["heading"], overlay["size"]
-    # The top of the picture is towards the heading, so its width is across it.
-    across = abs(math.sin(turn)) * width / 2 + abs(math.cos(turn)) * height / 2
-    along = abs(math.cos(turn)) * width / 2 + abs(math.sin(turn)) * height / 2
-    if not _touches(bounds, (x - across, y - along, x + across, y + along)):
-        return False
-    if len(overlay["position"]) == 3:
-        z, reach = overlay["position"][2], overlay["reach"]
-        return bounds[0][2] <= z + reach and bounds[1][2] >= z - reach
     return True
 
 

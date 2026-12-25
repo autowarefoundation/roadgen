@@ -93,6 +93,7 @@ pub mod mesh;
 pub mod obj;
 pub mod package;
 pub mod pointcloud;
+pub mod raster;
 pub mod scene;
 pub mod script;
 mod seam;

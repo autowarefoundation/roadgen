@@ -92,6 +92,16 @@ PASSES = ("rgb", "depth", "normal", "semantic", "instance", "element")
 
 _ELEMENT = "roadgen_element"
 
+# Where each picture of a look goes in Blender's own surface.
+_SOCKETS = {
+    "color": "Base Color",
+    "normal": "Normal",
+    "roughness": "Roughness",
+    "metallic": "Metallic",
+    "emission": "Emission Color",
+    "opacity": "Alpha",
+}
+
 # The collection each class of thing is in.
 _KINDS = {
     "road": "Roads",
@@ -1056,16 +1066,19 @@ class Scene(_Follower):
         for overlay in look["overlays"]:
             self._lay(tree, surface, overlay)
 
-    def _picture(self, tree, picture, data=False):
+    def _picture(self, tree, picture, kind):
         node = tree.nodes.new("ShaderNodeTexImage")
         images = self.bpy.data.images
-        kind = "%s %s" % (picture["sha256"], "data" if data else "color")
-        held = next((image for image in images if image.get("roadgen_image") == kind), None)
+        data = kind not in _scene._LIGHT
+        key = "%s %s" % (picture["sha256"], "data" if data else "color")
+        held = next((image for image in images if image.get("roadgen_image") == key), None)
         if held is None:
             held = images.load(picture["file"], check_existing=False)
-            held["roadgen_image"] = kind
+            held["roadgen_image"] = key
             if data:
                 held.colorspace_settings.name = "Non-Color"
+                # Its numbers are what they are, whatever the alpha beside them.
+                held.alpha_mode = "CHANNEL_PACKED"
         node.image = held
         return node
 
@@ -1079,48 +1092,89 @@ class Scene(_Follower):
             link(uv.outputs[0], mapping.inputs["Vector"])
             vector = mapping.outputs[0]
         for kind, picture in images.items():
-            node = self._picture(tree, picture, data=kind != "color")
+            node = self._picture(tree, picture, kind)
             if vector is not None:
                 link(vector, node.inputs["Vector"])
-            if kind == "color":
-                link(node.outputs["Color"], surface.inputs["Base Color"])
-            elif kind == "roughness":
-                link(node.outputs["Color"], surface.inputs["Roughness"])
+            if kind != "normal":
+                link(node.outputs["Color"], surface.inputs[_SOCKETS[kind]])
             else:
                 bump = tree.nodes.new("ShaderNodeNormalMap")
                 link(node.outputs["Color"], bump.inputs["Color"])
                 link(bump.outputs["Normal"], surface.inputs["Normal"])
+            if kind == "emission":
+                surface.inputs["Emission Strength"].default_value = 1.0
 
     def _lay(self, tree, surface, overlay):
-        """Mixes a picture laid on the map from above into a material."""
+        """Mixes pictures laid on the map from above, or from in front, into a material."""
+        import mathutils
+
         link = tree.links.new
+
+        def calculated(operation, first, second):
+            node = tree.nodes.new("ShaderNodeMath")
+            node.operation = operation
+            link(first, node.inputs[0])
+            if isinstance(second, float):
+                node.inputs[1].default_value = second
+            else:
+                link(second, node.inputs[1])
+            return node.outputs[0]
+
+        turn = mathutils.Matrix(_frames.frame_of(overlay)).transposed().to_euler()
         place = tree.nodes.new("ShaderNodeNewGeometry")
         mapping = tree.nodes.new("ShaderNodeMapping")
         # As a texture is mapped: moved back, turned back and divided by the size.
         mapping.vector_type = "TEXTURE"
-        x, y = overlay["position"][:2]
-        mapping.inputs["Location"].default_value = (x, y, 0.0)
-        mapping.inputs["Rotation"].default_value = (0.0, 0.0, overlay["heading"] - math.pi / 2)
+        at = overlay["position"]
+        mapping.inputs["Location"].default_value = (*at[:2], at[2] if len(at) == 3 else 0.0)
+        mapping.inputs["Rotation"].default_value = turn
         mapping.inputs["Scale"].default_value = (*overlay["size"], 1.0)
         middle = tree.nodes.new("ShaderNodeVectorMath")
         middle.inputs[1].default_value = (0.5, 0.5, 0.0)
-        node = self._picture(tree, overlay["image"])
-        node.extension = "CLIP"
-        share = tree.nodes.new("ShaderNodeMath")
-        share.operation = "MULTIPLY"
-        share.inputs[1].default_value = overlay["opacity"]
         link(place.outputs["Position"], mapping.inputs["Vector"])
         link(mapping.outputs[0], middle.inputs[0])
-        link(middle.outputs[0], node.inputs["Vector"])
-        link(node.outputs["Alpha"], share.inputs[0])
-        self._mix(tree, surface.inputs["Base Color"], node.outputs["Color"], share.outputs[0])
-        if overlay["roughness"] is not None:
-            self._mix(
-                tree,
-                surface.inputs["Roughness"],
-                [overlay["roughness"]] * 3 + [1.0],
-                share.outputs[0],
-            )
+        there = None
+        if len(at) == 3:
+            # On the front of the building and not its back, on the bridge and not under it.
+            split = tree.nodes.new("ShaderNodeSeparateXYZ")
+            link(mapping.outputs[0], split.inputs[0])
+            off = calculated("ABSOLUTE", split.outputs["Z"], 0.0)
+            there = calculated("LESS_THAN", off, overlay["reach"])
+        for name, kind in _scene._PICTURES.items():
+            if name not in overlay:
+                continue
+            node = self._picture(tree, overlay[name], kind)
+            node.extension = "CLIP"
+            link(middle.outputs[0], node.inputs["Vector"])
+            share = calculated("MULTIPLY", node.outputs["Alpha"], overlay["opacity"])
+            if there is not None:
+                share = calculated("MULTIPLY", share, there)
+            value = node.outputs["Color"]
+            if kind == "normal":
+                value = self._directions(tree, value, turn)
+                if not surface.inputs["Normal"].is_linked:
+                    link(place.outputs["Normal"], surface.inputs["Normal"])
+            elif kind == "emission":
+                surface.inputs["Emission Strength"].default_value = 1.0
+                if not surface.inputs[_SOCKETS[kind]].is_linked:
+                    surface.inputs[_SOCKETS[kind]].default_value = (0.0, 0.0, 0.0, 1.0)
+            self._mix(tree, surface.inputs[_SOCKETS[kind]], value, share)
+            if kind == "color" and overlay["roughness"] is not None:
+                wet = [overlay["roughness"]] * 3 + [1.0]
+                self._mix(tree, surface.inputs["Roughness"], wet, share)
+
+    def _directions(self, tree, color, turn):
+        """The directions a picture has as colours, turned from its frame to the map."""
+        spread = tree.nodes.new("ShaderNodeVectorMath")
+        spread.operation = "MULTIPLY_ADD"
+        spread.inputs[1].default_value = (2.0, 2.0, 2.0)
+        spread.inputs[2].default_value = (-1.0, -1.0, -1.0)
+        turned = tree.nodes.new("ShaderNodeMapping")
+        turned.vector_type = "VECTOR"
+        turned.inputs["Rotation"].default_value = turn
+        tree.links.new(color, spread.inputs[0])
+        tree.links.new(spread.outputs[0], turned.inputs["Vector"])
+        return turned.outputs[0]
 
     def _mix(self, tree, socket, other, share):
         """What goes into `socket` mixed with `other`, a socket or a value."""
@@ -1140,6 +1194,12 @@ class Scene(_Follower):
         else:
             tree.links.new(other, second)
         tree.links.new(share, mix.inputs[0])
+        if socket.type == "VECTOR":
+            # Between two directions is one that is shorter.
+            whole = tree.nodes.new("ShaderNodeVectorMath")
+            whole.operation = "NORMALIZE"
+            tree.links.new(result, whole.inputs[0])
+            result = whole.outputs[0]
         tree.links.new(result, socket)
 
     def _dress_asset(self, name, entry):
@@ -1401,9 +1461,7 @@ class Scene(_Follower):
             out[mine, :3] = side[rows_at, columns_at]
         image = images.new("RoadGen Cube", columns, rows, float_buffer=True)
         if encoded:
-            low = out[..., :3] / 12.92
-            high = ((out[..., :3] + 0.055) / 1.055) ** 2.4
-            out[..., :3] = numpy.where(out[..., :3] <= 0.04045, low, high)
+            out[..., :3] = _scene._linear(out[..., :3])
         image.pixels.foreach_set(out[::-1].ravel())
         image.pack()
         return image
@@ -1676,9 +1734,7 @@ class Scene(_Follower):
         pixels = self._pixels(path)[..., :3]
         depth = numpy.where(numpy.rint(numbers[..., 0]) == 0, numpy.inf, numbers[..., 2])
         left = numpy.exp(-environment.fog_density * depth)[..., None]
-        color = numpy.array(environment.fog_color)
-        shown = numpy.where(color <= 0.0031308, color * 12.92, 1.055 * color ** (1 / 2.4) - 0.055)
-        mixed = pixels * left + numpy.clip(shown, 0.0, 1.0) * (1.0 - left)
+        mixed = pixels * left + _scene._encoded(numpy.array(environment.fog_color)) * (1.0 - left)
         _write_png(path, numpy.rint(numpy.clip(mixed, 0.0, 1.0) * 255.0))
 
     def _pixels(self, path):

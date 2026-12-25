@@ -935,6 +935,16 @@ def measure(
     """How far points are from a surface, `(distances, triangles, heights, under)`:
     what `roadgen.evaluate.Surface` is made with."""
 
+def seen(
+    vertices: bytes,
+    triangles: bytes,
+    width: int,
+    height: int,
+    lens: Optional[tuple[float, float, float, float, float]] = None,
+) -> tuple[bytes, bytes]:
+    """Which triangle is seen at each pixel of a picture, and how far away it is:
+    what `roadgen.appearance` is made with."""
+
 def building_presets() -> list[str]:
     """The names of the built-in building rule sets."""
 

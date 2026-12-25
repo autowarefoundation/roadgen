@@ -38,6 +38,7 @@ import tempfile
 import warnings
 
 from . import _roadgen
+from .appearance import Appearance, saved_files
 from .checkpoints import Checkpoint, Checkpoints
 from .environment import Environment
 from .scene import (
@@ -147,6 +148,7 @@ class Project:
         self.checkpoints = Checkpoints(self.path("checkpoints"))
         # What draws it, once that was opened.
         self.session = None
+        self._appearance = None
         # The last two checkpoints' maps as they were, with all that was generated.
         self._kept = {}
 
@@ -157,6 +159,16 @@ class Project:
     @property
     def map(self):
         return self.manager.map
+
+    @property
+    def appearance(self):
+        """The project's `Appearance`: what photographs show of the scene, in the folder
+        `appearance/`. It is saved, checkpointed and restored with the project. A
+        transaction that is rolled back has the scene wear what it wore, and leaves the
+        photographs."""
+        if self._appearance is None:
+            self._appearance = Appearance(self.manager, self.path("appearance"))
+        return self._appearance
 
     @property
     def head(self):
@@ -401,6 +413,8 @@ class Project:
         cameras = {camera["name"]: _camera(camera) for camera in holds["cameras"]}
         settings = _with_files(holds["settings"], self._absolute)
         self._put_back(snapshot, settings, cameras, held.id)
+        if os.path.isdir(self.path("appearance")):
+            self.appearance.take_up({self._absolute(name) for name in holds["files"]})
         self._remember(held.id)
         return held
 
@@ -480,6 +494,8 @@ class Project:
         for name in ("assets", "scripts", "maps", "renders", "evaluation", "cache"):
             os.makedirs(self.path(name), exist_ok=True)
         self._bring_assets()
+        if self._appearance is not None:
+            self._appearance.save()
         # From here on it is the folder's own files that are looked at.
         manager = self.manager
         manager.cache = self.path("cache")
@@ -502,6 +518,7 @@ class Project:
             for asset in self.map.assets()
             if asset["collision"]
         }
+        files.update(saved_files(self.path("appearance")))
         told = [self.manager.looks, self.manager.overlays, state.document]
         _with_files(told, lambda file: files.add(os.path.abspath(file)) or file)
         return files
