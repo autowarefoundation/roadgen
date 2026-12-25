@@ -616,6 +616,7 @@ class Map:
         source: Optional[str] = None,
         observations: Optional[Sequence[str]] = None,
         levels: Optional[dict[str, str]] = None,
+        parts: Optional[dict[str, str]] = None,
     ) -> str:
         """Puts a 3D model on the map: a .glb, .gltf or .obj in metres, its foot at
         the origin, z up, +x the way it faces. `mode` is `replace` — nothing is
@@ -623,7 +624,8 @@ class Map:
         is `brief`'s where it is left out. `component` is the part of it the model is
         of: `pole`, `arm`, `head` or `lamps` of a light, `pole` or `plate` of a sign.
         `attachment` is how it meets the ground. The last four say where it came from. `levels` has
-        the files of plainer models of it, by `middle`, `low` and `proxy`."""
+        the files of plainer models of it, by `middle`, `low` and `proxy`. `parts` says which
+        of `elements` a part of it is, by `material:` or `node:` and its name in the file."""
     def update_asset(
         self,
         asset_id: str,
@@ -643,6 +645,7 @@ class Map:
         source: Optional[str] = None,
         observations: Optional[Sequence[str]] = None,
         levels: Optional[dict[str, str]] = None,
+        parts: Optional[dict[str, str]] = None,
     ) -> None: ...
     def remove_asset(self, asset_id: str) -> None: ...
     def assets(self) -> list[dict[str, Any]]: ...

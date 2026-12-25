@@ -15,7 +15,7 @@
 //! reader to convert first, and is refused here with that advice rather than left out
 //! in silence: an asset that replaces an element and cannot be read is a hole.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -78,6 +78,12 @@ pub struct Model {
     pub files: Files,
     /// The corners of the box round it.
     pub bounds: [[f64; 3]; 2],
+    /// The names in it that an asset's `parts` may have, `node:` or `material:` before
+    /// each.
+    pub names: BTreeSet<String>,
+    /// Its nodes that have a name, each with the one it is under. Until the mesh is an
+    /// asset's, the owners of its triangles are these.
+    pub nodes: Vec<(String, Option<usize>)>,
 }
 
 pub(crate) fn wrong(path: &Path, detail: impl std::fmt::Display) -> ExportError {
@@ -159,9 +165,19 @@ pub(crate) fn check(asset: &Asset, model: &Model, path: &Path) -> Result<(), Exp
 
 /// Says of a model's mesh that it is the asset's: its name, its role and whose its
 /// triangles are.
-pub(crate) fn claim(mesh: &mut Mesh, asset: &Asset) {
+pub(crate) fn claim(mesh: &mut Mesh, asset: &Asset, model: &Model) {
     mesh.role = role_of(asset.class);
     mesh.name = asset.id.to_string();
+    if asset.parts.is_empty() {
+        mesh.owners.fill(None);
+    } else {
+        let mut found = HashMap::new();
+        for (owner, &slot) in mesh.owners.iter_mut().zip(&mesh.slots) {
+            *owner = *found
+                .entry((*owner, slot))
+                .or_insert_with(|| part_of(asset, model, mesh.materials[slot], *owner));
+        }
+    }
     for element in &asset.elements {
         mesh.also(element);
     }
@@ -170,6 +186,57 @@ pub(crate) fn claim(mesh: &mut Mesh, asset: &Asset) {
     if let [element] = &asset.elements[..] {
         mesh.belongs_to(element);
     }
+}
+
+/// Which of the asset's elements what is in a material and at a node of its model is of:
+/// the material's, or else that of the nearest node it is under that is one's.
+fn part_of(asset: &Asset, model: &Model, material: usize, node: Option<usize>) -> Option<usize> {
+    let above = |at: &usize| model.nodes[*at].1;
+    let nodes = std::iter::successors(node, above).map(|at| format!("node:{}", model.nodes[at].0));
+    let mut parts = model
+        .materials
+        .get(material)
+        .map(|held| format!("material:{}", held.name))
+        .into_iter()
+        .chain(nodes);
+    let element = parts.find_map(|part| asset.parts.get(&part))?;
+    asset.elements.iter().position(|held| held == element)
+}
+
+/// Whether a model has parts of these names, each told from the others by anything that
+/// reads it: Blender puts a number after a name that is there already, and cuts long ones.
+pub fn check_parts(asset: &Asset, model: &Model, path: &Path) -> Result<(), ExportError> {
+    fn plain(name: &str) -> &str {
+        match name.rsplit_once('.') {
+            Some((base, end)) if end.len() >= 3 && end.bytes().all(|b| b.is_ascii_digit()) => base,
+            _ => name,
+        }
+    }
+    for (part, element) in &asset.parts {
+        if !asset.elements.contains(element) {
+            let said = format!("{part} is said to be {element}, which it is not a model of");
+            return Err(wrong(path, said));
+        }
+        if !model.names.contains(part) {
+            let known = model.names.iter().cloned().collect::<Vec<_>>().join(", ");
+            return Err(wrong(path, format!("it has no {part}, but {known}")));
+        }
+        let same = |name: &&String| *name != part && plain(name) == plain(part);
+        if let Some(other) = model.names.iter().find(same) {
+            let said = format!("{part} and {other} cannot be told apart in Blender: rename one");
+            return Err(wrong(path, said));
+        }
+        if part
+            .split_once(':')
+            .is_some_and(|(_, name)| name.len() > 63)
+        {
+            return Err(wrong(
+                path,
+                format!("{part} is too long a name for Blender"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The SHA-256 of a file's bytes in lower-case hex, as [`Asset::sha256`] holds it.
@@ -218,6 +285,8 @@ fn empty() -> Model {
         images: Vec::new(),
         files: Files::default(),
         bounds: [[0.0; 3]; 2],
+        names: BTreeSet::new(),
+        nodes: Vec::new(),
     }
 }
 
@@ -279,6 +348,9 @@ fn gltf_model(path: &Path, bytes: &[u8]) -> Result<Model, ExportError> {
     for material in document.materials() {
         let surface = material.pbr_metallic_roughness();
         let [r, g, b, _] = surface.base_color_factor();
+        if let Some(name) = material.name() {
+            model.names.insert(format!("material:{name}"));
+        }
         model.materials.push(ModelMaterial {
             name: material.name().map_or_else(
                 || format!("Material_{}", model.materials.len()),
@@ -297,11 +369,23 @@ fn gltf_model(path: &Path, bytes: &[u8]) -> Result<Model, ExportError> {
         .default_scene()
         .or_else(|| document.scenes().next())
         .ok_or_else(|| wrong(path, "it has no scene"))?;
-    let mut nodes: Vec<(gltf::Node, Matrix)> = scene.nodes().map(|node| (node, IDENTITY)).collect();
+    let mut nodes: Vec<(gltf::Node, Matrix, Option<usize>)> =
+        scene.nodes().map(|node| (node, IDENTITY, None)).collect();
     nodes.reverse();
-    while let Some((node, parent)) = nodes.pop() {
+    while let Some((node, parent, mut under)) = nodes.pop() {
+        // Blender calls one that has no name what its mesh is called.
+        let of_mesh = || node.mesh().and_then(|mesh| mesh.name());
+        if let Some(name) = node.name().or_else(of_mesh) {
+            model.names.insert(format!("node:{name}"));
+            model.nodes.push((name.to_owned(), under));
+            under = Some(model.nodes.len() - 1);
+        }
+        model.mesh.of(under);
         let matrix = times(&parent, &node.transform().matrix());
-        let children: Vec<_> = node.children().map(|child| (child, matrix)).collect();
+        let children: Vec<_> = node
+            .children()
+            .map(|child| (child, matrix, under))
+            .collect();
         nodes.extend(children.into_iter().rev());
         for primitive in node.mesh().iter().flat_map(|mesh| mesh.primitives()) {
             add_primitive(path, &mut model, &primitive, &matrix, &buffers)?;
@@ -475,6 +559,12 @@ fn obj_model(path: &Path, bytes: &[u8]) -> Result<Model, ExportError> {
                     mtl(&text, folder, &mut model, &mut library);
                 }
             }
+            "o" => {
+                let name = line[keyword.len()..].trim();
+                model.names.insert(format!("node:{name}"));
+                model.nodes.push((name.to_owned(), None));
+                model.mesh.of(Some(model.nodes.len() - 1));
+            }
             "usemtl" => {
                 let name = line[keyword.len()..].trim();
                 let index = match library.get(name) {
@@ -536,6 +626,7 @@ fn mtl(text: &str, folder: &Path, model: &mut Model, library: &mut HashMap<Strin
         };
         let rest = line.trim_start()[keyword.len()..].trim();
         if keyword == "newmtl" {
+            model.names.insert(format!("material:{rest}"));
             library.insert(rest.to_owned(), model.materials.len());
             current = Some(model.materials.len());
             model.materials.push(ModelMaterial {

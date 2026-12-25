@@ -122,6 +122,11 @@ impl Mesh {
         self.owner = Some(index);
     }
 
+    /// From here on, every triangle added is this owner's, or nobody's.
+    pub(crate) fn of(&mut self, owner: Option<usize>) {
+        self.owner = owner;
+    }
+
     /// From here on, every triangle added is this part of its element.
     pub fn part(&mut self, part: &'static str) {
         self.part = part;

@@ -50,6 +50,7 @@ struct Change {
     attachment: Option<Attachments>,
     provenance: Said,
     levels: Option<HashMap<String, PathBuf>>,
+    parts: Option<HashMap<String, String>>,
 }
 
 /// What a call says of where a model came from; an empty word takes it away.
@@ -286,6 +287,7 @@ impl PyMap {
     /// `asset` with what `change` says of it, its file looked at again when it is
     /// named again.
     fn changed(&self, mut asset: Asset, change: Change) -> PyResult<Asset> {
+        let named = change.uri.is_some() || change.elements.is_some() || change.parts.is_some();
         if let Some(uri) = change.uri {
             asset.uri = uri.replace('\\', "/");
             let path = models::path_of(&asset, &self.asset_root);
@@ -379,6 +381,17 @@ impl PyMap {
                 asset.levels.insert(level, uri);
             }
         }
+        if let Some(parts) = change.parts {
+            asset.parts = parts
+                .into_iter()
+                .map(|(part, text)| Ok((part, element(&text)?)))
+                .collect::<PyResult<_>>()?;
+        }
+        if named && !asset.parts.is_empty() {
+            let path = models::path_of(&asset, &self.asset_root);
+            let model = models::load(&path).map_err(value_error)?;
+            models::check_parts(&asset, &model, &path).map_err(value_error)?;
+        }
         let said = change.provenance;
         for (held, word) in [
             (&mut asset.provenance.version, said.version),
@@ -433,10 +446,14 @@ fn looked_at(file: &std::path::Path) -> PyResult<Arc<Files>> {
         .map_err(|error| PyFileNotFoundError::new_err(format!("{}: {error}", file.display())))
 }
 
-/// A model at each level that is made of it, by its name, as the bytes of a `.glb`.
+/// A model at each level that is made of it, by its name, as the bytes of a `.glb`; its
+/// nodes too, if there are `parts`.
 #[pyfunction]
-pub fn _model_levels(py: Python<'_>, file: PathBuf) -> PyResult<Bound<'_, PyDict>> {
-    let made = py.detach(|| levels::made(&file)).map_err(value_error)?;
+#[pyo3(signature = (file, parts = false))]
+pub fn _model_levels(py: Python<'_>, file: PathBuf, parts: bool) -> PyResult<Bound<'_, PyDict>> {
+    let made = py
+        .detach(|| levels::made(&file, parts))
+        .map_err(value_error)?;
     let out = PyDict::new(py);
     for (level, bytes) in made {
         out.set_item(level.as_str(), PyBytes::new(py, &bytes))?;
@@ -508,6 +525,11 @@ fn asset_dict<'py>(py: Python<'py>, asset: &Asset) -> PyResult<Bound<'py, PyDict
         levels.set_item(level.as_str(), file)?;
     }
     out.set_item("levels", levels)?;
+    let parts = PyDict::new(py);
+    for (part, element) in &asset.parts {
+        parts.set_item(part, element.to_string())?;
+    }
+    out.set_item("parts", parts)?;
     // As `add_asset` takes it: none, the one, or the list.
     let wrapped = |inner: &Attachment| PyAttachment {
         inner: inner.clone(),
@@ -573,6 +595,11 @@ impl PyMap {
     /// `levels` has the files of plainer models of the same thing, by `middle`, `low` and
     /// `proxy`, for a `Detail` to draw it by from far away.
     ///
+    /// `parts` says of a model of several elements which part of it is which: the ID of one
+    /// of them by `material:` or `node:` and its name in the file. What is under a node is
+    /// the node's, and a surface in such a material the material's before that. What is in
+    /// none is not known to be of any, and is so in the masks.
+    ///
     /// The same `asset_id` again puts the new model in place of the old one.
     #[pyo3(signature = (
         asset_id,
@@ -592,6 +619,7 @@ impl PyMap {
         source = None,
         observations = None,
         levels = None,
+        parts = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn add_asset(
@@ -613,6 +641,7 @@ impl PyMap {
         source: Option<String>,
         observations: Option<Vec<String>>,
         levels: Option<HashMap<String, PathBuf>>,
+        parts: Option<HashMap<String, String>>,
     ) -> PyResult<String> {
         let id = self::asset_id(asset_id)?;
         let elements = elements.unwrap_or_default();
@@ -635,6 +664,7 @@ impl PyMap {
             attachments: Vec::new(),
             provenance: Provenance::default(),
             levels: BTreeMap::new(),
+            parts: BTreeMap::new(),
         };
         if let ([only], true) = (&elements[..], unplaced) {
             let only = element(only)?;
@@ -675,6 +705,7 @@ impl PyMap {
                     observations,
                 },
                 levels,
+                parts,
             },
         )?;
         self.note(Note::Asset(Box::new(asset)));
@@ -728,6 +759,7 @@ impl PyMap {
         source = None,
         observations = None,
         levels = None,
+        parts = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn update_asset(
@@ -749,6 +781,7 @@ impl PyMap {
         source: Option<String>,
         observations: Option<Vec<String>>,
         levels: Option<HashMap<String, PathBuf>>,
+        parts: Option<HashMap<String, String>>,
     ) -> PyResult<()> {
         let asset = self.asset_held(asset_id)?;
         let asset = self.changed(
@@ -772,6 +805,7 @@ impl PyMap {
                     observations,
                 },
                 levels,
+                parts,
             },
         )?;
         self.note(Note::Asset(Box::new(asset)));

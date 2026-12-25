@@ -1,5 +1,6 @@
 //! A model as it is from farther off: fewer triangles, in a file of its own.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use roadgen_core::asset::Level;
@@ -28,20 +29,24 @@ const BOX: usize = 12;
 const PROXY: usize = 300;
 
 /// The model of a file at every level, each as the bytes of a `.glb`: its materials and
-/// pictures as they are, and its mesh with fewer and fewer triangles.
-pub fn made(path: &Path) -> Result<Vec<(Level, Vec<u8>)>, ExportError> {
+/// pictures as they are, and its mesh with fewer and fewer triangles. With `parts` its
+/// nodes are there too, and otherwise it is one.
+pub fn made(path: &Path, parts: bool) -> Result<Vec<(Level, Vec<u8>)>, ExportError> {
     let bytes = std::fs::read(path).map_err(|error| wrong(path, error))?;
     let mut model = read_whole(path, &bytes)?;
+    if !parts {
+        model.mesh.owners.fill(None);
+    }
     Level::ALL
         .into_iter()
         .map(|level| {
-            model.mesh = fewer(&model, level);
+            model.mesh = fewer(&model, level, parts);
             Ok((level, glb(&model, path, &bytes)?))
         })
         .collect()
 }
 
-fn fewer(model: &Model, level: Level) -> Mesh {
+fn fewer(model: &Model, level: Level, parts: bool) -> Mesh {
     let [low, high] = model.bounds;
     let size = [0, 1, 2].map(|axis| high[axis] - low[axis]);
     let across = size.iter().map(|side| side * side).sum::<f64>().sqrt();
@@ -52,7 +57,7 @@ fn fewer(model: &Model, level: Level) -> Mesh {
         edges: false,
     };
     let mesh = simplify(&model.mesh, aim);
-    if level != Level::Proxy || mesh.triangle_count() <= PROXY {
+    if level != Level::Proxy || mesh.triangle_count() <= PROXY || parts {
         return mesh;
     }
     // Its box, in the material there is most of.
@@ -70,7 +75,7 @@ fn fewer(model: &Model, level: Level) -> Mesh {
 
 /// The model as the bytes of a `.glb`. `path` and `bytes` are the file it was read from:
 /// a glTF's materials are written as they are there, with everything this crate has no
-/// use for, and of its nodes one is made.
+/// use for, and of its nodes those that own triangles, and what they are under.
 fn glb(model: &Model, path: &Path, bytes: &[u8]) -> Result<Vec<u8>, ExportError> {
     let mut binary = Vec::new();
     let mut views = Vec::new();
@@ -96,13 +101,24 @@ fn glb(model: &Model, path: &Path, bytes: &[u8]) -> Result<Vec<u8>, ExportError>
             .flat_map(|value| (value as f32).to_le_bytes())
             .collect()
     };
-    let (mut accessors, mut primitives) = (Vec::new(), Vec::new());
-    for (slot, material) in model.mesh.materials.iter().enumerate() {
-        let of: Vec<usize> = (0..model.mesh.triangles.len())
-            .filter(|&index| model.mesh.slots[index] == slot)
-            .collect();
-        if of.is_empty() {
-            continue;
+    let mut accessors = Vec::new();
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    let (mut meshes, mut nodes) = (Vec::new(), Nodes::default());
+    let mut groups: BTreeMap<(Option<usize>, usize), Vec<usize>> = BTreeMap::new();
+    for (index, held) in model.mesh.owners.iter().zip(&model.mesh.slots).enumerate() {
+        let (&owner, &slot) = held;
+        groups.entry((owner, slot)).or_default().push(index);
+    }
+    let mut last = None;
+    for ((owner, slot), of) in groups {
+        if last != Some(owner) {
+            last = Some(owner);
+            let node = match owner {
+                Some(at) => nodes.at(model, at),
+                None => nodes.push(&name, None),
+            };
+            nodes.all[node]["mesh"] = json!(meshes.len());
+            meshes.push(json!({"name": name, "primitives": []}));
         }
         let mesh = model.mesh.of_triangles(&of);
         let bounds = crate::scene::bounds_of(mesh.positions.iter().copied());
@@ -139,19 +155,22 @@ fn glb(model: &Model, path: &Path, bytes: &[u8]) -> Result<Vec<u8>, ExportError>
             "bufferView": view(&corners),
             "componentType": 5125, "count": mesh.triangles.len() * 3, "type": "SCALAR"
         }));
+        let primitives = meshes.last_mut().map(|mesh| &mut mesh["primitives"]);
+        let Some(Value::Array(primitives)) = primitives else {
+            unreachable!("it was just put there")
+        };
         primitives.push(json!({
             "attributes": {"POSITION": first, "NORMAL": first + 1, "TEXCOORD_0": first + 2},
             "indices": first + 3,
-            "material": material
+            "material": model.mesh.materials[slot]
         }));
     }
     binary.resize(binary.len().next_multiple_of(4), 0);
-    let name = path.file_stem().unwrap_or_default().to_string_lossy();
     document["asset"] = json!({"version": "2.0", "generator": "roadgen"});
     document["scene"] = json!(0);
-    document["scenes"] = json!([{"nodes": [0]}]);
-    document["nodes"] = json!([{"name": name, "mesh": 0}]);
-    document["meshes"] = json!([{"name": name, "primitives": primitives}]);
+    document["scenes"] = json!([{"nodes": nodes.top}]);
+    document["nodes"] = nodes.all.into();
+    document["meshes"] = meshes.into();
     document["accessors"] = accessors.into();
     document["bufferViews"] = views.into();
     document["buffers"] = json!([{"byteLength": binary.len()}]);
@@ -172,6 +191,41 @@ fn glb(model: &Model, path: &Path, bytes: &[u8]) -> Result<Vec<u8>, ExportError>
     out.extend_from_slice(b"BIN\0");
     out.extend(binary);
     Ok(out)
+}
+
+/// The nodes of a glTF, and which of a model's each is.
+#[derive(Default)]
+struct Nodes {
+    all: Vec<Value>,
+    top: Vec<usize>,
+    places: HashMap<usize, usize>,
+}
+
+impl Nodes {
+    fn push(&mut self, name: &str, up: Option<usize>) -> usize {
+        let at = self.all.len();
+        self.all.push(json!({"name": name}));
+        match up {
+            None => self.top.push(at),
+            Some(up) => match &mut self.all[up]["children"] {
+                Value::Array(held) => held.push(at.into()),
+                none => *none = json!([at]),
+            },
+        }
+        at
+    }
+
+    /// A model's node, put after those it is under if it is not here yet.
+    fn at(&mut self, model: &Model, node: usize) -> usize {
+        if let Some(&at) = self.places.get(&node) {
+            return at;
+        }
+        let (name, up) = &model.nodes[node];
+        let up = up.map(|up| self.at(model, up));
+        let at = self.push(name, up);
+        self.places.insert(node, at);
+        at
+    }
 }
 
 /// The part of a glTF that says what its surfaces are, from the file or, if it was none,

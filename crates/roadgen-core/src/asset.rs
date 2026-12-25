@@ -263,6 +263,11 @@ pub struct Asset {
     /// `uri` is and in the same frame: those that somebody has made.
     #[cfg_attr(feature = "serde", serde(default))]
     pub levels: BTreeMap<Level, String>,
+    /// Which of `elements` the parts of the model are, for a model of several: by
+    /// `material:` or `node:` and its name in the file. What is under a node is the
+    /// node's, and a surface in such a material is the material's before that.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub parts: BTreeMap<String, IrRef>,
 }
 
 /// How much there is of a thing to be seen from far away, the most first; all there is of
@@ -996,6 +1001,7 @@ mod tests {
             attachments: Vec::new(),
             provenance: Provenance::default(),
             levels: BTreeMap::new(),
+            parts: BTreeMap::new(),
         }
     }
 

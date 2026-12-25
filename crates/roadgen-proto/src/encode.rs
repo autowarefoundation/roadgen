@@ -388,6 +388,11 @@ fn asset(asset: &Asset) -> v1::Asset {
             .iter()
             .map(|(level, uri)| (level.as_str().to_owned(), uri.clone()))
             .collect(),
+        parts: asset
+            .parts
+            .iter()
+            .map(|(part, element)| (part.clone(), element.to_string()))
+            .collect(),
     }
 }
 
