@@ -93,7 +93,7 @@ def test_the_maps_and_the_evaluation_are_written(project):
     done = project.evaluate()
     assert done["hd_map"]["ok"], done["hd_map"]["problems"]
     with open(project.path("evaluation", "evaluation.json"), encoding="utf-8") as file:
-        assert json.load(file)["revision"] == project.manager.state.revision
+        assert json.load(file)["revision"] == project.manager.look().revision
 
 
 # What it was asked to be

@@ -18,7 +18,8 @@ next:
     scene.render("renders/")
     scene.save("scene.blend")
 
-Without it, `render` starts a Blender in the background for a scene written to a folder,
+Without it, a `Worker` is the same with the scene in a Blender beside this process, which
+stays open too; and `render` starts one in the background for a scene written to a folder,
 and waits for it:
 
     roadgen.scene.SceneManager(road_map).update().state.write("scene/")
@@ -44,6 +45,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import weakref
 import zlib
 
 try:
@@ -67,18 +69,25 @@ __all__ = [
     "BlenderError",
     "PASSES",
     "Scene",
+    "StalePatch",
+    "UnreadableScene",
+    "Worker",
     "bev_camera",
     "convert",
+    "has_bpy",
     "import_map",
     "load",
     "model_asset",
     "open_scene",
     "render",
     "run",
+    "take_up",
 ]
 
 ROOT = "RoadGen"
 STATE = "roadgen_scene.json"
+# What a worker's answers begin with, among all that Blender prints.
+_ANSWER = "roadgen-answer "
 PASSES = ("rgb", "depth", "normal", "semantic", "instance", "element")
 
 _ELEMENT = "roadgen_element"
@@ -101,8 +110,28 @@ class BlenderError(RuntimeError):
     """Blender could not be found, or did not do what it was started for."""
 
 
+class StalePatch(BlenderError):
+    """A patch that a later one has overtaken, or that was made for another scene."""
+
+
+class UnreadableScene(BlenderError):
+    """A file that Blender cannot open, or in which no scene of RoadGen's was kept."""
+
+
 # ---------------------------------------------------------------------------
 # From outside Blender
+
+
+def has_bpy():
+    """Whether this Python has Blender in it."""
+    if "bpy" in sys.modules:
+        return True
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec("bpy") is not None
+    except (ImportError, ValueError):
+        return False
 
 
 def _command(blender=None):
@@ -110,13 +139,8 @@ def _command(blender=None):
     found = blender or os.environ.get("ROADGEN_BLENDER") or shutil.which("blender")
     if found:
         return [found, "-b", "--factory-startup", "--python-exit-code", "1", "-P", __file__, "--"]
-    try:
-        import importlib.util
-
-        if importlib.util.find_spec("bpy") is not None:
-            return [sys.executable, __file__]
-    except (ImportError, ValueError):
-        pass
+    if has_bpy():
+        return [sys.executable, __file__]
     raise BlenderError(
         "no Blender: put `blender` on the PATH, name it in ROADGEN_BLENDER or as "
         "`blender=`, or `pip install bpy` for this Python's version"
@@ -160,8 +184,7 @@ def render(scene, cameras, out, blender=None, log=None, blend=None, **settings):
         if blend is not None:
             arguments += ["--blend", os.fspath(blend)]
         run(arguments, blender=blender, log=log)
-    with open(os.path.join(os.fspath(out), "renders.json"), encoding="utf-8") as file:
-        return json.load(file)
+    return _scene._read_json(os.path.join(os.fspath(out), "renders.json"))
 
 
 def bev_camera(name, centre, extent, metres_per_pixel=0.1, height=200.0):
@@ -186,6 +209,26 @@ def bev_camera(name, centre, extent, metres_per_pixel=0.1, height=200.0):
 
 def _plain(camera):
     return dict(camera) if isinstance(camera, dict) else camera.to_dict()
+
+
+def _as_camera(name, intrinsics, extrinsics, size, camera):
+    """A camera as plain values, however it was given to `set_camera`."""
+    if camera is None:
+        if intrinsics is None or extrinsics is None or size is None:
+            raise ValueError("a camera has intrinsics, extrinsics and a size")
+        if not isinstance(extrinsics, _frames.Transform) and not hasattr(extrinsics, "apply"):
+            extrinsics = _frames.Transform.from_matrix(extrinsics)
+        camera = _frames.Camera(
+            name,
+            size[0],
+            size[1],
+            fx=intrinsics[0][0],
+            fy=intrinsics[1][1],
+            cx=intrinsics[0][2],
+            cy=intrinsics[1][2],
+            pose=extrinsics,
+        )
+    return {**_plain(camera), "name": name}
 
 
 # ---------------------------------------------------------------------------
@@ -215,6 +258,15 @@ def _untouched(bpy):
     return not bpy.data.filepath and names <= {"Cube", "Light", "Camera"}
 
 
+def _manager_of(road_map, settings):
+    """A map's `SceneManager` with these settings, or the one that was given for it."""
+    if not isinstance(road_map, _scene.SceneManager):
+        return _scene.SceneManager(road_map, **settings)
+    if settings:
+        raise ValueError("a manager has its own settings: %s" % ", ".join(settings))
+    return road_map
+
+
 def import_map(road_map, clear=None, **settings):
     """Builds the map's scene in the running Blender and returns it as a `Scene`, which
     `update` keeps like the map from then on. The settings are
@@ -227,13 +279,8 @@ def import_map(road_map, clear=None, **settings):
     bpy = _bpy()
     if clear or (clear is None and _untouched(bpy)):
         _clear(bpy)
-    if isinstance(road_map, _scene.SceneManager):
-        if settings:
-            raise ValueError("a manager has its own settings: %s" % ", ".join(settings))
-        manager = road_map
-        manager.state = None
-    else:
-        manager = _scene.SceneManager(road_map, **settings)
+    manager = _manager_of(road_map, settings)
+    manager.state = None
     scene = Scene(bpy, manager)
     scene.update()
     return scene
@@ -257,20 +304,260 @@ def open_scene(path=None, road_map=None):
     there, touching only what is different by now."""
     bpy = _bpy()
     if path is not None:
-        bpy.ops.wm.open_mainfile(filepath=os.path.abspath(os.fspath(path)))
-    text = bpy.data.texts.get(STATE)
-    if text is None:
-        raise BlenderError("no scene of RoadGen's was kept in this file")
-    held = json.loads(text.as_string())
-    manager = None
-    if road_map is not None:
+        try:
+            bpy.ops.wm.open_mainfile(filepath=os.path.abspath(os.fspath(path)))
+        except RuntimeError as error:
+            raise UnreadableScene(str(error).strip()) from None
+    live = _live(bpy)
+    if live is not None:
+        held = live._kept()
+    else:
+        text = bpy.data.texts.get(STATE)
+        if text is None:
+            raise UnreadableScene("no scene of RoadGen's was kept in this file")
+        try:
+            held = _read(json.loads(text.as_string()))
+        except (ValueError, KeyError) as error:
+            raise UnreadableScene("what was kept of the scene is damaged: %r" % error) from None
+    manager = road_map
+    if road_map is not None and not isinstance(road_map, _scene.SceneManager):
         manager = _scene.SceneManager.from_settings(road_map, held["settings"] or {})
     scene = Scene(bpy, manager)
     scene._take_up(held)
     return scene
 
 
-class Scene:
+def _read(held):
+    """What `Scene.keep` wrote, as `Scene._kept` had it."""
+    numbers = {name: entry["instance"] for name, entry in held["registry"].items()}
+    return {
+        **held,
+        "state": _scene.SceneState(held["document"], {}),
+        # An older roadgen's has these in the registry alone, or not at all.
+        "numbers": held.get("numbers", numbers),
+        "models": {(file, digest): model for file, digest, model in held.get("models", ())},
+        "masks": held.get("masks", {}),
+    }
+
+
+def take_up(manager, path=None):
+    """The manager's scene in the running Blender, as it is now, from as much of it as
+    there is: what is kept in the open file already, or in the one at `path` if nobody has
+    used this Blender yet, or else nothing."""
+    bpy = _bpy()
+    if _live(bpy) is None and bpy.data.texts.get(STATE) is None:
+        if path is None or not _untouched(bpy):
+            return import_map(manager)
+    else:
+        path = None
+    scene = open_scene(path, manager)
+    scene.update()
+    return scene
+
+
+class _Changes:
+    """One patch's changes to what Blender has, while they are made. What is replaced is
+    put aside and not removed, so that if one of them fails all can be had back; and what
+    is there is known by its name, which Blender itself has to look for each time."""
+
+    def __init__(self, bpy):
+        self.bpy = bpy
+        self._named, self._made, self._aside, self._back = {}, [], [], []
+
+    def named(self, kind):
+        """Everything of a kind, `objects` or `meshes` or another of `bpy.data`'s."""
+        if kind not in self._named:
+            self._named[kind] = {item.name: item for item in getattr(self.bpy.data, kind)}
+        return self._named[kind]
+
+    def new(self, kind, *arguments):
+        return self.made(kind, getattr(self.bpy.data, kind).new(*arguments))
+
+    def made(self, kind, item):
+        """Something that was not there before."""
+        self.note(kind, item)
+        self._made.append(item)
+        return item
+
+    def note(self, kind, item):
+        """Something new that is to stay whatever comes of the patch, until it is swept."""
+        if kind in self._named:
+            self._named[kind][item.name] = item
+
+    def put_aside(self, kind, item):
+        """Something that will not be needed, and whose name is free from now on."""
+        name = item.name
+        if kind in self._named:
+            self._named[kind].pop(name, None)
+        item.name = "RoadGen Aside"
+        self._aside.append((item, name))
+
+    def set(self, thing, name, value):
+        """Gives a thing's attribute another value."""
+        self.back(setattr, thing, name, getattr(thing, name))
+        setattr(thing, name, value)
+
+    def back(self, function, *arguments):
+        """What to call to have things as they were, should it come to that."""
+        self._back.append((function, arguments))
+
+    def keep(self):
+        """They are made: what was put aside is not needed any more."""
+        self._remove([item for item, _ in self._aside])
+
+    def undo(self):
+        """Has all of it as it was, or as much as can be before it says what cannot."""
+        wrong = None
+        for function, arguments in reversed(self._back):
+            try:
+                function(*arguments)
+            except Exception as error:
+                wrong = wrong or error
+        self._remove(self._made)
+        if wrong is not None:
+            raise wrong
+
+    def name_again(self):
+        """Gives what was put aside its name back, once nothing new has it."""
+        for item, name in reversed(self._aside):
+            item.name = name
+
+    def _remove(self, items):
+        """All of a kind at once, since Blender looks at all it has for each time; and
+        what wears a thing before the thing."""
+        types = self.bpy.types
+        kinds = [[], [], []]
+        for item in items:
+            kind = 0 if isinstance(item, types.Object) else 1 if isinstance(item, types.Mesh) else 2
+            kinds[kind].append(item)
+        for kind, held in enumerate(kinds):
+            held = [item for item in held if kind == 0 or item.users == 0]
+            if held:
+                self.bpy.data.batch_remove(held)
+
+
+class _Follower:
+    """What follows a map by patches, in this Blender or in another.
+
+    `state` is the `roadgen.scene.SceneState` that is drawn, `manager` the
+    `SceneManager` it comes from, `cameras` the cameras by name, and `folder` where
+    `render` writes if it is not told."""
+
+    def __init__(self, manager=None):
+        self.manager = manager
+        self.state = None
+        self.cameras = {}
+        self.folder = None
+        # The number of the last patch there was from each manager.
+        self._last = {}
+
+    @property
+    def revision(self):
+        return None if self.state is None else self.state.revision
+
+    def update(self, road_map=None):
+        """Looks at the map again — another one, if given — and does to the scene what
+        the difference takes. Returns the `ScenePatch` that was applied, which is empty
+        when nothing had changed. An object of the scene that somebody deleted from
+        Blender is put back."""
+        if self.manager is None:
+            raise BlenderError("this scene was read from a folder: sync() it with that")
+        return self.apply(self.manager.update(road_map))
+
+    def sync(self, directory):
+        """Brings the scene to what is written in a folder, by the difference."""
+        state = _scene.SceneState.read(directory)
+        return self._bring(_scene.ScenePatch.between(self.state, state))
+
+    def apply(self, patch):
+        """Applies a patch, all of it or, if there is an error, none. Returns what was
+        done: nothing for a patch the scene has had, and more than the patch if one
+        before it was missed. One that is out of date, since a later patch of the same
+        manager was applied, or that is of no manager's and not from this revision, is a
+        `StalePatch` and changes nothing; `update` is what brings the scene to the map."""
+        name, number = patch.order or (None, 0)
+        last, had = self._last.get(name, 0), patch.after == self.revision
+        fits = patch.before == self.revision
+        if not had and name is not None and number <= last:
+            raise StalePatch("the scene has had a later patch than this one: update() it")
+        if not had and name is None and not fits:
+            raise StalePatch(
+                "the patch is from revision %s and the scene is at %s: update() it"
+                % (patch.before, self.revision)
+            )
+        if had or not fits:
+            patch = _scene.ScenePatch.between(self.state, patch.state)
+        done = self._bring(patch)
+        if name is not None:
+            self._last[name] = max(number, last)
+        return done
+
+    def _bring(self, patch):
+        """Does what a patch from this very state says, or nothing."""
+        raise NotImplementedError
+
+    def set_environment(self, environment=None, **settings):
+        """Changes the sky, the sun and the air, and nothing else: an `Environment`, or
+        the name of a preset, or else what there is with these `settings` instead."""
+        held = self.manager.environment if self.manager else self._environment()
+        if environment is None:
+            environment = held.replace(**settings)
+        elif isinstance(environment, str):
+            environment = _environment.Environment.preset(environment, **settings)
+        elif settings:
+            environment = environment.replace(**settings)
+        state = self.state.with_environment(environment)
+        if self.manager is None:
+            return self._bring(_scene.ScenePatch.between(self.state, state))
+        self.manager.environment = environment
+        try:
+            return self.apply(self.manager.advance(state))
+        except BaseException:
+            self.manager.environment = held
+            raise
+
+    def set_cameras(self, cameras):
+        """Has these cameras and no others."""
+        cameras = {camera["name"]: camera for camera in map(_plain, cameras)}
+        for name in set(self.cameras) - set(cameras):
+            self.remove_camera(name)
+        for name, camera in cameras.items():
+            if self.cameras.get(name) != camera:
+                self.set_camera(name, camera=camera)
+
+    def close(self):
+        """Lets go of the Blender it is in, if that was started for it."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def _environment(self):
+        return _environment.Environment.from_dict(self.state.environment)
+
+    def _seen_from(self, cameras):
+        """Cameras as plain values: those named, those given, or all that were set."""
+        if cameras is None:
+            cameras = list(self.cameras.values())
+        elif isinstance(cameras, (str, dict)) or hasattr(cameras, "to_dict"):
+            cameras = [cameras]
+        cameras = [self.cameras[c] if isinstance(c, str) else _plain(c) for c in cameras]
+        if not cameras:
+            raise ValueError("there is no camera to render from: set_camera() or cameras=")
+        names = [camera["name"] for camera in cameras]
+        if len(set(names)) != len(names):
+            raise ValueError("two cameras have one name: %s" % names)
+        return cameras
+
+    def _out(self, out):
+        if out is None and self.folder is None:
+            raise ValueError("render() is to be told a folder to write in")
+        return os.path.abspath(os.fspath(self.folder if out is None else out))
+
+
+class Scene(_Follower):
     """The map's scene in the running Blender.
 
     `state` is the `roadgen.scene.SceneState` that is drawn, `manager` the
@@ -280,65 +567,86 @@ class Scene:
     `roadgen_elements`, `roadgen_asset`, `roadgen_class`, `roadgen_class_id`,
     `roadgen_instance`, `roadgen_generation`, `roadgen_tile` and `roadgen_evidence`, and
     is in a collection for what it is, within one for its tile.
+
+    Whenever Blender saves the file, whoever asked it to, what `open_scene` needs to take
+    the scene up again is in it.
     """
 
     def __init__(self, bpy, manager=None):
-        self.bpy, self.manager = bpy, manager
-        self.state = None
-        self.cameras = {}
+        super().__init__(manager)
+        self.bpy = bpy
         # By the object's ID: the names of its Blender object and of those under it, and
-        # the number it has in the masks. A number is never another object's later.
+        # the number it has in the masks.
         self._registry = {}
-        self._next = 1
+        # Every object's number there ever was: it is never another object's later, and
+        # an object that comes back has its own again.
+        self._numbers, self._next = {}, 1
         # Material names by key, and the models already read, by file and digest.
         self._materials = {}
         self._models = {}
         self._masks = {}
-        self._root = None
+        # While a patch is applied.
+        self._changes = None
+        # The manager's, for a scene whose manager is in another process.
+        self.settings = None
+        _on_saving(bpy, self)
 
     @property
-    def revision(self):
-        return None if self.state is None else self.state.revision
+    def is_open(self):
+        """Whether it is this scene that Blender has open."""
+        return _live(self.bpy) is self
 
     # Keeping up with the map
 
-    def update(self, road_map=None):
-        """Looks at the map again — another one, if given — and does to the scene what
-        the difference takes. Returns the `ScenePatch` that was applied, which is empty
-        when nothing had changed. An object of the scene that somebody deleted from
-        Blender is put back."""
-        if self.manager is None:
-            raise BlenderError("this scene was read from a folder: sync() it with that")
-        _bpy()
-        patch = self.manager.update(road_map)
-        return self.apply(patch)
+    def _bring(self, patch):
+        bpy = _bpy()
+        self._changes = changes = _Changes(bpy)
+        before = dict(self._registry), dict(self._materials)
+        try:
+            patch = self._with_lost(patch)
+            if patch.operations:
+                self._change(patch)
+        except BaseException as error:
+            self._registry, self._materials = before
+            self._undo(changes, error)
+            raise
+        finally:
+            self._changes = None
+        if patch.operations:
+            changes.keep()
+            self._sweep(patch.state)
+        self.state = patch.state
+        return patch
 
-    def sync(self, directory):
-        """Brings the scene to what is written in a folder, by the difference."""
-        _bpy()
-        state = _scene.SceneState.read(directory)
-        return self.apply(_scene.ScenePatch.between(self.state, state))
+    def _undo(self, changes, error):
+        try:
+            changes.undo()
+            # The models that were read for it have names too, which may be those of what
+            # was put aside.
+            self._sweep(self.state)
+            changes.name_again()
+        except Exception:
+            changes.name_again()
+            self._forget()
+            raise BlenderError(
+                "a patch failed and what was there could not be had back: the scene is "
+                "empty, and the next update() draws all of it"
+            ) from error
 
-    def apply(self, patch):
-        """Applies a patch, and returns what was: the patch itself, or if the scene is
-        not at the revision the patch is from, one from what the scene does have, so
-        that nothing is done twice and nothing left out."""
-        if patch.before != self.revision or patch.after == self.revision:
-            patch = _scene.ScenePatch.between(self.state, patch.state)
-        lost = self._lost()
-        if lost:
-            named = set(patch.ids())
-            again = [
-                {"op": "CREATE_OBJECT", "id": name, "mesh": patch.state.objects[name]["mesh"]}
-                for name in lost
-                if name in patch.state.objects and name not in named
-            ]
-            patch = _scene.ScenePatch(
-                patch.before, patch.after, patch.operations + again, patch.state
-            )
-        if not patch.operations:
-            self.state = patch.state
-            return patch
+    def _obey(self, told, folder):
+        """Does a patch that was made in another process, whose meshes are in a folder.
+        One from nothing is of all there is, and whatever is there already is left."""
+        before = told["before"]
+        if before is not None and before != self.revision:
+            raise StalePatch("the patch is from another revision than the worker's")
+        state = _scene.SceneState.after(self.state, told, folder)
+        if before is None:
+            self._bring(_scene.ScenePatch.between(self.state, state))
+        else:
+            patch = (before, told["after"], told["operations"], state, self.state)
+            self._bring(_scene.ScenePatch(*patch))
+
+    def _change(self, patch):
         state = patch.state
         doing = {
             "CREATE_OBJECT": self._create,
@@ -347,7 +655,8 @@ class Scene:
             "UPDATE_TRANSFORM": self._move,
             "UPDATE_SEMANTICS": self._relabel,
         }
-        self._delete(*patch.ids("DELETE_OBJECT"))
+        for name in patch.ids("DELETE_OBJECT"):
+            self._delete(name)
         for operation in patch.operations:
             kind, name = operation["op"], operation["id"]
             if kind == "DELETE_OBJECT":
@@ -362,42 +671,71 @@ class Scene:
                 self._create(name, state)
             else:
                 doing[kind](name, state)
-        self._sweep(state)
-        self.state = state
-        return patch
+
+    def _with_lost(self, patch):
+        """The patch, and to make again what somebody deleted."""
+        named, objects = None, patch.state.objects
+        again = []
+        for name in self._lost():
+            named = set(patch.ids()) if named is None else named
+            if name in objects and name not in named:
+                again.append({"op": "CREATE_OBJECT", "id": name, "mesh": objects[name]["mesh"]})
+        if not again:
+            return patch
+        return _scene.ScenePatch(
+            patch.before, patch.after, patch.operations + again, patch.state, patch.was
+        )
+
+    def _forget(self):
+        """Has nothing of the scene in Blender."""
+        self._changes = changes = _Changes(self.bpy)
+        try:
+            for name in list(self._registry):
+                self._delete(name)
+        finally:
+            self._changes = None
+        changes.keep()
+        self._sweep(None)
+        self.state = None
 
     def resync(self):
         """Makes every object of the scene anew, whatever became of it in Blender."""
         state = self.state
-        self._delete(*self._registry)
-        self._sweep(None)
-        self.state = None
-        return self.apply(_scene.ScenePatch.between(None, state))
+        self._forget()
+        return self._bring(_scene.ScenePatch.between(None, state))
 
     def _lost(self):
         """The IDs of the objects that are no longer in Blender."""
-        there = {thing.name for thing in self.bpy.data.objects}
-        out = []
-        for name, held in self._registry.items():
-            if held["object"] in there and all(child in there for child in held["children"]):
-                continue
-            if not self._found(name, held):
-                out.append(name)
-        return out
+        there = self._named("objects")
+        lost = [
+            name
+            for name, held in self._registry.items()
+            if held["object"] not in there or any(c not in there for c in held["children"])
+        ]
+        if not lost:
+            return lost
+        carrying = {}
+        for thing in there.values():
+            carrying.setdefault(thing.get("roadgen_id"), []).append(thing)
+        return [name for name in lost if not self._found(name, carrying.get(name, ()))]
 
-    def _found(self, name, held):
-        """Looks for objects that were given another name, by the ID they carry."""
-        mine = [t for t in self.bpy.data.objects if t.get("roadgen_id") == name]
+    def _found(self, name, mine):
+        """Whether an object was only given another name, by those that carry its ID."""
+        held = self._registry[name]
         tops = [thing for thing in mine if not thing.get("roadgen_part")]
         if len(tops) != 1 or len(mine) != 1 + len(held["children"]):
             return False
-        held["object"] = tops[0].name
-        held["children"] = [thing.name for thing in mine if thing is not tops[0]]
+        children = [thing.name for thing in mine if thing is not tops[0]]
+        self._registry[name] = {**held, "object": tops[0].name, "children": children}
         return True
+
+    def _named(self, kind):
+        """What Blender has of a kind, by name."""
+        return getattr(self.bpy.data, kind) if self._changes is None else self._changes.named(kind)
 
     def _object(self, name):
         held = self._registry.get(name)
-        return None if held is None else self.bpy.data.objects.get(held["object"])
+        return None if held is None else self._named("objects").get(held["object"])
 
     def object(self, name):
         """The Blender object of the scene's object `name`; an asset's ID, and its own,
@@ -409,29 +747,30 @@ class Scene:
 
     def _parts(self, name):
         held = self._registry[name]
-        things = [self.bpy.data.objects.get(child) for child in held["children"]]
+        there = self._named("objects")
+        things = [there.get(child) for child in held["children"]]
         return [thing for thing in things if thing is not None]
 
     # Its objects
 
     def _create(self, name, state):
-        number = self._registry[name]["instance"] if name in self._registry else None
         self._delete(name)
-        if number is None:
-            number = self._next
+        changes, entry = self._changes, state.objects[name]
+        if name not in self._numbers:
+            self._numbers[name] = self._next
             self._next += 1
-        bpy = self.bpy
-        entry = state.objects[name]
+        number = self._numbers[name]
         held = {"object": None, "children": [], "instance": number, "materials": []}
         self._registry[name] = held
         if entry["mesh"] is None:
-            thing = bpy.data.objects.new(name, None)
+            thing = changes.new("objects", name, None)
             thing.empty_display_size = 0.5
             held["object"] = thing.name
             copies = {}
             # Those a model has within one another stay so; the rest are under ours.
             for part, parent in self._model(entry["asset"]):
-                copy = part.copy()
+                copy = changes.made("objects", part.copy())
+                copy.use_fake_user = False
                 copies[part.name] = copy
                 copy.parent = copies.get(parent, thing)
                 if parent is not None:
@@ -439,38 +778,35 @@ class Scene:
                 held["children"].append(copy.name)
             self._place(thing, entry["asset"])
         else:
-            thing = bpy.data.objects.new(name, bpy.data.meshes.new(name))
+            thing = changes.new("objects", name, changes.new("meshes", name))
             held["object"] = thing.name
             self._fill(thing, name, state)
-        self._relabel(name, state)
+        parts, folder = [thing, *self._parts(name)], self._collection(entry)
+        self._label(name, parts, state)
+        for part in parts:
+            folder.objects.link(part)
         self._dress_asset(name, entry)
 
-    def _delete(self, *names):
-        """Takes objects out, all at once: Blender looks at all it has for each time."""
-        bpy = self.bpy
-        things, dropped = [], []
-        for name in names:
-            held = self._registry.pop(name, None)
-            if held is None:
+    def _delete(self, name):
+        held = self._registry.pop(name, None)
+        if held is None:
+            return
+        there, changes = self._named("objects"), self._changes
+        for key in held["children"] + [held["object"]]:
+            thing = there.get(key)
+            if thing is None or thing.get("roadgen_id") != name:
                 continue
-            dropped.append(held)
-            for key in held["children"] + [held["object"]]:
-                thing = bpy.data.objects.get(key)
-                if thing is not None and thing.get("roadgen_id") == name:
-                    things.append(thing)
-        if things:
-            meshes = {t.data for t in things if isinstance(t.data, bpy.types.Mesh)}
-            bpy.data.batch_remove(things)
-            bpy.data.batch_remove([mesh for mesh in meshes if mesh.users == 0])
-        for held in dropped:
-            self._drop_materials(held)
+            mesh = thing.data
+            changes.put_aside("objects", thing)
+            if held["children"] == [] and mesh is not None and mesh.users == 1:
+                changes.put_aside("meshes", mesh)
+        self._drop_materials(held)
 
     def _drop_materials(self, held):
         for key in held["materials"]:
-            material = self.bpy.data.materials.get(key)
-            if material is not None and material.users == 0:
-                self.bpy.data.materials.remove(material)
-        held["materials"] = []
+            material = self._named("materials").get(key)
+            if material is not None:
+                self._changes.put_aside("materials", material)
 
     def _place(self, thing, asset):
         """The empty is the only place the placement is, so it is applied once."""
@@ -482,21 +818,26 @@ class Scene:
     def _move(self, name, state):
         entry = state.objects[name]
         if entry["mesh"] is None:
-            self._place(self._object(name), entry["asset"])
+            thing = self._object(name)
+            self._changes.back(self._place, thing, self.state.objects[name]["asset"])
+            self._place(thing, entry["asset"])
 
     def _remesh(self, name, state):
-        self._fill(self._object(name), name, state)
+        """Gives an object other mesh data, and what it had back if that fails."""
+        thing, changes = self._object(name), self._changes
+        changes.back(setattr, thing, "matrix_world", thing.matrix_world.copy())
+        if thing.data.users == 1:
+            changes.put_aside("meshes", thing.data)
+        changes.set(thing, "data", changes.new("meshes", name))
+        self._fill(thing, name, state)
 
     def _fill(self, thing, name, state):
-        """Gives an object the mesh its entry has, in the mesh data it has already."""
+        """Puts the mesh its entry has into an object's mesh data, which is empty."""
         import numpy
 
         entry = state.objects[name]
         arrays = state.arrays(name)
         triangles, mesh = arrays["triangles"], thing.data
-        if mesh.users > 1:
-            mesh = thing.data = self.bpy.data.meshes.new(name)
-        mesh.clear_geometry()
         # About a corner of its own, in whole metres: a float holds a millimetre near its
         # origin and not kilometres from it.
         origin = [float(math.floor(value)) for value in entry["bounds"][0]]
@@ -524,7 +865,6 @@ class Scene:
         own, with every triangle's index."""
         import numpy
 
-        mesh.materials.clear()
         for key in entry["materials"]:
             mesh.materials.append(self._material(state, key))
         slots = arrays["materials"].astype("i4")
@@ -540,6 +880,8 @@ class Scene:
         mesh.polygons.foreach_set("material_index", numpy.ascontiguousarray(slots))
 
     def _wear(self, name, state):
+        import numpy
+
         entry = state.objects[name]
         if entry["mesh"] is None:
             self._dress_asset(name, entry)
@@ -547,34 +889,55 @@ class Scene:
         mesh = self._object(name).data
         arrays = state.arrays(name)
         if len(mesh.polygons) != len(arrays["triangles"]):
-            self._fill(self._object(name), name, state)
+            self._remesh(name, state)
             return
+        worn = numpy.empty(len(mesh.polygons), "i4")
+        mesh.polygons.foreach_get("material_index", worn)
+        self._changes.back(self._wear_again, mesh, list(mesh.materials), worn)
+        mesh.materials.clear()
         self._slots(mesh, entry, arrays, state)
         mesh.update()
 
+    def _wear_again(self, mesh, materials, slots):
+        mesh.materials.clear()
+        for material in materials:
+            mesh.materials.append(material)
+        mesh.polygons.foreach_set("material_index", slots)
+        mesh.update()
+
     def _relabel(self, name, state):
-        entry, held = state.objects[name], self._registry[name]
-        thing = self._object(name)
-        collection = self._collection(entry)
-        for part in [thing, *self._parts(name)]:
+        """Says on an object, and what is under it, what it is, and has it where that is
+        kept."""
+        folder, parts = self._collection(state.objects[name]), [self._object(name)]
+        parts += self._parts(name)
+        self._changes.back(self._label, name, parts, self.state)
+        self._label(name, parts, state)
+        for part in parts:
+            for other in list(part.users_collection):
+                if other != folder and other.get("roadgen_collection"):
+                    self._changes.back(other.objects.link, part)
+                    other.objects.unlink(part)
+            if part.name not in folder.objects:
+                self._changes.back(folder.objects.unlink, part)
+                folder.objects.link(part)
+
+    def _label(self, name, parts, state):
+        entry, number = state.objects[name], self._numbers[name]
+        elements = json.dumps(entry["elements"])
+        for part in parts:
             part["roadgen_id"] = name
-            part["roadgen_part"] = part is not thing
-            part["roadgen_elements"] = json.dumps(entry["elements"])
+            part["roadgen_part"] = part is not parts[0]
+            part["roadgen_elements"] = elements
             part["roadgen_class"] = entry["class"]
             part["roadgen_class_id"] = entry["class_id"]
-            part["roadgen_instance"] = held["instance"]
+            part["roadgen_instance"] = number
             part["roadgen_generation"] = entry["generation"]
             part["roadgen_asset"] = entry.get("asset", {}).get("id", entry.get("join_of", ""))
             part["roadgen_evidence"] = entry.get("evidence", {}).get("kind", "")
             part["roadgen_tile"] = "" if entry["tile"] is None else "%d_%d" % tuple(entry["tile"])
-            part.pass_index = held["instance"] % 32768
+            part.pass_index = number % 32768
             # What the shader of the masks reads.
-            part.color = (float(held["instance"]), 0.0, 0.0, 1.0)
-            for other in list(part.users_collection):
-                if other is not collection and other.get("roadgen_collection"):
-                    other.objects.unlink(part)
-            if part.name not in collection.objects:
-                collection.objects.link(part)
+            part.color = (float(number), 0.0, 0.0, 1.0)
 
     def _collection(self, entry):
         kind = _KINDS.get(entry["class"], "Furniture")
@@ -590,9 +953,11 @@ class Scene:
 
     def _folder(self, name, parent):
         bpy = self.bpy
-        found = bpy.data.collections.get(name)
+        found = self._named("collections").get(name)
         if found is None or not found.get("roadgen_collection"):
             found = bpy.data.collections.new(name)
+            if self._changes is not None:
+                self._changes.note("collections", found)
             found["roadgen_collection"] = True
             (parent or bpy.context.scene.collection).children.link(found)
         return found
@@ -605,11 +970,13 @@ class Scene:
         held = self._models.get(key)
         if held is not None:
             try:
-                return [(self.bpy.data.objects[name], parent) for name, parent in held["parts"]]
+                return [(self._named("objects")[name], parent) for name, parent in held["parts"]]
             except KeyError:  # purged
                 pass
         bpy = self.bpy
-        made = {kind: set(getattr(bpy.data, kind)) for kind in ("meshes", "materials", "images")}
+        kinds = ("objects", "meshes", "materials", "images")
+        made = {kind: set(getattr(bpy.data, kind)) for kind in kinds}
+        fresh = lambda kind: [i for i in getattr(bpy.data, kind) if i not in made[kind]]  # noqa: E731, E501
         parts = []
         # In a scene with nothing in it: an importer goes over all that is in the one
         # it is run in, and has Blender work it out again.
@@ -623,6 +990,11 @@ class Scene:
                 for collection in list(thing.users_collection):
                     collection.objects.unlink(thing)
                 parts.append(thing)
+        except BaseException:
+            bpy.data.batch_remove(fresh("objects"))
+            for kind in kinds[1:]:
+                bpy.data.batch_remove([item for item in fresh(kind) if item.users == 0])
+            raise
         finally:
             bpy.data.scenes.remove(aside)
         # Parents before what is under them.
@@ -636,11 +1008,16 @@ class Scene:
         held = {"parts": [], "data": []}
         for thing in parts:
             thing["roadgen_model"] = asset["file"]
+            # A `.blend` has only what something uses, or is said to.
+            thing.use_fake_user = True
             parent = thing.parent.name if thing.parent is not None else None
             held["parts"].append((thing.name, parent))
-        for kind, before in made.items():
-            fresh = [item.name for item in getattr(bpy.data, kind) if item not in before]
-            held["data"].append((kind, fresh))
+        for kind in kinds:
+            new = fresh(kind)
+            if kind != "objects":
+                held["data"].append((kind, [item.name for item in new]))
+            for item in new if self._changes is not None else ():
+                self._changes.note(kind, item)
         self._models[key] = held
         return [(bpy.data.objects[name], parent) for name, parent in held["parts"]]
 
@@ -649,15 +1026,17 @@ class Scene:
     def _material(self, state, key, again=False):
         """The Blender material of one of the state's, by its key."""
         bpy = self.bpy
-        material = bpy.data.materials.get(self._materials.get(key, ""))
+        material = self._named("materials").get(self._materials.get(key, ""))
         if material is None:
             if again:  # nothing wears it yet
                 return None
-            material = bpy.data.materials.new(key)
+            material = self._changes.new("materials", key)
             material["roadgen_material"] = key
             self._materials[key] = material.name
         elif not again:
             return material
+        else:
+            self._changes.back(self._shade, material, self.state.materials[key])
         self._shade(material, state.materials[key])
         return material
 
@@ -772,9 +1151,10 @@ class Scene:
         for part in self._parts(name):
             for slot in part.material_slots:
                 if slot.link == "OBJECT":
-                    slot.material = None
-                    slot.link = "DATA"
+                    self._changes.back(self._put_on, part, slot.slot_index, slot.material)
+                    self._put_on(part, slot.slot_index, None)
         self._drop_materials(held)
+        held = self._registry[name] = {**held, "materials": []}
         if look is None:
             return
         copies = {}
@@ -784,13 +1164,21 @@ class Scene:
                 if worn is None:
                     continue
                 if worn.name not in copies:
-                    copy = copies[worn.name] = worn.copy()
+                    copy = copies[worn.name] = self._changes.made("materials", worn.copy())
                     held["materials"].append(copy.name)
-                    self._change(copy, look)
-                slot.link = "OBJECT"
-                slot.material = copies[worn.name]
+                    self._repaint(copy, look)
+                self._changes.back(self._put_on, part, slot.slot_index, None)
+                self._put_on(part, slot.slot_index, copies[worn.name])
 
-    def _change(self, material, look):
+    def _put_on(self, part, index, material):
+        """Has a part wear a material of its own in a slot, or again its mesh's."""
+        slot = part.material_slots[index]
+        slot.link = "OBJECT"
+        slot.material = material
+        if material is None:
+            slot.link = "DATA"
+
+    def _repaint(self, material, look):
         tree = material.node_tree
         surface = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
         if surface is None:
@@ -823,10 +1211,8 @@ class Scene:
                 bpy.data.materials.remove(material)
         for key in set(self._models) - files:
             held = self._models.pop(key)
-            for name, _ in reversed(held["parts"]):
-                thing = bpy.data.objects.get(name)
-                if thing is not None:
-                    bpy.data.objects.remove(thing)
+            things = [bpy.data.objects.get(name) for name, _ in held["parts"]]
+            bpy.data.batch_remove([thing for thing in things if thing is not None])
             for kind, names in held["data"]:
                 items = getattr(bpy.data, kind)
                 for name in names:
@@ -843,65 +1229,49 @@ class Scene:
 
     # What is round it
 
-    def set_environment(self, environment=None, **settings):
-        """Changes the sky, the sun and the air, and nothing else: an `Environment`, or
-        the name of a preset, or else what there is with these `settings` instead."""
-        if environment is None:
-            held = self.manager.environment if self.manager else self._environment()
-            environment = held.replace(**settings)
-        elif isinstance(environment, str):
-            environment = _environment.Environment.preset(environment, **settings)
-        elif settings:
-            environment = environment.replace(**settings)
-        _bpy()
-        if self.manager is not None:
-            self.manager.environment = environment
-        state = self.state.with_environment(environment)
-        patch = _scene.ScenePatch.between(self.state, state)
-        if self.manager is not None:
-            self.manager.state = state
-        return self.apply(patch)
-
-    def _environment(self):
-        return _environment.Environment.from_dict(self.state.environment)
-
     def _surround(self, environment):
-        from mathutils import Vector
-
-        bpy = self.bpy
-        sun = bpy.data.objects.get("RoadGen Sun")
+        bpy, changes = self.bpy, self._changes
+        scene = bpy.context.scene
+        sun = self._named("objects").get("RoadGen Sun")
+        if sun is not None:
+            changes.back(self._shine, sun, self._environment() if self.state else environment)
         if environment.sun and sun is None:
-            sun = bpy.data.objects.new("RoadGen Sun", bpy.data.lights.new("RoadGen Sun", "SUN"))
+            lamp = bpy.data.lights.new("RoadGen Sun", "SUN")
+            sun = changes.new("objects", "RoadGen Sun", changes.made("lights", lamp))
             self._folder("RoadGen Environment", self._folder(ROOT, None)).objects.link(sun)
         elif not environment.sun and sun is not None:
-            lamp = sun.data
-            bpy.data.objects.remove(sun)
-            bpy.data.lights.remove(lamp)
+            changes.put_aside("lights", sun.data)
+            changes.put_aside("objects", sun)
         if environment.sun:
-            sun.data.energy = environment.sun_strength
-            sun.data.color = environment.sun_color
-            sun.data.angle = math.radians(environment.sun_angle_deg)
-            # A lamp shines along its -z.
-            towards = Vector(environment.sun_direction())
-            sun.rotation_mode = "QUATERNION"
-            sun.rotation_quaternion = towards.to_track_quat("Z", "Y")
-        bpy.context.scene.view_settings.exposure = environment.exposure
+            self._shine(sun, environment)
+        changes.set(scene.view_settings, "exposure", environment.exposure)
 
-        old = bpy.context.scene.world
+        old = scene.world
+        if old is not None and old.get("roadgen_world"):
+            changes.put_aside("worlds", old)
         if isinstance(environment.skybox, str) and environment.skybox.lower().endswith(".blend"):
             with bpy.data.libraries.load(environment.skybox) as (source, target):
                 target.worlds = source.worlds[:1]
             if not target.worlds:
                 raise BlenderError("there is no world in %s" % environment.skybox)
-            world = target.worlds[0]
+            world = changes.made("worlds", target.worlds[0])
         else:
-            world = bpy.data.worlds.new("RoadGen Sky")
+            world = changes.new("worlds", "RoadGen Sky")
             self._draw_sky(world, environment)
         world["roadgen_world"] = True
-        bpy.context.scene.world = world
-        if old is not None and old.get("roadgen_world") and old.users == 0:
-            bpy.data.worlds.remove(old)
+        changes.set(scene, "world", world)
         world.name = "RoadGen Sky"
+
+    def _shine(self, sun, environment):
+        from mathutils import Vector
+
+        sun.data.energy = environment.sun_strength
+        sun.data.color = environment.sun_color
+        sun.data.angle = math.radians(environment.sun_angle_deg)
+        # A lamp shines along its -z.
+        towards = Vector(environment.sun_direction())
+        sun.rotation_mode = "QUATERNION"
+        sun.rotation_quaternion = towards.to_track_quat("Z", "Y")
 
     def _draw_sky(self, world, environment):
         world.use_nodes = True
@@ -1047,22 +1417,7 @@ class Scene:
         that takes the camera's frame — x right, y down, z forward — to the map's;
         `size` the picture's width and height. Or `camera`, a `roadgen.frames.Camera` or
         a `bev_camera`. Returns the Blender object."""
-        if camera is None:
-            if intrinsics is None or extrinsics is None or size is None:
-                raise ValueError("a camera has intrinsics, extrinsics and a size")
-            if not isinstance(extrinsics, _frames.Transform) and not hasattr(extrinsics, "apply"):
-                extrinsics = _frames.Transform.from_matrix(extrinsics)
-            camera = _frames.Camera(
-                name,
-                size[0],
-                size[1],
-                fx=intrinsics[0][0],
-                fy=intrinsics[1][1],
-                cx=intrinsics[0][2],
-                cy=intrinsics[1][2],
-                pose=extrinsics,
-            )
-        camera = {**_plain(camera), "name": name}
+        camera = _as_camera(name, intrinsics, extrinsics, size, camera)
         self.remove_camera(name)
         self.cameras[name] = camera
         thing = self._add_camera(camera)
@@ -1120,7 +1475,7 @@ class Scene:
 
     def render(
         self,
-        out,
+        out=None,
         cameras=None,
         passes=("rgb", "depth", "semantic", "instance", "element"),
         quality="preview",
@@ -1159,17 +1514,7 @@ class Scene:
         if engine not in ("cycles", "eevee"):
             raise ValueError("engine is cycles or eevee, not %r" % engine)
         bpy = _bpy()
-        if cameras is None:
-            cameras = list(self.cameras.values())
-        elif isinstance(cameras, (str, dict)) or hasattr(cameras, "to_dict"):
-            cameras = [cameras]
-        cameras = [self.cameras[c] if isinstance(c, str) else _plain(c) for c in cameras]
-        if not cameras:
-            raise ValueError("there is no camera to render from: set_camera() or cameras=")
-        names = [camera["name"] for camera in cameras]
-        if len(set(names)) != len(names):
-            raise ValueError("two cameras have one name: %s" % names)
-        out = os.path.abspath(os.fspath(out))
+        cameras, out = self._seen_from(cameras), self._out(out)
         os.makedirs(out, exist_ok=True)
         environment = self._environment()
         final = quality == "final"
@@ -1423,31 +1768,259 @@ class Scene:
         if path.lower().endswith(".glb"):
             bpy.ops.export_scene.gltf(filepath=path, export_format="GLB", export_extras=True)
             return path
-        text = bpy.data.texts.get(STATE) or bpy.data.texts.new(STATE)
-        text.clear()
-        text.write(
-            json.dumps(
-                {
-                    "document": self.state.document,
-                    "settings": self.manager.settings() if self.manager is not None else None,
-                    "registry": self._registry,
-                    "next": self._next,
-                    "cameras": self.cameras,
-                    "materials": self._materials,
-                },
-                ensure_ascii=False,
-            )
-        )
+        if not self.is_open:  # otherwise it is done on saving
+            self.keep()
         bpy.ops.file.pack_all()
         bpy.ops.wm.save_as_mainfile(filepath=path)
         return path
 
+    def keep(self):
+        """Writes into Blender's file, as a text, what it takes to take the scene up."""
+        text = self.bpy.data.texts.get(STATE) or self.bpy.data.texts.new(STATE)
+        text.clear()
+        held = self._kept()
+        held["document"] = held.pop("state").document
+        held["models"] = [[*key, model] for key, model in self._models.items()]
+        text.write(json.dumps(held, ensure_ascii=False))
+
+    def _kept(self):
+        """What another `Scene` takes up."""
+        return {
+            "state": self.state,
+            "settings": self.settings if self.manager is None else self.manager.settings(),
+            "registry": self._registry,
+            "numbers": self._numbers,
+            "next": self._next,
+            "cameras": self.cameras,
+            "materials": self._materials,
+            "models": self._models,
+            "masks": self._masks,
+        }
+
     def _take_up(self, held):
-        self.state = _scene.SceneState(held["document"], {})
-        self._registry, self._next = held["registry"], held["next"]
-        self.cameras, self._materials = held["cameras"], held["materials"]
+        self.state, self.cameras = held["state"], held["cameras"]
+        self._registry, self._materials = held["registry"], held["materials"]
+        self._numbers, self._next = held["numbers"], held["next"]
+        self._models, self._masks = held["models"], held["masks"]
         if self.manager is not None:
             self.manager.state = self.state
+
+
+def _on_saving(bpy, scene):
+    """Has a scene keep itself in the file whenever that is saved. Blender forgets it when
+    another file is opened, and with that the scene is gone too."""
+    held = weakref.ref(scene)
+
+    def roadgen_keep(*_):
+        here = held()
+        if here is not None and here.state is not None:
+            here.keep()
+
+    roadgen_keep.roadgen_scene = held
+    saving = bpy.app.handlers.save_pre
+    for other in [h for h in saving if hasattr(h, "roadgen_scene")]:
+        saving.remove(other)
+    saving.append(roadgen_keep)
+
+
+def _live(bpy):
+    """The scene that is kept in the open file by this process, or `None`."""
+    for handler in bpy.app.handlers.save_pre:
+        scene = handler.roadgen_scene() if hasattr(handler, "roadgen_scene") else None
+        if scene is not None and scene.state is not None:
+            return scene
+    return None
+
+
+class Worker(_Follower):
+    """The map's scene in a Blender of its own, which stays open: for a Python without
+    `bpy`, or one that has other things to do in its main thread.
+
+        with roadgen.blender.Worker(road_map, tile_size=100.0) as scene:
+            scene.set_camera("front", camera=camera)
+            scene.render("before/")
+            road_map.update_asset("house", position=(12.0, 30.0, 0.0))
+            scene.update()                 # one object moved, in the other process
+            scene.render("after/")
+
+    It has a `Scene`'s `update`, `apply`, `sync`, `set_environment`, `set_camera`,
+    `render` and `save`, which do what they do there, and each waits until it is done.
+    Only what is different is sent: meshes as files in a folder of its own, by their
+    digests, and the rest as JSON.
+
+    If that Blender stops, the call it was in is a `BlenderError`, and the next one starts
+    another and has the same scene in it. `path` is a `.blend` that `save` wrote, to go on
+    from: what is as it was in it is not made again, and has the number it had. The
+    worker ends with `close`, with the `with`, or with this process."""
+
+    def __init__(self, road_map=None, path=None, blender=None, log=None, **settings):
+        super().__init__(None if road_map is None else _manager_of(road_map, settings))
+        self._command, self._log = _command(blender), log
+        self._path = None if path is None else os.path.abspath(os.fspath(path))
+        self._process = None
+        self._scratch = tempfile.TemporaryDirectory(prefix="roadgen-worker-")
+        try:
+            self._start()
+            if self.manager is not None:
+                self.update()
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def is_open(self):
+        """Whether it can still be asked for something."""
+        return self._scratch is not None
+
+    def _start(self):
+        self._process = subprocess.Popen(
+            [*self._command, "serve"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        there = self._ask("open", path=self._path)["revision"]
+        if self.state is None and self.manager is not None:
+            state = self.manager.look()
+            if state.revision == there:
+                self.state = self.manager.state = state
+
+    def _ask(self, what, **told):
+        """Has the other Blender do one thing, and returns what it answers."""
+        lines, process, answer = [], self._process, None
+        try:
+            try:
+                process.stdin.write(json.dumps({"do": what, **told}) + "\n")
+                process.stdin.flush()
+            except OSError:
+                pass  # it has stopped, and what it said last is still to be read
+            for line in process.stdout:
+                if line.startswith(_ANSWER):
+                    answer = json.loads(line[len(_ANSWER) :])
+                    break
+                lines.append(line.rstrip())
+                if self._log is not None:
+                    self._log(lines[-1])
+        finally:
+            if answer is None:
+                # Whatever it says now would be taken for the answer to something else.
+                self._end(wait=0.5)
+        if answer is None:
+            raise BlenderError(
+                "the worker's Blender stopped with exit code %s:\n%s"
+                % (process.returncode, "\n".join(lines[-25:]))
+            )
+        if "error" in answer:
+            kinds = {kind.__name__: kind for kind in (StalePatch, UnreadableScene)}
+            raise kinds.get(answer["kind"], BlenderError)(answer["error"])
+        return answer
+
+    def _ready(self):
+        """Has a Blender there, with the scene in it."""
+        if not self.is_open:
+            raise BlenderError("this worker was closed")
+        if self._process is None or self._process.poll() is not None:
+            self._end()
+            self._start()
+            if self.state is not None:
+                self._send(_scene.ScenePatch.between(None, self.state))
+
+    def _send(self, patch):
+        told, state = patch.told(), patch.state
+        entries = told["objects"].values()
+        state._write_meshes(self._scratch.name, {e["mesh"] for e in entries} - {None})
+        self._ask("apply", patch=told, folder=self._scratch.name)
+        _scene._remove_meshes(self._scratch.name, told["gone"]["meshes"])
+
+    def _bring(self, patch):
+        if patch.operations:
+            self._ready()
+            self._send(patch)
+        self.state = patch.state
+        return patch
+
+    def set_camera(self, name="camera", intrinsics=None, extrinsics=None, size=None, camera=None):
+        """A camera to render from, as `Scene.set_camera` has it."""
+        self.cameras[name] = _as_camera(name, intrinsics, extrinsics, size, camera)
+
+    def remove_camera(self, name):
+        self.cameras.pop(name, None)
+
+    def render(self, out=None, cameras=None, **settings):
+        """`Scene.render`, over there."""
+        out, cameras = self._out(out), self._seen_from(cameras)
+        self._ready()
+        self._ask("render", out=out, cameras=cameras, settings=settings)
+        return _scene._read_json(os.path.join(out, "renders.json"))
+
+    def save(self, path):
+        """`Scene.save`, over there: the `.blend` can be gone on from, here or there."""
+        path = os.path.abspath(os.fspath(path))
+        settings = self.manager.settings() if self.manager is not None else None
+        self._ready()
+        self._ask("save", path=path, cameras=self.cameras, settings=settings)
+        return path
+
+    def close(self):
+        """Ends that Blender. What was not saved is gone."""
+        self._end()
+        if self._scratch is not None:
+            self._scratch.cleanup()
+            self._scratch = None
+
+    def _end(self, wait=10.0):
+        process, self._process = self._process, None
+        if process is None:
+            return
+        try:
+            process.stdin.close()  # which is what it stops at
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=wait)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        process.stdout.close()
+
+
+def _serve(lines):
+    """The worker's side: a line of JSON for each thing to do, and one for each answer."""
+    scene = None
+    for line in lines:
+        told = json.loads(line)
+        what, answer = told["do"], {}
+        try:
+            if what == "open":
+                if told["path"] is not None:
+                    scene = open_scene(told["path"])
+                else:
+                    bpy = _bpy()
+                    _clear(bpy)
+                    scene = Scene(bpy)
+            elif what == "apply":
+                scene._obey(told["patch"], told["folder"])
+            elif what == "render":
+                scene.render(told["out"], told["cameras"], **told["settings"])
+            elif what == "save":
+                scene.set_cameras(told["cameras"].values())
+                scene.settings = told["settings"]
+                scene.save(told["path"])
+            else:
+                raise ValueError("a worker does not know how to %s" % what)
+            answer["revision"] = scene.revision
+        except Exception as error:
+            import traceback
+
+            traceback.print_exc()
+            kind, text = type(error).__name__, str(error)
+            known = isinstance(error, BlenderError)
+            answer = {"kind": kind, "error": text if known else "%s: %s" % (kind, text)}
+        sys.stdout.flush()
+        print("\n" + _ANSWER + json.dumps(answer), flush=True)
 
 
 def _translation(at):
@@ -1608,6 +2181,7 @@ def _main(arguments):
     command = commands.add_parser("build", help="write a scene's folder as a .blend or .glb")
     command.add_argument("scene")
     command.add_argument("out")
+    command.add_argument("--cameras", help="JSON: a list of cameras to have in it")
     command = commands.add_parser("convert", help="turn a model into a .glb")
     command.add_argument("source")
     command.add_argument("target")
@@ -1616,6 +2190,7 @@ def _main(arguments):
     command.add_argument("function")
     command.add_argument("target")
     command.add_argument("arguments", nargs="*", help="each JSON, given to it after bpy")
+    commands.add_parser("serve", help="keep a scene, and do what stdin says: for `Worker`")
     options = parser.parse_args(arguments)
 
     if options.command == "render":
@@ -1629,8 +2204,13 @@ def _main(arguments):
         scene.render(options.out, **asked.get("settings", {}))
         if options.blend:
             scene.save(options.blend)
+    elif options.command == "serve":
+        _serve(sys.stdin)
     elif options.command == "build":
-        load(options.scene).save(options.out)
+        scene = load(options.scene)
+        if options.cameras:
+            scene.set_cameras(_scene._read_json(options.cameras))
+        scene.save(options.out)
     elif options.command == "convert":
         bpy = _bpy()
         _clear(bpy)

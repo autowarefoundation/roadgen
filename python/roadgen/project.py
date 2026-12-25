@@ -40,11 +40,11 @@ import warnings
 from . import _roadgen
 from .checkpoints import Checkpoint, Checkpoints
 from .environment import Environment
-from .frames import Camera
 from .scene import (
     SceneManager,
     ScenePatch,
     SceneState,
+    _camera,
     _copy,
     _file_digest,
     _read_json,
@@ -56,15 +56,12 @@ from .scene import (
 
 MAP = "map.roadgen.pb"
 CONSTRUCTION = "construction.json"
+BLEND = "scene.blend"
 SETTINGS = "project.json"
 
 
 def _plain(camera):
     return camera if isinstance(camera, dict) else camera.to_dict()
-
-
-def _camera(held):
-    return held if "metres_per_pixel" in held else Camera.from_dict(held)
 
 
 def _sha256(data):
@@ -148,6 +145,8 @@ class Project:
         for camera in cameras:
             self.set_camera(camera)
         self.checkpoints = Checkpoints(self.path("checkpoints"))
+        # What draws it, once that was opened.
+        self.session = None
         # The last two checkpoints' maps as they were, with all that was generated.
         self._kept = {}
 
@@ -205,10 +204,15 @@ class Project:
         )
         state.write(self.directory)
         _write_json(self.path("sensors.json"), [_plain(c) for c in self.cameras.values()])
-        if blend:
+        drawn = self.session
+        if blend and drawn is not None and drawn.is_open and drawn.revision == state.revision:
+            drawn.set_cameras(self.cameras.values())
+            drawn.save(self.path(BLEND))
+        elif blend:
             from . import blender
 
-            blender.load(self.directory).save(self.path("scene.blend"))
+            sensors = self.path("sensors.json")
+            blender.run(["build", self.directory, self.path(BLEND), "--cameras", sensors])
         entry = {
             "time": _now(timespec="seconds"),
             "revision": state.revision,
@@ -564,6 +568,48 @@ class Project:
         for asset, change in moved:
             self.map.update_asset(asset, **change)
 
+    # Drawing it
+
+    def update(self):
+        """Looks at the map again and returns the `ScenePatch` to what it is now from what
+        it was the last time, for the session's `apply`."""
+        return self.manager.update()
+
+    def affected_cameras(self, patch):
+        """Those of the project's cameras whose picture the patch may have changed."""
+        return self.manager.affected_cameras(patch, self.cameras.values())
+
+    def open_blender_session(self, worker=None, blender=None, log=None):
+        """The project's scene in a Blender that stays open, with its cameras: a
+        `blender.Scene` in this process if it has `bpy`, or a `blender.Worker`, in one
+        that is started for it. `worker` says which. It draws the map as it is now, and
+        `session.apply(project.update())` brings it to what the map is later.
+
+        Where there is a `scene.blend`, from `save(blend=True)`, it is gone on from that,
+        changing what is different since. One that Blender cannot read, or that is of
+        something else, is made anew. In a Blender that has somebody's work open, that
+        stays, and the scene comes beside it."""
+        from . import blender as adapter
+
+        if worker is None:
+            worker = not adapter.has_bpy()
+
+        def start(path):
+            if worker:
+                return adapter.Worker(self.manager, path=path, blender=blender, log=log)
+            return adapter.take_up(self.manager, path)
+
+        path = self.path(BLEND)
+        try:
+            session = start(path if os.path.exists(path) else None)
+        except adapter.UnreadableScene as error:
+            warnings.warn("%s: %s, so it is drawn anew" % (path, error), stacklevel=2)
+            session = start(None)
+        session.set_cameras(self.cameras.values())
+        session.folder = self.path("renders", "session")
+        self.session = session
+        return session
+
     # What is made from it
 
     def export(self, carla=False, pointcloud=False):
@@ -592,7 +638,7 @@ class Project:
         parts.setdefault("scene", evaluate.scene(self.map))
         return evaluate.report(
             self.path("evaluation", name + ".json"),
-            revision=self.manager.update().after,
+            revision=self.manager.look().revision,
             **parts,
         )
 
@@ -600,7 +646,7 @@ class Project:
         """Renders the scene as it is into `renders/<name>/`, in a Blender of its own."""
         from . import blender as adapter
 
-        self.manager.update().state.write(self.directory)
+        self.manager.look().write(self.directory)
         return adapter.render(
             self.directory,
             list(self.cameras.values()) if cameras is None else cameras,
