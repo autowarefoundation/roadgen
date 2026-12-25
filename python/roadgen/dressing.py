@@ -161,21 +161,27 @@ def _overlays(manager, notice):
 
 def _write_sky(environment, path, notice):
     """The environment beside the map, its picture with it, for `carla_sky`."""
-    told = environment.to_dict()
-    skybox = told["skybox"]
-    told["skybox"] = None
-    if isinstance(skybox, str) and skybox.lower().endswith(_SKIES):
-        folder = os.path.join(os.path.dirname(path), "Textures")
-        os.makedirs(folder, exist_ok=True)
-        name = "sky" + os.path.splitext(skybox)[1].lower()
-        shutil.copyfile(skybox, os.path.join(folder, name))
-        told["skybox"] = "Textures/" + name
-    elif skybox is not None:
+    told = {**environment.to_dict(), "sun_color": list(environment.sun_light())}
+    for key, called in (("skybox", "sky"), ("hdri", "sky_light")):
+        picture, told[key] = told.get(key), None
+        if isinstance(picture, str) and picture.lower().endswith(_SKIES):
+            folder = os.path.join(os.path.dirname(path), "Textures")
+            os.makedirs(folder, exist_ok=True)
+            name = called + os.path.splitext(picture)[1].lower()
+            shutil.copyfile(picture, os.path.join(folder, name))
+            told[key] = "Textures/" + name
+        elif picture is not None:
+            notice(
+                "sky-format",
+                None,
+                "a picture of the sky is not carried: Unreal makes a sky of an `.hdr` all round, "
+                "and not of a cube's faces, a `.blend` or another picture",
+            )
+    if environment.view_transform != "Standard" or environment.gamma != 1.0:
         notice(
-            "sky-format",
+            "view-not-carried",
             None,
-            "the sky's picture is not carried: Unreal makes a sky of an `.hdr` all round, and "
-            "not of a cube's faces, a `.blend` or another picture",
+            "the view transform and the gamma are Blender's: Unreal has its own tone curve",
         )
     if told["skybox"] is None:
         notice(

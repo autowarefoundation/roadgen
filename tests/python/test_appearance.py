@@ -196,6 +196,26 @@ def test_exposure_and_white_balance_are_made_one(town, look):
     assert after < 0.005 and after < before / 3
 
 
+def test_a_blend_is_as_sharp_as_one_view_and_has_no_line_between_two(town, look):
+    ground = look.add_ground("ground", (22, 0), (10, 5), pixel=0.05)
+    for number, (x, light, off) in enumerate(((18, 1.0, 0.0), (26, 0.9, 0.04), (22, 0.95, -0.04))):
+        # Each is a little off, and as light as it was that minute.
+        def paint(at, light=light, off=off):
+            return light * (0.5 + 0.06 * numpy.sin((at[..., 1:2] + off) * 25.0)).repeat(3, axis=-1)
+
+        eye = camera("above%d" % number, (x, 0, 9), (x + 1e-3, 0, 0))
+        look.observe(Observation(eye, photograph(town, eye, paint)[0]))
+    middle = slice(20, -20)
+    assert ground.seen()[middle, middle].all()
+    pictures = {how: ground.merged("color", how) for how in ("best", "mean", "blend")}
+    pictures = {how: held[middle, middle, 0] for how, held in pictures.items()}
+    # The grain goes along the road, where only a line between two views is a step.
+    line = {how: numpy.abs(numpy.diff(held.mean(axis=0))).max() for how, held in pictures.items()}
+    fine = {how: held.std(axis=0).mean() for how, held in pictures.items()}
+    assert line["blend"] < 0.2 * line["best"], (line, fine)
+    assert fine["blend"] > 0.9 * fine["best"] and fine["blend"] > 1.05 * fine["mean"], fine
+
+
 def test_an_observation_is_taken_out_or_made_again_by_itself(town, look):
     ground = look.add_ground("ground", (32, 0), (4, 3), pixel=0.05)
     drive(town, look, count=1)

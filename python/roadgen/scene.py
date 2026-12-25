@@ -132,9 +132,15 @@ def _file_digest(file):
 def _under_sky(environment, digest):
     """What a scene's document has of an `Environment`: its settings, and the digest of
     each picture of the sky, since where that is does not say what it is."""
-    files = environment.skybox
-    files = [files] if isinstance(files, str) else files or []
-    return {"environment": environment.to_dict(), "sky": [digest(file) for file in files]}
+
+    def of(files):
+        files = [files] if isinstance(files, str) else files or []
+        return [digest(file) for file in files]
+
+    sky = of(environment.skybox)
+    if environment.hdri is not None:
+        sky += ["light", *of(environment.hdri)]
+    return {"environment": environment.to_dict(), "sky": sky}
 
 
 def _contents(value):
@@ -143,7 +149,7 @@ def _contents(value):
     if isinstance(value, dict):
         known = "sha256" in value
         return {
-            name: None if name == "skybox" else _contents(held)
+            name: None if name in ("skybox", "hdri") else _contents(held)
             for name, held in value.items()
             if not (known and name == "file")
         }
@@ -200,7 +206,16 @@ class SceneState:
             rest = {name: held for name, held in self.document.items() if name != "objects"}
             objects = {name: digest for name, (_, digest) in digests.items()}
             self._revision = _digest([_contents(rest), objects])
+            for name in ("environment", "sky"):
+                rest.pop(name, None)
+            self._things = _digest([_contents(rest), objects])
         return self._revision
+
+    @property
+    def things(self):
+        """A `revision` of all but the environment: one for the same things in any light."""
+        self.revision  # noqa: B018
+        return self._things
 
     def arrays(self, object_id):
         """An object's mesh as numpy arrays by name: `vertices`, `normals`, `uvs`,
@@ -342,11 +357,11 @@ def _with_files(value, change, key=None):
     look's pictures, the sky's or its six, and the folder of `textures`."""
     if isinstance(value, dict):
         return {name: _with_files(held, change, name) for name, held in value.items()}
-    if key == "skybox" and isinstance(value, list):
+    if key in ("skybox", "hdri") and isinstance(value, list):
         return [change(file) for file in value]
     if isinstance(value, list):
         return [_with_files(held, change) for held in value]
-    if (key in ("file", "skybox", "textures") or key in _PICTURES) and value is not None:
+    if (key in ("file", "skybox", "hdri", "textures") or key in _PICTURES) and value is not None:
         return change(value)
     return value
 
@@ -369,6 +384,9 @@ class Numbers:
 
     def __init__(self, path=None):
         self.path, self.objects, self.elements = path, {}, {}
+        # Of the materials by name, which a renderer gives; and of the files of models by
+        # what is in them.
+        self.materials, self.assets = {}, {}
         self._given = self._saved = None
         if path is not None and os.path.exists(path):
             told = _read_json(path)
@@ -399,12 +417,16 @@ class Numbers:
                     "class": entry["class"],
                     "elements": entry["elements"],
                 }
+            if entry["mesh"] is None:
+                self.assets.setdefault(entry["asset"]["sha256"], len(self.assets) + 1)
         self._given = state
 
     def take(self, told):
         """Has the numbers of another table, in place of any there are."""
         self.objects.update(told["objects"])
         self.elements.update(told["elements"])
+        self.materials.update(told.get("materials", {}))
+        self.assets.update(told.get("assets", {}))
 
     def to_dict(self, names=None):
         """The table, or what of it is of the objects `names`."""
@@ -413,7 +435,14 @@ class Numbers:
         if names is not None:
             of = {element for held in objects.values() for element in held["elements"]}
             elements = {element: self.elements[element] for element in of}
-        return {"format": "roadgen-ids", "version": 1, "objects": objects, "elements": elements}
+        return {
+            "format": "roadgen-ids",
+            "version": 1,
+            "objects": objects,
+            "elements": elements,
+            "materials": dict(self.materials),
+            "assets": dict(self.assets),
+        }
 
     def save(self):
         """Writes the table to its file, if it has one and is not as it was."""
@@ -1323,6 +1352,11 @@ def reached(patch, camera, mode="fast", before=None):
     if before is None and any(held["op"] != "CREATE_OBJECT" for held in patch.operations):
         # Where it was is not known, and it may have been in the view.
         return EVERYWHERE
+    parts = _pinholes(camera)
+    if len(parts) != 1 or parts[0] is not camera:
+        # Which of its pixels is not worked out: a lens puts them elsewhere.
+        seen = any(reached(patch, part, mode, before) is not None for part in parts)
+        return EVERYWHERE if seen else None
     boxes, shadow, floor, lit, mirrors = patch._reach(before)
     planes, wide = _planes(camera), mode == "conservative"
     seen = []
@@ -1490,6 +1524,13 @@ def _camera(held):
     from .frames import Camera
 
     return held if "metres_per_pixel" in held else Camera.from_dict(held)
+
+
+def _pinholes(camera):
+    """The cameras without a lens that see what one does: itself, if it has none."""
+    from . import lens
+
+    return [face.camera for face in lens.faces(camera)] if lens.is_distorted(camera) else [camera]
 
 
 def _view(camera):
