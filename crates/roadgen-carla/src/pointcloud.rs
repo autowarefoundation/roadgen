@@ -52,6 +52,9 @@ pub struct PointCloudConfig {
     pub spacing: f64,
     /// The side of a grid cell, in metres: one `.pcd` each.
     pub cell_size: f64,
+    /// Only the road, its markings, kerbs and pavements, and not what is beside it: the
+    /// land, the buildings and whatever stands there.
+    pub road_only: bool,
 }
 
 impl PointCloudConfig {
@@ -85,6 +88,7 @@ impl Default for PointCloudConfig {
         PointCloudConfig {
             spacing: 0.5,
             cell_size: 20.0,
+            road_only: false,
         }
     }
 }

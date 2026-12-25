@@ -182,7 +182,7 @@ def run(arguments, blender=None, log=None):
 
 def render(scene, cameras, out, blender=None, log=None, blend=None, **settings):
     """Renders the scene in the folder `scene` from every one of `cameras` into `out`,
-    in a Blender started for it, and returns the `out/renders.json` that it wrote.
+    in a Blender started for it, and returns what the scene's own `render` does.
 
     `cameras` are `roadgen.frames.Camera`s, or what their `to_dict` gives, or
     `bev_camera`s. `blend` is a `.blend` to keep the scene in as well. The settings are
@@ -198,7 +198,8 @@ def render(scene, cameras, out, blender=None, log=None, blend=None, **settings):
         if blend is not None:
             arguments += ["--blend", os.fspath(blend)]
         run(arguments, blender=blender, log=log)
-    return _scene._read_json(os.path.join(os.fspath(out), "renders.json"))
+    document = _scene._read_json(os.path.join(os.fspath(out), "renders.json"))
+    return {**document, "directory": os.path.abspath(os.fspath(out))}
 
 
 def bev_camera(name, centre, extent, metres_per_pixel=0.1, height=200.0):
@@ -626,7 +627,8 @@ class _Follower:
             <name>_instance.npy      the objects' numbers in `renders.json`, 0 for none
             <name>_element.npy       1 + the place in its `elements`, 0 for none
 
-        and `renders.json`, which is also returned, says what they are of.
+        and `renders.json`, which is also returned, says what they are of; what is returned
+        has the `directory` they are in as well.
 
         `quality` is `preview`, few samples and few bounces of light, to compare many
         times over; or `final`. `samples` says how many instead. `scale` renders smaller
@@ -710,7 +712,7 @@ class _Follower:
         _scene._write_json(os.path.join(out, "renders.json"), document)
         # Who comes after is to know what the numbers in the pictures are.
         numbers.save()
-        return document
+        return {**document, "directory": os.path.abspath(out)}
 
     def _stamp(self):
         """What a picture is of besides its camera and how it is rendered; or `None` if

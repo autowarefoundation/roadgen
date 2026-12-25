@@ -357,7 +357,11 @@ pub fn write_pointcloud_map<E: std::fmt::Display>(
     // what it stands on and without the ground under that.
     let models = scene::models(map, config)?;
     scene::cut_all(map, &mut meshes, &models);
-    for entry in &models {
+    if pointcloud.road_only {
+        use tags::Role::*;
+        meshes.retain(|mesh| matches!(mesh.role, Road | Marking | Sidewalk | Curb | Gutter));
+    }
+    for entry in models.iter().filter(|_| !pointcloud.road_only) {
         meshes.push(entry.mesh());
         meshes.extend(entry.join.iter().map(|join| join.mesh.clone()));
     }

@@ -34,6 +34,7 @@ two, and what an agent needs to go round the loop of *look, change, look again*.
 | `roadgen.renders` | pictures that are not made twice | numpy |
 | `roadgen.blender` | that scene in Blender, and rendered | the `bpy` package, or a `blender` |
 | `roadgen.evaluate`, `roadgen.fitting` | numbers from observations, and back | numpy |
+| `roadgen.observations`, `roadgen.evaluation` | what a log saw, and a map against all of it | numpy, Pillow for files |
 | `roadgen.appearance` | photographs, laid on the scene | numpy, Pillow |
 | `roadgen.project` | all of it as a folder | nothing |
 
@@ -552,8 +553,79 @@ optimiser.
 | `images`, `masks`, `markings` | against a photograph: PSNR, SSIM, LPIPS if installed, IoU, pixels |
 | `hd_map` | OpenDRIVE and Lanelet2 read back from their files, against each other and the scene |
 
-`evaluate.report(path, …)` writes them as JSON. A better number is not a reason to have a
+`evaluate.report(path, …)` writes them as JSON. `hd_map` also has the lanes' widths, how far
+they are tilted from the road that is drawn, and where each file has every stop line,
+crosswalk, sign and light. A better number is not a reason to have a
 lane that is not there: look at `hd_map` after every fit.
+
+### From a log
+
+`Observations` is where the results of a log go in, whatever the log is. RoadGen reads none
+and detects nothing: a script decodes it, runs what finds things in it, and gives poses,
+points, lines, signs and pictures.
+
+```python
+seen = Observations(project.map)
+seen.pose(t, base_link_to_map, frame="autoware", source="ndt", origin="estimated")
+seen.cloud(points, frame="vehicle", time=t, mount=lidar_to_base_link, source="top lidar")
+seen.boundary(line, lane="lane/main/0", side="left", origin="estimated", confidence=0.8)
+seen.sign((41.2, -5.1, 2.4), code="274-50", origin="estimated")
+seen.image(camera, "0001.png", labels="0001_seg.png", classes={"road": 1, "sidewalk": 2})
+seen.save(project.path("observations"))
+```
+
+There are also `elevation`, `stop_line`, `crosswalk`, `light`, `object`, `marking`, and
+`reading` for what an instrument said. Each has its `source`, `time`, `confidence`, the
+`element` it is of if that is known, and its `origin`:
+
+| `origin` | | held against a map |
+| --- | --- | --- |
+| `measured` | by a sensor | yes |
+| `estimated` | worked out from what was measured | yes |
+| `generated` | made up by a model | only with `origins=(..., "generated")`, and said if left out |
+
+What is given is in a `frame`: `map`, `autoware`, `wgs84`, `unreal`, `vehicle` with the time
+and the sensor's `mount`, or any other by its `Transform`. What is kept is in the map's, and
+says what it came in. Between two poses more than a second apart nothing is placed.
+
+### All of it at once
+
+```python
+evaluation = project.evaluate(observations=seen, renders=session.render())
+evaluation.worst("point_to_plane", by="element")      # which road, asset or tile is to be put right
+evaluation.compare(baseline)                          # each number before and after
+if evaluation.is_improved():                          # than the checkpoint the project is at
+    project.commit()
+```
+
+Every number is a finding: its `metric`, `value` and `unit`, which way is `better`, what it is
+`of` — an element, an asset, a tile, a class, a camera, or all of it — how the errors are
+spread, and the observations it comes from. `METRICS` lists them:
+
+| | |
+| --- | --- |
+| Scan | `point_to_surface`, `point_to_plane`, `point_to_point`, `chamfer`, `surface_normal`, `unexplained_points` |
+| Survey and detections | `elevation`, `lane_boundary`, `stop_line`, `crosswalk`, `object_position`, `object_angle`, `unmatched_observations` |
+| Pictures | `psnr`, `ssim`, `lpips`, `color_difference`, `depth`, `semantic_iou`, `instance_iou`, `marking_alignment`, `texture_coverage` |
+| The map by itself | `hd_map_problems`, `map_issues`, `cracks`, `ground_gap` |
+
+A sign or a line that does not say what it is of is taken for the nearest of its kind within
+`reach`. An asset or a sign that is off has a `move`, the metres that would put it right.
+What could not be compared is in `warnings`, and what is wrong in `errors`, each with a
+`code`: a photograph with no render, a render from another scene or from another place, a sign
+the map does not have.
+
+`is_improved` is that something is better by a hundredth or more and nothing is worse, among
+all the numbers or the `metrics` that are given. A number that is gone counts as worse, and
+so does an observation that the map no longer has anything for: a map is no better for not
+having what was seen. It compares with what was evaluated of the
+checkpoint in this process; or, if nothing was, with that checkpoint's map against the same
+observations, which has no pictures. LPIPS is there if the package is and it is asked for.
+Whether Lanelet2's or OpenDRIVE's own validators would pass the files is not asked: these are
+RoadGen's checks.
+
+`python examples/from_log.py out/` goes round it with a drive that is made up, and
+`--blender` has it judge pictures too. No real log has been tried.
 
 ## Keeping it
 

@@ -22,7 +22,9 @@ use roadgen_core::id::{
     TinSurfaceId,
 };
 use roadgen_core::map::{MapMetadata, Projection, TrafficHandedness};
-use roadgen_core::semantics::{BoundaryMarking, LaneType, MarkingColor, RoadMarking, RoadType};
+use roadgen_core::semantics::{
+    BoundaryMarking, LaneType, MapObjectKind, MarkingColor, ObjectGeometry, RoadMarking, RoadType,
+};
 use roadgen_core::topology::{Direction, LaneEnd, LateralSide, RoadEnd};
 use roadgen_core::units::{GeoOrigin, PositiveWidth, SpeedLimit};
 use roadgen_core::validation::{UnvalidatedMap, ValidatedMap, ValidationConfig};
@@ -2147,6 +2149,7 @@ impl PyMap {
         ground_extent = None,
         spacing = None,
         cell_size = None,
+        scope = "scene",
     ))]
     #[allow(clippy::too_many_arguments)]
     fn export_pointcloud_map(
@@ -2160,6 +2163,7 @@ impl PyMap {
         ground_extent: Option<f64>,
         spacing: Option<f64>,
         cell_size: Option<f64>,
+        scope: &str,
     ) -> PyResult<Py<PyDict>> {
         let config = self.carla_config(
             name,
@@ -2178,6 +2182,15 @@ impl PyMap {
         if let Some(cell_size) = cell_size {
             pointcloud.cell_size = cell_size;
         }
+        pointcloud.road_only = match scope {
+            "scene" => false,
+            "road" => true,
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "scope is scene or road, not {scope:?}"
+                )))
+            }
+        };
         // The exporter's own rules, raised as the caller's mistake they are.
         pointcloud
             .validate()
@@ -3235,6 +3248,44 @@ impl PyMap {
             .iter()
             .map(|road| road.id.to_string())
             .collect())
+    }
+
+    /// What stands along the roads and is painted across them, as the map has it: `id`,
+    /// `kind`, the `code` of a sign, the `lanes` it is for, and its `lines`: one point,
+    /// one line, or the two edges of a crosswalk.
+    fn objects<'py>(&mut self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        self.ensure_built()?;
+        let map = self.built.as_ref().expect("just built");
+        let sampling = map.metadata.sampling;
+        let line = |curve: &roadgen_core::geometry::Curve3| -> PyResult<Vec<(f64, f64, f64)>> {
+            let line = curve.to_polyline(sampling).map_err(value_error)?;
+            Ok(line.points().iter().map(|p| (p.x, p.y, p.z)).collect())
+        };
+        map.objects
+            .iter()
+            .map(|object| {
+                let lines = match &object.geometry {
+                    ObjectGeometry::Point(p) => vec![vec![(p.x, p.y, p.z)]],
+                    ObjectGeometry::Line(curve) => vec![line(curve)?],
+                    ObjectGeometry::Band { left, right } => vec![line(left)?, line(right)?],
+                };
+                let (kind, code) = match &object.kind {
+                    MapObjectKind::TrafficLight { .. } => ("traffic_light", None),
+                    MapObjectKind::TrafficSign { code } => ("traffic_sign", Some(code.as_str())),
+                    MapObjectKind::StopLine => ("stop_line", None),
+                    MapObjectKind::Crosswalk => ("crosswalk", None),
+                    MapObjectKind::Barrier { .. } => ("barrier", None),
+                };
+                let lanes: Vec<String> = object.lanes.iter().map(|l| l.to_string()).collect();
+                let held = PyDict::new(py);
+                held.set_item("id", object.id.to_string())?;
+                held.set_item("kind", kind)?;
+                held.set_item("code", code)?;
+                held.set_item("lanes", lanes)?;
+                held.set_item("lines", lines)?;
+                Ok(held)
+            })
+            .collect()
     }
 
     /// Identifiers of every lane.

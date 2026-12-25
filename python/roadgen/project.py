@@ -153,6 +153,8 @@ class Project:
         self._appearance = None
         # The last two checkpoints' maps as they were, with all that was generated.
         self._kept = {}
+        # The last few evaluations, by the scene each is of and what it was held against.
+        self._evaluated = {}
 
     def set_camera(self, camera):
         """Keeps a `Camera`, or a view `blender.bev_camera` made, by its name."""
@@ -749,11 +751,21 @@ class Project:
             self.map.export_pointcloud_map(at("pointcloud"))
         return warnings
 
-    def evaluate(self, name="evaluation", **parts):
-        """Writes `evaluation/<name>.json`: `hd_map` and `scene` of `roadgen.evaluate`,
-        and `parts`, anything else that was evaluated."""
+    def evaluate(self, name="evaluation", observations=None, renders=None, settings=None, **parts):
+        """Writes `evaluation/<name>.json`, and returns what is in it.
+
+        With `observations`, an `Observations`, and the `renders` of a session, that is the
+        `Evaluation` of `roadgen.evaluation.against`, whose other arguments are `settings`.
+        Its `is_improved()` is against the checkpoint the project is at: what was evaluated
+        of that in this process, or else that checkpoint's map against the same
+        observations, which has no pictures to compare.
+
+        Without them, `hd_map` and `scene` of `roadgen.evaluate`. `parts` are anything else
+        that was evaluated."""
         from . import evaluate
 
+        if observations is not None or renders is not None:
+            return self._evaluate(name, observations, renders, settings or {}, parts)
         parts.setdefault("hd_map", evaluate.hd_map(self.map))
         parts.setdefault("scene", evaluate.scene(self.map))
         return evaluate.report(
@@ -761,6 +773,63 @@ class Project:
             revision=self.manager.whole().revision,
             **parts,
         )
+
+    def _evaluate(self, name, observations, renders, settings, parts):
+        from . import evaluate, evaluation
+
+        settings = {"tile_size": self.manager.tile_size or 50.0, **settings}
+        if self._appearance is not None or os.path.isdir(self.path("appearance")):
+            settings.setdefault("appearance", self.appearance)
+        revision = self.manager.whole().revision
+        found = evaluation.against(self.map, observations, renders, revision=revision, **settings)
+        path = self.path("evaluation", name + ".json")
+        found.update(evaluate.report(path, **{**parts, **found}))
+        head = self.head
+        if head is not None:
+            found.baseline = lambda: self._baseline(head, observations, settings)
+        self._keep_evaluated(revision, observations, settings, found)
+        return found
+
+    def _baseline(self, name, observations, settings):
+        """What a checkpoint comes to by the same observations."""
+        from . import evaluation
+
+        held = self._checkpoint(name)
+        revision = SceneState(_with_files(held.scene(), self._absolute), {}).revision
+        found = self._evaluated.get(self._question(revision, observations, settings))
+        if found is not None:
+            return found[0]
+        for file, digest in held.holds["files"].items():
+            path = self._absolute(file)
+            if not os.path.exists(path) or self.manager._hash(path) != digest:
+                warnings.warn(
+                    "%s is not what it was at checkpoint %s, which is compared as if it were"
+                    % (file, name),
+                    stacklevel=3,
+                )
+        asked = {key: value for key, value in settings.items() if key != "appearance"}
+        found = evaluation.against(self._map_of(held), observations, revision=revision, **asked)
+        self._keep_evaluated(revision, observations, settings, found)
+        return found
+
+    @staticmethod
+    def _question(revision, observations, settings):
+        """What an evaluation is an answer to, whatever pictures there were."""
+        seen = (
+            None
+            if observations is None
+            else (id(observations), *(held.id for held in observations))
+        )
+        settings = {key: value for key, value in settings.items() if key != "appearance"}
+        return revision, seen, repr(sorted(settings.items()))
+
+    def _keep_evaluated(self, revision, observations, settings, found):
+        # With the observations, which nothing else is then at the address of.
+        key = self._question(revision, observations, settings)
+        self._evaluated.pop(key, None)
+        self._evaluated[key] = found, observations
+        while len(self._evaluated) > 8:
+            del self._evaluated[next(iter(self._evaluated))]
 
     def render(self, name="render", cameras=None, blender=None, **settings):
         """Renders the scene as it is into `renders/<name>/`, in a Blender of its own."""
