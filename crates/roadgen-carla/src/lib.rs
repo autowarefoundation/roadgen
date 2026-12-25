@@ -112,6 +112,7 @@ pub mod water;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use roadgen_core::geometry::Point3;
 use roadgen_core::id::AssetId;
@@ -124,14 +125,13 @@ use integration::Outcome;
 pub use brief::{brief, Brief};
 pub use environment::{HeapSpec, PadSpec, PitSpec, Places, RampSpec};
 pub use error::ExportError;
-pub use furniture::{FurnitureConfig, SignKind};
+pub use furniture::{SignKind, Timing};
 pub use kept::Kept;
 pub use materials::Material;
 pub use mesh::Mesh;
 pub use package::{Descriptor, MapEntry, PropEntry, TextureManifest, WaterMaterials};
 pub use pointcloud::{PointCloudConfig, PointCloudMap};
 pub use scene::{models, scene, SceneAsset, SceneMesh, Shelf, Surface};
-pub use surfaces::SurfaceConfig;
 pub use tags::{Folder, Label, Role};
 
 /// Where the town goes.
@@ -156,14 +156,13 @@ pub enum BuildingPlacement {
     /// re-export.
     InMap,
     /// In an FBX of their own, declared in the descriptor's `props` with
-    /// `tag: "Building"`: every building segments as `Buildings` (3), and none of them
-    /// is placed in the level until someone drags them in.
+    /// `tag: "Building"`: every building segments as `Buildings` (3), and it is the
+    /// package's script and not CARLA's import that places them in the level.
     Props,
-    /// Not written at all.
-    Omitted,
 }
 
-/// How a map is turned into a package.
+/// How a map is turned into a package. None of it is a matter of the shape of anything:
+/// that is the map's own to say, in [`roadgen_core::scene`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct PackageConfig {
     /// The package's name, which is the descriptor's file name and the folder CARLA
@@ -179,10 +178,8 @@ pub struct PackageConfig {
     /// benchmarked against. Turn it off to see the textures this package ships.
     pub use_carla_materials: bool,
     pub buildings: BuildingPlacement,
-    pub surfaces: SurfaceConfig,
-    /// How the traffic lights and signs are built and placed, or `None` to leave
-    /// them to CARLA — which spawns its own from the `.xodr`, over the lanes.
-    pub furniture: Option<FurnitureConfig>,
+    /// How long the lights show each colour.
+    pub timing: Timing,
     /// The CARLA checkout the package's script imports into, when the caller said.
     /// Otherwise the script takes it from its arguments or the environment.
     pub carla_root: Option<String>,
@@ -218,8 +215,7 @@ impl PackageConfig {
             map: name,
             use_carla_materials: true,
             buildings: BuildingPlacement::InMap,
-            surfaces: SurfaceConfig::default(),
-            furniture: Some(FurnitureConfig::default()),
+            timing: Timing::default(),
             carla_root: None,
             engine: None,
             sun_altitude: 45.0,
@@ -252,11 +248,6 @@ impl PackageConfig {
 
     pub fn with_carla_materials(mut self, use_carla_materials: bool) -> Self {
         self.use_carla_materials = use_carla_materials;
-        self
-    }
-
-    pub fn with_furniture(mut self, furniture: Option<FurnitureConfig>) -> Self {
-        self.furniture = furniture;
         self
     }
 
@@ -322,14 +313,46 @@ pub struct Package {
     pub obj: PathBuf,
 }
 
-/// Builds the meshes a map's FBX is made of, without writing anything.
+/// Builds the meshes a map's FBX is made of, without writing anything and without the
+/// models put on the map.
 pub fn to_meshes(map: &ValidatedMap, config: &PackageConfig) -> Vec<Mesh> {
-    let mut meshes = surfaces::build(map, &config.map, &config.surfaces);
+    let (mut meshes, town) = divided(scene(map, config));
     if config.buildings == BuildingPlacement::InMap {
-        let mut ordinals = surfaces::Ordinals::default();
-        meshes.extend(surfaces::buildings(map, &config.map, &mut ordinals));
+        meshes.extend(town);
     }
     meshes
+}
+
+/// What of a scene is the map's surface, and what is its town. The lights and the signs are
+/// in neither: a package has each drawn about its own foot ([`furniture`]).
+fn divided(mut drawn: Vec<Arc<SceneMesh>>) -> (Vec<Mesh>, Vec<Mesh>) {
+    drawn.retain(|entry| !matches!(entry.mesh.role, Role::TrafficLight | Role::TrafficSign));
+    let meshes = drawn
+        .into_iter()
+        .map(|entry| Arc::unwrap_or_clone(entry).mesh);
+    meshes.partition(|mesh| mesh.role != Role::Building)
+}
+
+/// What is in a level: the map's surface, its town, and the models that stand there.
+struct Staged {
+    surface: Vec<Mesh>,
+    town: Vec<Mesh>,
+    models: Vec<SceneAsset>,
+}
+
+/// The map's scene as anything that draws it has it — see [`divided`] — and the models that
+/// stand in it. Nothing that is written of a map has its meshes from anywhere else.
+fn staged(map: &ValidatedMap, config: &PackageConfig) -> Result<Staged, ExportError> {
+    let generated = Surface::build(map, config, None);
+    let models = generated.stand(map, config, &mut Shelf::default(), false, &[])?;
+    let drawn = generated.drawn(map, &models);
+    drop(generated);
+    let (surface, town) = divided(drawn);
+    Ok(Staged {
+        surface,
+        town,
+        models,
+    })
 }
 
 /// Writes Autoware's point-cloud map of the surface the package's level is built
@@ -349,15 +372,14 @@ pub fn write_pointcloud_map<E: std::fmt::Display>(
 ) -> Result<PointCloudMap, ExportError> {
     // Before sampling: a spacing of zero would never finish doing it.
     pointcloud.validate()?;
-    let mut meshes = surfaces::build(map, &config.map, &config.surfaces);
-    if config.buildings != BuildingPlacement::Omitted {
-        let mut ordinals = surfaces::Ordinals::default();
-        meshes.extend(surfaces::buildings(map, &config.map, &mut ordinals));
-    }
-    // And whatever somebody modelled, which a LiDAR sees as well as anything, with
+    // With whatever somebody modelled, which a LiDAR sees as well as anything, with
     // what it stands on and without the ground under that.
-    let models = scene::models(map, config)?;
-    scene::cut_all(map, &mut meshes, &models);
+    let Staged {
+        surface: mut meshes,
+        town,
+        models,
+    } = staged(map, config)?;
+    meshes.extend(town);
     if pointcloud.road_only {
         use tags::Role::*;
         meshes.retain(|mesh| matches!(mesh.role, Road | Marking | Sidewalk | Curb | Gutter));
@@ -403,26 +425,27 @@ pub fn write_traced(
         return Err(ExportError::Name("the map has no name".into()));
     }
     // Before anything is written: a model that cannot be read is found out now.
-    let models = scene::models(map, config)?;
+    let Staged {
+        surface: mut meshes,
+        mut town,
+        models,
+    } = staged(map, config)?;
+    if config.buildings == BuildingPlacement::InMap {
+        meshes.append(&mut town);
+    }
     let others = props::others(&models, config)?;
     let root = directory.as_ref();
     let folder = root.join(&config.map);
     let textures = folder.join(materials::TEXTURE_DIRECTORY);
     fs::create_dir_all(&textures).map_err(|error| ExportError::Io(error.to_string()))?;
 
-    let mut meshes = to_meshes(map, config);
-    scene::cut_all(map, &mut meshes, &models);
     let fbx_path = folder.join(format!("{}.fbx", config.map));
     write_text(&fbx_path, &fbx::document(&meshes, creator()))?;
 
     // The furniture before the OpenDRIVE, because the OpenDRIVE is told where it
     // stands: a signal written anywhere but at the foot of its pole is a signal
     // CARLA puts a pole of its own under.
-    let mut furniture = config
-        .furniture
-        .as_ref()
-        .map(|settings| furniture::build(map, &config.map, &config.surfaces, settings))
-        .unwrap_or_default();
+    let mut furniture = furniture::build(map, &config.map);
     // A light or a sign somebody modelled stands where its model does and is drawn
     // by it; everything else the package says of it stays.
     let mut palette = assets::Palette::default();
@@ -451,25 +474,20 @@ pub fn write_traced(
 
     let mut props_path = None;
     let mut props = Vec::new();
-    let mut town = Vec::new();
-    if config.buildings == BuildingPlacement::Props {
-        let mut ordinals = surfaces::Ordinals::default();
-        town = surfaces::buildings(map, &config.map, &mut ordinals);
-        if !town.is_empty() {
-            // Named after the prop, because the import names every mesh in the
-            // file `<file>_<node>` and the manifest has to say where each landed.
-            let prop = format!("{}_Buildings", config.map);
-            let file = format!("{prop}.fbx");
-            let path = folder.join(&file);
-            write_text(&path, &fbx::document(&town, creator()))?;
-            props.push(PropEntry {
-                name: prop,
-                source: relative(&config.map, &file),
-                size: "huge".to_owned(),
-                tag: Folder::Building.as_str().to_owned(),
-            });
-            props_path = Some(path);
-        }
+    if !town.is_empty() {
+        // Named after the prop, because the import names every mesh in the
+        // file `<file>_<node>` and the manifest has to say where each landed.
+        let prop = format!("{}_Buildings", config.map);
+        let file = format!("{prop}.fbx");
+        let path = folder.join(&file);
+        write_text(&path, &fbx::document(&town, creator()))?;
+        props.push(PropEntry {
+            name: prop,
+            source: relative(&config.map, &file),
+            size: "huge".to_owned(),
+            tag: Folder::Building.as_str().to_owned(),
+        });
+        props_path = Some(path);
     }
     let mut lights_fbx = None;
     let mut signs_fbx = None;
@@ -774,7 +792,6 @@ fn write_furniture(
     props: &mut Vec<PropEntry>,
     trace: &mut Trace,
 ) -> Result<WrittenFurniture, ExportError> {
-    let settings = config.furniture.unwrap_or_default();
     let mut placements: [Vec<package::Placement>; 2] = [Vec::new(), Vec::new()];
     let mut paths = [None, None];
     for (index, (placed, role)) in [
@@ -918,9 +935,9 @@ fn write_furniture(
                 junction_id,
                 group_id: group.map(|group| group.id.clone()).unwrap_or_default(),
                 timing: package::MapLogicTiming {
-                    red: settings.timing.red,
-                    green: settings.timing.green,
-                    amber: settings.timing.amber,
+                    red: config.timing.red,
+                    green: config.timing.green,
+                    amber: config.timing.amber,
                     amber_blink_interval: 0.25,
                 },
                 modules: vec![package::MapLogicModule { lane_ids }],
@@ -1100,6 +1117,13 @@ pub fn notices(map: &ValidatedMap, config: &PackageConfig) -> Vec<Notice> {
     let buildings = map.buildings.len();
     if buildings > 0 {
         match config.buildings {
+            _ if !map.scene.buildings => notices.push(Notice::warning(
+                "buildings-omitted",
+                format!(
+                    "{buildings} buildings were not written, since the map is drawn without \
+                     them: the package has roads and no town"
+                ),
+            )),
             BuildingPlacement::InMap => notices.push(Notice::warning(
                 "buildings-in-map",
                 format!(
@@ -1125,13 +1149,6 @@ pub fn notices(map: &ValidatedMap, config: &PackageConfig) -> Vec<Notice> {
                     config.package
                 ),
             )),
-            BuildingPlacement::Omitted => notices.push(Notice::warning(
-                "buildings-omitted",
-                format!(
-                    "{buildings} buildings were not written: the package has roads and no \
-                 town"
-                ),
-            )),
         }
     }
 
@@ -1145,11 +1162,11 @@ pub fn notices(map: &ValidatedMap, config: &PackageConfig) -> Vec<Notice> {
              exporter samples them, with at most a {:.0} m seam; it stops where the \
              terrain does, and it is tagged `Terrain` ({}) throughout",
                 map.tin_surfaces.len(),
-                config.surfaces.verge_width.min(ground::STATED_VERGE),
+                map.scene.surface.verge_width.min(ground::STATED_VERGE),
                 Label::Terrain.stencil()
             ),
         ));
-    } else if config.surfaces.ground_extent > 0.0 {
+    } else if map.scene.surface.ground_extent > 0.0 {
         notices.push(Notice::warning(
             "land-extended",
             format!(
@@ -1157,10 +1174,10 @@ pub fn notices(map: &ValidatedMap, config: &PackageConfig) -> Vec<Notice> {
              {:.0} m beyond the network: flat where the roads are flat and sloping \
              between roads at different heights, because a road network says nothing \
              more about the land it runs through. Hills are CARLA's editor's to add",
-                config.surfaces.verge_width, config.surfaces.ground_extent
+                map.scene.surface.verge_width, map.scene.surface.ground_extent
             ),
         ));
-    } else if config.surfaces.verge_width > 0.0 {
+    } else if map.scene.surface.verge_width > 0.0 {
         notices.push(Notice::warning(
             "land-is-verge",
             format!(
@@ -1168,7 +1185,7 @@ pub fn notices(map: &ValidatedMap, config: &PackageConfig) -> Vec<Notice> {
              further: a road network says nothing about the shape of the land it runs \
              through, so there is no landscape here to invent one from. CARLA's \
              editor is where a map gets terrain",
-                config.surfaces.verge_width
+                map.scene.surface.verge_width
             ),
         ));
     } else {
@@ -1249,20 +1266,20 @@ pub fn notices(map: &ValidatedMap, config: &PackageConfig) -> Vec<Notice> {
         .iter()
         .filter(|object| matches!(object.kind, MapObjectKind::TrafficSign { .. }))
         .count();
-    match &config.furniture {
-        None if lights + signs > 0 => notices.push(Notice::warning(
+    match map.scene.furniture {
+        false if lights + signs > 0 => notices.push(Notice::warning(
             "furniture-is-carlas",
             format!(
                 "{lights} traffic lights and {signs} signs are in the .xodr and not in the \
              FBX, so CARLA spawns its own: a BP_TLOpenDrive at every light's signal \
              and a blueprint at every stop, yield and speed-limit sign's, each standing \
              where the signal is — over the middle of the lane, for a signal written \
-             where the IR put it. Export the furniture to put poles on the pavement \
+             where the IR put it. Draw the map with its furniture to put poles on the pavement \
              instead"
             ),
         )),
-        Some(settings) if lights + signs > 0 => {
-            let built = furniture::build(map, &config.map, &config.surfaces, settings);
+        true if lights + signs > 0 => {
+            let built = furniture::build(map, &config.map);
             if built.lights.len() + built.signs.len() < lights + signs {
                 notices.push(Notice::warning(
                     "furniture-unplaced",
@@ -1416,11 +1433,7 @@ pub fn notices(map: &ValidatedMap, config: &PackageConfig) -> Vec<Notice> {
                     );
                 }
             }
-            let mut furniture = config
-                .furniture
-                .as_ref()
-                .map(|settings| furniture::build(map, &config.map, &config.surfaces, settings))
-                .unwrap_or_default();
+            let mut furniture = furniture::build(map, &config.map);
             assets::dress(
                 &mut furniture,
                 &models,

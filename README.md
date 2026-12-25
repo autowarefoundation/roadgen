@@ -294,8 +294,9 @@ carry identifiers, not state: there is one model of the map and it is in Rust.
 | `export_gpudrive(path, scenario=, name=, scenario_id=, steps=, time_step=, speed=, route=)` | write a GPUDrive scene |
 | `export_womd(path, scenario_id=, steps=, time_step=, current_time_index=)` | write a TFRecord holding one Waymo Open Motion `Scenario` |
 | `export_commonroad(path, benchmark_id=, author=, affiliation=, source=, date=, time_step=, planning_problem=, goal_steps=, elevation=, light_cycle=)` | write a CommonRoad 2020a XML scenario |
-| `export_carla(directory, name=, package=, buildings=, use_carla_materials=, kerb_height=, verge_width=, ground_extent=, furniture=, carla_root=, engine=, sun_altitude=, sun_azimuth=, levels=)` | write a CARLA UE5 package and the script that imports it; returns what was written and what each mesh will be tagged |
-| `export_pointcloud_map(directory, name=, buildings=, kerb_height=, verge_width=, ground_extent=, spacing=, cell_size=, scope="scene")` | write Autoware's point-cloud map of the surface a CARLA package is built of, or with `scope="road"` of the road, its kerbs and its pavements alone: `pointcloud_map/*.pcd` and `pointcloud_map_metadata.yaml`, in the Lanelet2 map's frame |
+| `set_surface(kerb_height=, verge_width=, ground_extent=, ...)`, `set_scene(buildings=, furniture=)` | how the map is drawn, in every scene of it and everything it is exported to; `surface()` and `scene()` say how it is |
+| `export_carla(directory, name=, package=, buildings=, use_carla_materials=, carla_root=, engine=, sun_altitude=, sun_azimuth=, levels=)` | write a CARLA UE5 package and the script that imports it; returns what was written and what each mesh will be tagged |
+| `export_pointcloud_map(directory, name=, spacing=, cell_size=, scope="scene")` | write Autoware's point-cloud map of the surface a CARLA package is built of, or with `scope="road"` of the road, its kerbs and its pavements alone: `pointcloud_map/*.pcd` and `pointcloud_map_metadata.yaml`, in the Lanelet2 map's frame |
 | `fetch_textures(package, overwrite=, resolution=)` | download the Poly Haven textures a written package asks for |
 | `carla_sky(carla_root, package, map_name, engine=, sun_altitude=, sun_azimuth=, weather=)` | after `Import.py`: give the imported level a sky, with the editor's own scripting: CARLA's weather-driven `BP_Carla_Sky` on 1.0 and later, a plain daylight before |
 | `carla_furniture(carla_root, package, map_name, engine=, manifest=)` | after `Import.py`: stand the package's traffic lights, signs and props town in the level, and make CARLA adopt the lights and signs |
@@ -2009,8 +2010,10 @@ pipeline will not do both** — so the package's script does the placing itself.
 ```python
 m.export_carla("Import/", buildings="in_map")   # the default
 m.export_carla("Import/", buildings="props")
-m.export_carla("Import/", buildings="omitted")
 ```
+
+A map without its town is `m.set_scene(buildings=False)`: it then has none in Blender
+either.
 
 | | Placed by | Tagged |
 | --- | --- | --- |
@@ -2154,7 +2157,7 @@ the adopted mesh segments as nothing: hence the split, with the lamps standing
 exactly at the signal as the actor CARLA finds, and the post a metre outside its
 search, untouched and tagged. Only the lamps go unlabelled.
 
-`export_carla(furniture=False)` leaves all of it out: the signals stay where the IR
+`set_scene(furniture=False)` leaves all of it out, here and in every scene: the signals stay where the IR
 put them and CARLA improvises, which `carla_warnings()` says. Two things it also says
 that are CARLA's rather than this exporter's: a light on a lane that leads into no
 junction gets a controller of its own that CARLA runs alone, logging that it cannot
@@ -2248,9 +2251,8 @@ y −20–0). Run Autoware with `pointcloud_map_file:=pointcloud_map`.
   metres, or metres within the MGRS square for an `mgrs` map, worked out point by
   point as the nodes are — and its height is the map's `z`, which is the nodes'
   `ele`. The two files agree because they are converted by the same code.
-- **The surface is `export_carla`'s.** `name`, `buildings`, `kerb_height`,
-  `verge_width` and `ground_extent` mean the same things and should be given the
-  same values. The town is in the cloud wherever it goes — in the map, or as props
+- **The surface is `export_carla`'s.** Both are of the map as it is drawn
+  (`set_surface`, `set_scene`). The town is in the cloud wherever it goes — in the map, or as props
   the package's script stands in the level — because it is in the level either way.
   The traffic lights and signs are not.
 - **`spacing`** (0.5 m) is how far apart samples are along a triangle's edges, and

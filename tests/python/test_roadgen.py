@@ -2066,7 +2066,8 @@ def test_the_pointcloud_map_lies_where_the_lanelet2_map_does(tmp_path, projectio
         lanes=[roadgen.Lane(width=3.5, direction="backward"),
                roadgen.Lane(width=3.5, direction="forward")],
     )
-    report = m.export_pointcloud_map(tmp_path, ground_extent=5.0, spacing=0.5)
+    m.set_surface(ground_extent=5.0)
+    report = m.export_pointcloud_map(tmp_path, spacing=0.5)
     points = read_pointcloud_map(tmp_path)
     assert report["points"] == len(points) and report["cells"] >= 1
 
@@ -2203,11 +2204,13 @@ def test_the_furniture_is_built_placed_and_tied_to_the_road_network(tmp_path):
     assert logic["TrafficLights"][0]["SignalID"] == light["signal"]
     assert 'id="%s"' % logic["TrafficLights"][0]["TrafficLightGroupID"] in xodr
 
-    # Without furniture, nothing of this — and the report says CARLA will improvise.
-    bare = m.export_carla(tmp_path / "bare", name="Town01", furniture=False)
-    assert bare["lights"] == 0 and bare["furniture"] is None
-    assert any("CARLA spawns its own" in w for w in m.carla_warnings(name="Town01", furniture=False))
     assert any("placed by the package's script" in w for w in m.carla_warnings(name="Town01"))
+
+    # Without furniture, nothing of this — and the report says CARLA will improvise.
+    m.set_scene(furniture=False)
+    bare = m.export_carla(tmp_path / "bare", name="Town01")
+    assert bare["lights"] == 0 and bare["furniture"] is None
+    assert any("CARLA spawns its own" in w for w in m.carla_warnings(name="Town01"))
 
 
 def test_the_textures_are_listed_rather_than_shipped(tmp_path):

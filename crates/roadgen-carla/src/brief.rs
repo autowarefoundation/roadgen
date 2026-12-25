@@ -50,6 +50,7 @@ pub fn brief(
     // As generated, whatever stands there already.
     let mut map = map.clone();
     map.assets.clear();
+    (map.scene.buildings, map.scene.furniture) = (true, true);
     let map = &map;
     let mut ordinals = surfaces::Ordinals::default();
     let id = element.as_str()?;
@@ -67,8 +68,7 @@ pub fn brief(
                     (class, kind.clone(), foot, 0.0, meshes)
                 }
                 kind => {
-                    let settings = config.furniture.unwrap_or_default();
-                    let built = furniture::build(map, &config.map, &config.surfaces, &settings);
+                    let built = furniture::build(map, &config.map);
                     let placed = built.iter().find(|placed| placed.object == *object)?;
                     let meshes = std::iter::once(&placed.mesh)
                         .chain(placed.lamps.as_ref())

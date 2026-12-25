@@ -42,6 +42,13 @@ def export(manager, directory, sky=None, **settings):
         said = {"code": code, "severity": "warning", "about": about, "message": message}
         notices.append(said)
 
+    if manager.behind():
+        notice(
+            "scene-is-older",
+            None,
+            "the map was changed after the scene was last updated: the package has the map as "
+            "it is, and what is open in Blender does not until `update()`",
+        )
     told = {key: held for key, held in settings.items() if key in _ASKED}
     dressing = {
         **_looks(manager, told, notice),
@@ -89,8 +96,7 @@ def _looks(manager, told, notice):
     if not wanted:
         return out
     named = {}
-    keys = ("name", "buildings", "furniture")
-    for mesh in manager.map.meshes(**{key: told[key] for key in keys if key in told}):
+    for mesh in manager.map.meshes(name=told.get("name")):
         kind, elements = mesh.semantic_class, mesh.elements
         named.update({element: named.get(element, False) for element in elements})
         whole = [kind] if kind in wanted else []

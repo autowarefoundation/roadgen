@@ -135,8 +135,8 @@ fn the_surface_covers_the_road_network_it_was_built_from() {
     // place, so the surface is compared against the road network rather than against
     // itself: the mesh should cover every road the OpenDRIVE holds, and reach further
     // by the verge beside them.
-    let map = scenarios::crossroads();
-    let mut config = PackageConfig::for_map(&map);
+    let mut map = scenarios::crossroads();
+    let config = PackageConfig::for_map(&map);
 
     let network = redraw_opendrive(&map).bounds().expect("a road network");
     let surface = redraw(&map, &config).bounds().expect("a surface");
@@ -147,14 +147,17 @@ fn the_surface_covers_the_road_network_it_was_built_from() {
     );
     // And not by an unbounded amount: past the verge there is the ground, written
     // out to a stated distance for a lidar to reach, and nothing beyond that.
-    let reach =
-        config.surfaces.ground_extent + config.surfaces.verge_width + config.surfaces.ground_cell;
+    let reach = map.scene.surface.ground_extent
+        + map.scene.surface.verge_width
+        + map.scene.surface.ground_cell;
     assert!(surface.min.x >= network.min.x - reach);
     assert!(surface.max.x <= network.max.x + reach);
     // Without it, the verge is the only thing beyond the road.
-    config.surfaces.ground_extent = 0.0;
+    let mut scene = map.scene;
+    scene.surface.ground_extent = 0.0;
+    map.draw(scene).expect("a map with no land past its verges");
     let surface = redraw(&map, &config).bounds().expect("a surface");
-    let reach = config.surfaces.verge_width + 1.0;
+    let reach = map.scene.surface.verge_width + 1.0;
     assert!(surface.min.x >= network.min.x - reach);
     assert!(surface.max.x <= network.max.x + reach);
 }
@@ -180,9 +183,9 @@ fn the_land_goes_out_as_far_as_a_lidar_does() {
         .iter()
         .map(|point| point.x)
         .fold(f64::NEG_INFINITY, f64::max);
-    let edge = network.max.x + config.surfaces.verge_width + config.surfaces.ground_extent;
+    let edge = network.max.x + map.scene.surface.verge_width + map.scene.surface.ground_extent;
     assert!(
-        far >= edge && far < edge + config.surfaces.ground_cell,
+        far >= edge && far < edge + map.scene.surface.ground_cell,
         "the land reaches x = {far}, the network ends at {}",
         network.max.x
     );
@@ -190,10 +193,11 @@ fn the_land_goes_out_as_far_as_a_lidar_does() {
 
 #[test]
 fn a_map_with_no_verge_stops_where_the_road_stops() {
-    let map = scenarios::straight_road();
-    let mut config = PackageConfig::for_map(&map);
-    config.surfaces.verge_width = 0.0;
-    config.surfaces.ground_extent = 0.0;
+    let mut map = scenarios::straight_road();
+    let mut scene = map.scene;
+    (scene.surface.verge_width, scene.surface.ground_extent) = (0.0, 0.0);
+    map.draw(scene).expect("a map with no land");
+    let config = PackageConfig::for_map(&map);
 
     let network = redraw_opendrive(&map).bounds().expect("a road network");
     let surface = redraw(&map, &config).bounds().expect("a surface");

@@ -141,6 +141,7 @@ def test_a_map_goes_back_to_what_it_was_with_what_was_generated(tmp_path):
         ('"knots":[[0.0,3.5]]', '"knots":[[0.0,-1.0]]'),
         ('"id":"road/e"', '"id":"road/w"'),
         ('"version":1', '"version":2'),
+        ('"version":1', '"version":3'),
     ],
 )
 def test_a_construction_that_could_not_have_been_asked_for_is_refused(was, now):

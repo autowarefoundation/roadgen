@@ -19,9 +19,10 @@ use roadgen_carla::measure::Measure;
 use roadgen_carla::raster::{self, View};
 use roadgen_carla::scene::Reach;
 use roadgen_carla::simplify::{simplify, Aim};
-use roadgen_carla::{SceneAsset, SceneMesh, Surface, SurfaceConfig};
+use roadgen_carla::{SceneAsset, SceneMesh, Surface};
 use roadgen_core::geometry::plan::overlap;
 use roadgen_core::geometry::Point3;
+use roadgen_core::scene::{SceneSettings, SurfaceConfig};
 use roadgen_core::semantics::SemanticClass;
 
 use crate::{value_error, PyMap};
@@ -374,10 +375,6 @@ pub(crate) struct KeptScene {
 #[pyclass(name = "Seen", module = "roadgen", frozen, skip_from_py_object)]
 pub struct PySeen(Vec<Arc<SceneMesh>>);
 
-/// Where the buildings are put, whether there is furniture, and what of it all is wanted,
-/// in tiles of what size.
-type Asked<'a> = (Option<&'a str>, Option<bool>, Option<Box4>, Option<f64>);
-
 impl PyMap {
     /// What is generated, as it is drawn with the assets there are, and those if they are
     /// asked for or it takes them to tell.
@@ -385,13 +382,14 @@ impl PyMap {
         &mut self,
         py: Python<'_>,
         name: Option<&str>,
-        (buildings, furniture, region, tile): Asked,
+        region: Option<Box4>,
+        tile: Option<f64>,
         assets: bool,
     ) -> PyResult<(Vec<Arc<SceneMesh>>, Vec<SceneAsset>)> {
         if tile.is_some_and(|size| !(size.is_finite() && size >= 1.0)) {
             return Err(PyValueError::new_err("a tile is a metre across at least"));
         }
-        let config = self.carla_config(name, None, buildings, None, None, None, None, furniture)?;
+        let config = self.carla_config(name, None, None, None, None, None, None, None)?;
         let reaches = self.ensure_surface(py, &config, tile, region);
         let map = self.built.as_ref().expect("just built");
         let surface = &self.scene.as_ref().expect("just generated").surface;
@@ -421,19 +419,7 @@ impl PyMap {
         let map = self.built.as_ref().expect("built before its scene is");
         let held = self.scene.as_ref().filter(|kept| {
             let was = &kept.config;
-            (
-                &was.map,
-                was.buildings,
-                &was.furniture,
-                was.surfaces,
-                kept.tile,
-            ) == (
-                &config.map,
-                config.buildings,
-                &config.furniture,
-                config.surfaces,
-                tile,
-            )
+            (&was.map, kept.tile) == (&config.map, tile)
         });
         if held.is_some_and(|kept| kept.surface.is_whole()) {
             return Vec::new();
@@ -486,6 +472,26 @@ impl PyMap {
     }
 }
 
+impl PyMap {
+    /// Has the map drawn that way.
+    fn draw(&mut self, drawing: SceneSettings) {
+        if drawing == self.drawing {
+            return;
+        }
+        let moved = drawing.surface.ground_fixed != self.drawing.surface.ground_fixed;
+        self.drawing = drawing;
+        // The land goes by where its points are, and nothing else of the map by any of it.
+        let built = self.built.as_mut().filter(|_| !moved);
+        match built.map(|built| Arc::make_mut(built).draw(drawing)) {
+            Some(Ok(())) => {
+                self.fingerprint = None;
+                self.redraw();
+            }
+            _ => self.invalidate(),
+        }
+    }
+}
+
 /// West, south, east and north of a part of the plan.
 pub(crate) type Box4 = [f64; 4];
 
@@ -520,9 +526,9 @@ impl PyMap {
     ///
     /// The same triangles `export_carla` writes, by the same generator: the roads,
     /// their paint, pavements, kerbs and gutters, the land, water, bridges, tunnels
-    /// and barriers, the town, and the lights and signs where they stand. `name`,
-    /// `buildings` and `furniture` mean what they mean to `export_carla`; the
-    /// surface's own settings are `set_surface`'s. An element an asset replaces is
+    /// and barriers, the town, and the lights and signs where they stand, as the map is
+    /// drawn (`set_surface`, `set_scene`). `name` is what they are called after;
+    /// `buildings="omitted"` and `furniture=False` leave those out of what is returned. An element an asset replaces is
     /// not here; with `assets`, what is drawn instead is, which is `asset_meshes`'.
     ///
     /// Only some of them, if asked: those that draw any of `elements`, are of one of
@@ -567,8 +573,25 @@ impl PyMap {
                     .ok_or_else(|| PyValueError::new_err(format!("{class:?} is no semantic class")))
             })
             .collect::<PyResult<Vec<_>>>()?;
-        let drawn = (buildings, furniture, region, tile_size);
-        let (generated, standing) = self.drawn(py, name, drawn, assets)?;
+        let town = match buildings {
+            Some(word) => crate::placement(word)?.is_some(),
+            None => self.drawing.buildings,
+        };
+        let lights = furniture.unwrap_or(self.drawing.furniture);
+        for (name, wanted, held) in [
+            ("buildings", town, self.drawing.buildings),
+            ("furniture", lights, self.drawing.furniture),
+        ] {
+            if wanted && !held {
+                return Err(crate::drawn_otherwise(name, true));
+            }
+        }
+        let (mut generated, standing) = self.drawn(py, name, region, tile_size, assets)?;
+        generated.retain(|mesh| match mesh.class {
+            SemanticClass::Building => town,
+            SemanticClass::TrafficLight | SemanticClass::TrafficSign => lights,
+            _ => true,
+        });
         let mut meshes: Vec<PyMesh> = generated.into_iter().map(PyMesh::generated).collect();
         if assets {
             meshes.extend(standing.into_iter().flat_map(PyMesh::of_asset));
@@ -586,18 +609,15 @@ impl PyMap {
 
     /// Which meshes are generated, by their IDs, and those of them that are not among the
     /// `seen` of another time: `(seen, ids, meshes)`. What a scene is kept up to date with.
-    #[pyo3(signature = (seen, buildings = None, furniture = None, region = None, tile_size = None))]
+    #[pyo3(signature = (seen, region = None, tile_size = None))]
     fn meshes_since(
         &mut self,
         py: Python<'_>,
         seen: Option<&PySeen>,
-        buildings: Option<&str>,
-        furniture: Option<bool>,
         region: Option<Box4>,
         tile_size: Option<f64>,
     ) -> PyResult<(PySeen, Vec<String>, Vec<PyMesh>)> {
-        let drawn = (buildings, furniture, region, tile_size);
-        let (mut meshes, _) = self.drawn(py, None, drawn, false)?;
+        let (mut meshes, _) = self.drawn(py, None, region, tile_size, false)?;
         meshes.retain(|mesh| touches(mesh.bounds, region));
         let before = seen.into_iter().flat_map(|seen| &seen.0);
         let before: HashMap<&str, _> = before.map(|mesh| (mesh.id.as_str(), mesh)).collect();
@@ -625,9 +645,9 @@ impl PyMap {
         self.revision
     }
 
-    /// Sets how the roads' surface is built, in metres, for every export that builds
-    /// one — `meshes`, `export_carla`, `export_pointcloud_map` — from here on. An
-    /// argument those take themselves still overrides it.
+    /// Sets how the roads' surface is built, in metres. It is the map's own from here on:
+    /// `meshes`, a `SceneManager`, `export_carla` and `export_pointcloud_map` all draw the
+    /// map with it, and `export_proto` writes it down.
     ///
     /// `kerb_height`, `gutter_width`; `marking_width`, `marking_rise`, and `dash_on`
     /// and `dash_off`, a broken line's paint and the gap after it; `crosswalk_bar`
@@ -636,7 +656,7 @@ impl PyMap {
     /// feature is drawn; and `ground_fixed`, which is `fix_ground`'s. A name that is none of these is refused.
     #[pyo3(signature = (**settings))]
     fn set_surface(&mut self, settings: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
-        let mut config = self.surface;
+        let mut config = self.drawing.surface;
         for (key, value) in settings.into_iter().flatten() {
             let key: String = key.extract()?;
             if key == FIXED {
@@ -651,29 +671,42 @@ impl PyMap {
                     known.join(", ")
                 )));
             };
-            // The cells are divided by, and nothing here is a length below zero.
-            let least = if key.ends_with("_cell") { 1e-3 } else { 0.0 };
-            if !value.is_finite() || value < least {
-                return Err(PyValueError::new_err(format!(
-                    "{key} is a length in metres of at least {least}, not {value}"
-                )));
-            }
             *field(&mut config) = value;
         }
-        // The land is the map's own, and the rest only how it is drawn.
-        let moved = config.ground_fixed != self.surface.ground_fixed;
-        self.surface = config;
-        if moved {
-            self.invalidate();
-        } else {
-            self.redraw();
+        if let Some((_, problem)) = config.problems().into_iter().next() {
+            return Err(PyValueError::new_err(problem));
         }
+        self.draw(SceneSettings {
+            surface: config,
+            ..self.drawing
+        });
         Ok(())
+    }
+
+    /// Whether the generated `buildings` are drawn, and the traffic lights and signs, the
+    /// `furniture`: in every scene of the map and everything it is exported to. What is not
+    /// given stays.
+    #[pyo3(signature = (buildings = None, furniture = None))]
+    fn set_scene(&mut self, buildings: Option<bool>, furniture: Option<bool>) {
+        self.draw(SceneSettings {
+            buildings: buildings.unwrap_or(self.drawing.buildings),
+            furniture: furniture.unwrap_or(self.drawing.furniture),
+            ..self.drawing
+        });
+    }
+
+    /// How the map is drawn: `surface`, which is `surface()`, `buildings` and `furniture`.
+    fn scene<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("surface", self.surface(py)?)?;
+        out.set_item("buildings", self.drawing.buildings)?;
+        out.set_item("furniture", self.drawing.furniture)?;
+        Ok(out)
     }
 
     /// How the roads' surface is built: every setting `set_surface` takes, as it is.
     fn surface<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let mut config = self.surface;
+        let mut config = self.drawing.surface;
         let out = PyDict::new(py);
         for (name, field) in &SETTINGS {
             out.set_item(name, *field(&mut config))?;

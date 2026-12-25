@@ -426,8 +426,6 @@ class Map:
     def meshes_since(
         self,
         seen: Optional[Seen],
-        buildings: Optional[str] = None,
-        furniture: Optional[bool] = None,
         region: Optional[tuple[float, float, float, float]] = None,
         tile_size: Optional[float] = None,
     ) -> tuple[Seen, list[str], list[Mesh]]:
@@ -504,13 +502,20 @@ class Map:
     def element_digests(self) -> dict[str, str]:
         """A digest of every element by its ID, to compare two states of a map by."""
     def set_surface(self, **settings: float) -> None:
-        """Sets how the roads' surface is built, in metres, for every export that builds
-        one: `kerb_height`, `gutter_width`, `marking_width`, `marking_rise`, `dash_on`,
+        """Sets how the roads' surface is built, in metres, in every scene of the map and
+        everything it is exported to: `kerb_height`, `gutter_width`, `marking_width`, `marking_rise`, `dash_on`,
         `dash_off`, `crosswalk_bar`, `crosswalk_gap`, `stop_line_depth`, `verge_width`,
         `ground_extent`, `ground_cell`, `relief_cell`; and `ground_fixed`, which is
         `fix_ground`'s, true or false."""
     def surface(self) -> dict[str, float]:
         """Every setting `set_surface` takes, as it is."""
+    def set_scene(
+        self, buildings: Optional[bool] = None, furniture: Optional[bool] = None
+    ) -> None:
+        """Whether the generated buildings are drawn, and the lights and signs: in every
+        scene of the map and everything it is exported to."""
+    def scene(self) -> dict[str, Any]:
+        """How the map is drawn: its `surface`, `buildings` and `furniture`."""
     def export_pointcloud_map(
         self,
         directory: str,

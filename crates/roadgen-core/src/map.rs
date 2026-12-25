@@ -22,6 +22,7 @@ use crate::id::{
     TinBreaklineId, TinSurfaceId,
 };
 use crate::land_cover::LandCover;
+use crate::scene::SceneSettings;
 use crate::semantics::{
     BoundaryMarking, FormOfWay, LaneType, MapObject, PavementProfile, RoadMarking, RoadType,
     TrafficRule,
@@ -579,6 +580,8 @@ pub struct Map {
     pub evidence: Vec<Evidence>,
     /// How particular lane boundaries are painted.
     pub marking_styles: Vec<MarkingStyle>,
+    /// How it is all drawn, in every format that draws it; see [`crate::scene`].
+    pub scene: SceneSettings,
 }
 
 impl Map {
@@ -604,6 +607,7 @@ impl Map {
             assets: Arena::new(),
             evidence: Vec::new(),
             marking_styles: Vec::new(),
+            scene: SceneSettings::default(),
         }
     }
 

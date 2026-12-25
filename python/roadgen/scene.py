@@ -701,8 +701,9 @@ class SceneManager:
 
     `tile_size` cuts the generated meshes into squares of the plan that many metres
     across: what an edit changes is then the squares it is in, and `region` can leave the
-    rest out. `textures` is a folder `fetch_textures` filled. `buildings` and `furniture`
-    are `Map.meshes`'. `environment` is an `Environment` or the name of a preset. `detail`
+    rest out. `textures` is a folder `fetch_textures` filled. `buildings` and `furniture`,
+    true or false, are the map's own, as `Map.set_scene` has them: given here, they are set
+    there, so that whatever the map is exported to is this scene. `environment` is an `Environment` or the name of a preset. `detail`
     is a `Detail`, for a scene that is more than can be drawn at once: `state` is then what
     that leaves of it for the cameras a scene has, and `whole` is all of it.
     """
@@ -754,8 +755,6 @@ class SceneManager:
             "tile_size": self.tile_size,
             "environment": self.environment.to_dict(),
             "textures": self.textures,
-            "buildings": self.buildings,
-            "furniture": self.furniture,
             "region": self.region,
             "looks": copy.deepcopy(self.looks),
             "overlays": copy.deepcopy(self.overlays),
@@ -784,6 +783,31 @@ class SceneManager:
         told = SceneManager.from_settings(self.map, settings)
         for name in settings:
             setattr(self, name, getattr(told, name))
+
+    # How it is drawn, which is for the map to say
+
+    @property
+    def buildings(self):
+        """Whether the map is drawn with its buildings: `Map.set_scene`."""
+        return self.map.scene()["buildings"]
+
+    @buildings.setter
+    def buildings(self, drawn):
+        # It was once where a package puts them, or "omitted".
+        if isinstance(drawn, str):
+            if drawn not in ("in_map", "props", "omitted"):
+                raise ValueError("buildings are drawn, True, or not, False: not %r" % drawn)
+            drawn = drawn != "omitted"
+        self.map.set_scene(buildings=drawn)
+
+    @property
+    def furniture(self):
+        """Whether the map is drawn with its lights and signs: `Map.set_scene`."""
+        return self.map.scene()["furniture"]
+
+    @furniture.setter
+    def furniture(self, drawn):
+        self.map.set_scene(furniture=drawn)
 
     # What it looks like
 
@@ -928,7 +952,8 @@ class SceneManager:
     def export_carla(self, directory, sky=None, **settings):
         """Writes the CARLA package of the map as `Map.export_carla` does, whose `settings`
         it takes, with what the scene has and the map does not: the looks, the overlays and
-        the environment: with `sky`, or if it is another than "clear". What it returns has the `notices` too, of all that is not carried."""
+        the environment: with `sky`, or if it is another than "clear". What it returns has
+        the `notices` too, of all that is not carried."""
         from .dressing import export
 
         return export(self, directory, sky=sky, **settings)
@@ -939,7 +964,10 @@ class SceneManager:
         """Looks at the map — another one, if given — and returns the `ScenePatch` from
         the last state to this one, which is `state` from now on. With nothing changed it
         is empty. A `detail` that has no cameras of its own goes by the `cameras`, or by
-        those of the last time; `whole` has all of the scene in spite of it."""
+        those of the last time; `whole` has all of the scene in spite of it.
+
+        Another map is drawn as it says itself (`Map.scene`), whatever the one before
+        said."""
         if road_map is not None and road_map is not self.map:
             self.map = road_map
             self._joined = {}
@@ -987,6 +1015,11 @@ class SceneManager:
             self.numbers.give(state)
         return state
 
+    def behind(self):
+        """Whether the map is another than the one last looked at."""
+        seen = self._seen[0]
+        return seen is not None and seen[:2] != (id(self.map), self.map.revision)
+
     def _look(self, last):
         """The scene as a `SceneState`, with what is as it was in the `last`."""
         from ._roadgen import mesh_materials, semantic_classes
@@ -1027,8 +1060,6 @@ class SceneManager:
         # Only the meshes that are not what they were are looked at.
         seen, names, different = road_map.meshes_since(
             seen,
-            buildings=self.buildings,
-            furniture=self.furniture,
             region=self.region,
             tile_size=self.tile_size,
         )

@@ -387,7 +387,7 @@ impl PyMap {
     /// once.
     #[pyo3(signature = (fixed = true))]
     fn fix_ground(&mut self, fixed: bool) {
-        self.surface.ground_fixed = fixed;
+        self.drawing.surface.ground_fixed = fixed;
         self.invalidate();
     }
 

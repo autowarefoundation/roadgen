@@ -13,6 +13,7 @@ use roadgen_core::geometry::{
 };
 use roadgen_core::land_cover::LandCover;
 use roadgen_core::map::{Lane, Map, MapMetadata, Projection, Road, TrafficHandedness};
+use roadgen_core::scene::SceneSettings;
 use roadgen_core::semantics::{
     BoundaryMarking, FormOfWay, LaneType, LightArrow, LightColor, LightHead, MapObject,
     MapObjectKind, MarkingColor, ObjectGeometry, PavedSurface, Pavement, RoadMarking, RoadType,
@@ -69,7 +70,32 @@ pub(crate) fn map(map: &Map, options: &WriteOptions) -> Result<v1::Map> {
         assets: map.assets.iter().map(asset).collect(),
         evidence: map.evidence.iter().map(evidence).collect(),
         marking_styles: map.marking_styles.iter().map(marking_style).collect(),
+        scene: Some(scene(&map.scene)),
     })
+}
+
+fn scene(scene: &SceneSettings) -> v1::SceneSettings {
+    let surface = &scene.surface;
+    v1::SceneSettings {
+        surface: Some(v1::SurfaceConfig {
+            kerb_height: surface.kerb_height,
+            gutter_width: surface.gutter_width,
+            marking_width: surface.marking_width,
+            marking_rise: surface.marking_rise,
+            dash_on: surface.dash_on,
+            dash_off: surface.dash_off,
+            verge_width: surface.verge_width,
+            ground_extent: surface.ground_extent,
+            ground_cell: surface.ground_cell,
+            ground_fixed: surface.ground_fixed,
+            relief_cell: surface.relief_cell,
+            crosswalk_bar: surface.crosswalk_bar,
+            crosswalk_gap: surface.crosswalk_gap,
+            stop_line_depth: surface.stop_line_depth,
+        }),
+        buildings: scene.buildings,
+        furniture: scene.furniture,
+    }
 }
 
 /// Encodes every item, naming the one that failed by its place in `field`.

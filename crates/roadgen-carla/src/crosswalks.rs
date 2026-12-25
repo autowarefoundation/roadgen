@@ -9,7 +9,7 @@
 //! marking does, and are named as markings, so CARLA tags them `RoadLines`.
 //!
 //! A stop line is a line across one lane in the IR, and is painted as a bar
-//! [`STOP_LINE_DEPTH`] deep on the traffic's side of it — the side a driver stops
+//! [`SurfaceConfig::stop_line_depth`] deep on the traffic's side of it — the side a driver stops
 //! on — so that where CARLA halts a vehicle has a line on the road to be halted at.
 //!
 //! Both lie on the road as its [surface features](roadgen_core::surface) leave
@@ -26,13 +26,6 @@ use crate::materials;
 use crate::mesh::Mesh;
 use crate::surfaces::{Layout, Ordinals, SurfaceConfig};
 use crate::tags::{mesh_name, Role};
-
-/// How wide each painted bar is, and the gap after it, metres.
-pub const BAR: f64 = 0.5;
-pub const GAP: f64 = 0.5;
-
-/// How far a stop line's paint reaches back from the line, metres.
-pub const STOP_LINE_DEPTH: f64 = 0.45;
 
 /// Paints every crosswalk and every stop line in the map, one mesh each.
 pub fn paint(
@@ -140,7 +133,7 @@ fn bars(
         Role::Marking,
         materials::MARKING_WHITE,
     );
-    // Bars from the left kerb to the right, each `BAR` wide with `GAP` after it,
+    // Bars from the left kerb to the right, each a bar wide with a gap after it,
     // and the same margin at both ends so that the pattern is centred.
     let (bar, pitch) = (
         config.crosswalk_bar,

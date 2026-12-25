@@ -15,8 +15,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use roadgen_carla::{environment, SurfaceConfig};
+use roadgen_carla::environment;
 use roadgen_core::prelude::*;
+use roadgen_core::{SceneSettings, SurfaceConfig};
 
 use crate::{runtime_error, BuildingRules, PyMap, Source};
 
@@ -25,7 +26,7 @@ const FORMAT: &str = "roadgen-construction";
 /// refuses the file and does not leave it out. What was written before is still read: a
 /// field that is added has a `serde(default)`, and one that is changed is brought up to
 /// date from the version that has it otherwise.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// Everything a map is generated from.
 #[derive(Serialize, Deserialize)]
@@ -34,7 +35,11 @@ struct Construction<B> {
     buildings: Option<BuildingRules>,
     land: Option<(environment::GroundSpec, u64)>,
     places: environment::Places,
-    surface: SurfaceConfig,
+    /// How it is drawn; before version 2, how its surface was and nothing else.
+    #[serde(default)]
+    scene: Option<SceneSettings>,
+    #[serde(default, skip_serializing)]
+    surface: Option<SurfaceConfig>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -90,7 +95,8 @@ impl PyMap {
                 buildings: self.buildings.clone(),
                 land: self.land.clone(),
                 places: self.places.clone(),
-                surface: self.surface,
+                scene: Some(self.drawing),
+                surface: None,
             },
         };
         serde_json::to_string(&file).map_err(runtime_error)
@@ -111,10 +117,16 @@ pub fn read_construction(text: &str) -> PyResult<PyMap> {
     }
     let file: File<MapBuilder> = serde_json::from_str(text).map_err(|e| wrong(e.to_string()))?;
     let held = file.construction;
+    if heading.version > 1 && held.scene.is_none() {
+        return Err(wrong("it does not say how the map is drawn".to_owned()));
+    }
     let mut map = PyMap::of(Source::Built(Arc::new(held.builder)));
     map.buildings = held.buildings;
     map.land = held.land;
     map.places = held.places;
-    map.surface = held.surface;
+    map.drawing = held.scene.unwrap_or_else(|| SceneSettings {
+        surface: held.surface.unwrap_or_default(),
+        ..SceneSettings::default()
+    });
     Ok(map)
 }

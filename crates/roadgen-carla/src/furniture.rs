@@ -54,16 +54,16 @@
 //!
 //! # Where a pole stands
 //!
-//! On the pavement, [`FurnitureConfig::kerb_setback`] in from the kerb, on the side
+//! On the pavement, `FurnitureConfig::kerb_setback` in from the kerb, on the side
 //! the governed traffic keeps to — the driver's right in right-hand traffic. A road
 //! with no pavement puts it that far out on the verge instead. The arm runs from
-//! there, perpendicular to the road, to [`FurnitureConfig::arm_overhang`] past the
+//! there, perpendicular to the road, to `FurnitureConfig::arm_overhang` past the
 //! middle of the farthest lane the light governs, at the height the IR gave the bar;
 //! a head hangs under it over the middle of every governed lane.
 //!
-//! A sign's post stands [`FurnitureConfig::sign_setback_along`] before the line it
+//! A sign's post stands `FurnitureConfig::sign_setback_along` before the line it
 //! applies to, and moves further back if another post is already within
-//! [`FurnitureConfig::clearance`] of it — which is also what keeps a stop sign's post
+//! `FurnitureConfig::clearance` of it — which is also what keeps a stop sign's post
 //! out of the fifty centimetres CARLA searches around a light on the same corner.
 
 use std::f64::consts::{PI, TAU};
@@ -84,34 +84,32 @@ use crate::tags::{mesh_name, Role};
 
 /// How furniture is built. Every distance is in metres.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FurnitureConfig {
+struct FurnitureConfig {
     /// How far in from the kerb face a post stands on the pavement — or, with no
     /// pavement, how far out from the carriageway's edge it stands on the verge.
-    pub kerb_setback: f64,
-    pub pole_radius: f64,
-    pub arm_radius: f64,
+    kerb_setback: f64,
+    pole_radius: f64,
+    arm_radius: f64,
     /// How far the mast arm reaches past the middle of the farthest governed lane.
-    pub arm_overhang: f64,
+    arm_overhang: f64,
     /// A head's width across the arm and its depth along the road.
-    pub head_width: f64,
-    pub head_depth: f64,
+    head_width: f64,
+    head_depth: f64,
     /// The diameter of each of the three lamps; the head is tall enough for them.
-    pub lamp_diameter: f64,
-    pub sign_post_radius: f64,
+    lamp_diameter: f64,
+    sign_post_radius: f64,
     /// The size of a sign's plate: across an octagon or a circle, the side of a
     /// square or a triangle.
-    pub plate_size: f64,
+    plate_size: f64,
     /// How far before the line it applies to a sign's post stands.
-    pub sign_setback_along: f64,
+    sign_setback_along: f64,
     /// The least distance between two posts. A post that would stand closer than
     /// this to one already placed moves back along the road until it does not.
-    pub clearance: f64,
-    /// The seconds a light spends in each state, written to `map_logic.json` for
-    /// CARLA's controllers to run.
-    pub timing: Timing,
+    clearance: f64,
 }
 
-/// How long a light shows each colour.
+/// The seconds a light shows each colour, written to `map_logic.json` for CARLA's
+/// controllers to run.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Timing {
     pub green: f64,
@@ -133,12 +131,17 @@ impl Default for FurnitureConfig {
             plate_size: 0.7,
             sign_setback_along: 2.0,
             clearance: 1.0,
-            // CARLA's own defaults, from `FTrafficLightTiming`.
-            timing: Timing {
-                green: 10.0,
-                amber: 3.0,
-                red: 2.0,
-            },
+        }
+    }
+}
+
+impl Default for Timing {
+    /// CARLA's own, from `FTrafficLightTiming`.
+    fn default() -> Self {
+        Timing {
+            green: 10.0,
+            amber: 3.0,
+            red: 2.0,
         }
     }
 }
@@ -299,14 +302,14 @@ impl Furniture {
     }
 }
 
-/// Builds and places the map's furniture.
-pub fn build(
-    map: &Map,
-    map_name: &str,
-    surfaces: &SurfaceConfig,
-    config: &FurnitureConfig,
-) -> Furniture {
+/// Builds and places the map's furniture, or none if it is drawn without
+/// ([`roadgen_core::scene`]).
+pub fn build(map: &Map, map_name: &str) -> Furniture {
     let mut furniture = Furniture::default();
+    if !map.scene.furniture {
+        return furniture;
+    }
+    let (surfaces, config) = (&map.scene.surface, &FurnitureConfig::default());
     let mut ordinals = Ordinals::default();
     let mut posts: Vec<Point3> = Vec::new();
     // Lights first, so that a sign on the same corner is the one that moves.
