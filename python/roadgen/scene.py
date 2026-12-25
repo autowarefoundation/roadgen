@@ -844,7 +844,8 @@ class SceneManager:
         draws one of `elements`, and with a `z`, on what is within `reach` of it: the
         road on the bridge and not the one below. With a `normal` it is laid on what faces
         that way instead, a wall, with its top up. The same `overlay_id` again is the same
-        overlay, changed. No mesh is, and what the map is exported to does not have it.
+        overlay, changed. No mesh is, and of what the map is exported to only this manager's
+        `export_carla` has it.
         """
         from ._roadgen import semantic_classes
 
@@ -885,6 +886,16 @@ class SceneManager:
 
     def remove_overlay(self, overlay_id):
         del self.overlays[overlay_id]
+
+    # Into CARLA
+
+    def export_carla(self, directory, sky=None, **settings):
+        """Writes the CARLA package of the map as `Map.export_carla` does, whose `settings`
+        it takes, with what the scene has and the map does not: the looks, the overlays and
+        the environment: with `sky`, or if it is another than "clear". What it returns has the `notices` too, of all that is not carried."""
+        from .dressing import export
+
+        return export(self, directory, sky=sky, **settings)
 
     # Looking again
 

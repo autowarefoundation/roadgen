@@ -2008,6 +2008,8 @@ impl PyMap {
         sun_altitude = None,
         sun_azimuth = None,
         trace = true,
+        levels = false,
+        dressing = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn export_carla(
@@ -2027,6 +2029,8 @@ impl PyMap {
         sun_altitude: Option<f64>,
         sun_azimuth: Option<f64>,
         trace: bool,
+        levels: bool,
+        dressing: Option<&str>,
     ) -> PyResult<Py<PyDict>> {
         let mut config = self.carla_config(
             name,
@@ -2040,6 +2044,10 @@ impl PyMap {
         )?;
         // What the package's script imports into, when the caller says now rather
         // than when running it.
+        config.levels = levels;
+        if let Some(dressing) = dressing {
+            config.dressing = serde_json::from_str(dressing).map_err(value_error)?;
+        }
         config.carla_root = carla_root.or_else(|| std::env::var("CARLA_ROOT").ok());
         config.engine = engine.or_else(|| std::env::var("CARLA_UNREAL_ENGINE_PATH").ok());
         if let Some(sun_altitude) = sun_altitude {
@@ -2231,6 +2239,56 @@ impl PyMap {
         )?;
         let map = self.built.as_ref().expect("just built");
         Ok(roadgen_carla::check(map, &config))
+    }
+
+    /// `carla_warnings`, for a program: of each its `code`, which stays the same from one
+    /// version to the next, whether it is a `warning` or an `error`, the asset or the
+    /// element it is `about`, if it is one's, and the `message`.
+    #[pyo3(signature = (
+        name = None,
+        package = None,
+        buildings = None,
+        use_carla_materials = None,
+        kerb_height = None,
+        verge_width = None,
+        ground_extent = None,
+        furniture = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn carla_notices(
+        &mut self,
+        py: Python<'_>,
+        name: Option<&str>,
+        package: Option<&str>,
+        buildings: Option<&str>,
+        use_carla_materials: Option<bool>,
+        kerb_height: Option<f64>,
+        verge_width: Option<f64>,
+        ground_extent: Option<f64>,
+        furniture: Option<bool>,
+    ) -> PyResult<Vec<Py<PyDict>>> {
+        let config = self.carla_config(
+            name,
+            package,
+            buildings,
+            use_carla_materials,
+            kerb_height,
+            verge_width,
+            ground_extent,
+            furniture,
+        )?;
+        let map = self.built.as_ref().expect("just built");
+        let notices = roadgen_carla::notices(map, &config).into_iter();
+        notices
+            .map(|notice| {
+                let held = PyDict::new(py);
+                held.set_item("code", notice.code)?;
+                held.set_item("severity", if notice.error { "error" } else { "warning" })?;
+                held.set_item("about", notice.about)?;
+                held.set_item("message", notice.message)?;
+                Ok(held.unbind())
+            })
+            .collect()
     }
 
     /// The GPUDrive scene as a JSON string, with the same arguments as

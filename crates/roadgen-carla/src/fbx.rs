@@ -44,6 +44,7 @@ use roadgen_core::geometry::Point3;
 
 use crate::materials::{self, Map, Material};
 use crate::mesh::Mesh;
+use crate::package::PaintEntry;
 
 /// The first object identifier handed out.
 ///
@@ -81,6 +82,8 @@ pub struct Paint {
     pub roughness: f64,
     /// `(name, path, channel)`, the channel being the property a picture is put on.
     pub pictures: Vec<(String, String, &'static str)>,
+    /// All a model says of it, most of which this format has no place for.
+    pub whole: Option<PaintEntry>,
 }
 
 impl Paint {
@@ -99,6 +102,7 @@ impl Paint {
             color: material.color,
             roughness: material.roughness,
             pictures: maps.collect(),
+            whole: None,
         }
     }
 }

@@ -182,6 +182,7 @@ def test_carla_has_the_parts_the_joins_and_the_signal(town, tmp_path):
     town.export_carla(tmp_path, name="Town")
     # The pole is the light's own, so it is the same light at the same place.
     [light], [same] = before["lights"], read()["lights"]
+    assert same.pop("model") == "asset/pole"
     assert light == same and light["object"] == LIGHT
 
 

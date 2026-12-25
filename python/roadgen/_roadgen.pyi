@@ -277,6 +277,18 @@ class Map:
         verge_width: Optional[float] = None,
         ground_extent: Optional[float] = None,
     ) -> list[str]: ...
+    def carla_notices(
+        self,
+        name: Optional[str] = None,
+        package: Optional[str] = None,
+        buildings: Optional[str] = None,
+        use_carla_materials: Optional[bool] = None,
+        kerb_height: Optional[float] = None,
+        verge_width: Optional[float] = None,
+        ground_extent: Optional[float] = None,
+        furniture: Optional[bool] = None,
+    ) -> list[dict[str, Any]]:
+        """`carla_warnings`, each as its `code`, `severity`, `about` and `message`."""
     def osm_warnings(self) -> list[str]: ...
     def sumo_warnings(self) -> list[str]: ...
     def sumo_lane_ids(self) -> list[tuple[str, str]]: ...
@@ -392,6 +404,8 @@ class Map:
         sun_altitude: Optional[float] = None,
         sun_azimuth: Optional[float] = None,
         trace: bool = True,
+        levels: bool = False,
+        dressing: Optional[str] = None,
     ) -> dict[str, Any]: ...
     def meshes(
         self,

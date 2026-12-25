@@ -183,7 +183,7 @@ pub struct Shelf {
 impl Shelf {
     /// The model in a file: read again only when that, or a file it names, has been
     /// written since.
-    fn load(&mut self, path: &Path) -> Result<Arc<Model>, ExportError> {
+    pub(crate) fn load(&mut self, path: &Path) -> Result<Arc<Model>, ExportError> {
         // As the file is before it is read: one written meanwhile is read again.
         let own = written(path);
         if let Some((was, parts, model)) = self.held.get(path) {

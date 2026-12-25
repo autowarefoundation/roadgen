@@ -743,8 +743,8 @@ class Project:
         self.map.export_lanelet2(at("lanelet2_map.osm"))
         warnings = {"maps": self.map.format_warnings()}
         if carla:
-            self.map.export_carla(at("carla"))
-            warnings["carla"] = self.map.carla_warnings()
+            notices = self.manager.export_carla(at("carla"))["notices"]
+            warnings["carla"] = [held["message"] for held in notices]
         if pointcloud:
             self.map.export_pointcloud_map(at("pointcloud"))
         return warnings

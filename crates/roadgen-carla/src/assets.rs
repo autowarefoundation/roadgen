@@ -18,6 +18,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
@@ -27,12 +28,15 @@ use roadgen_core::geometry::{Point3, Vector3};
 use roadgen_core::id::AssetId;
 use roadgen_core::semantics::SemanticClass;
 
+use crate::dressing::{self, Look};
 use crate::error::ExportError;
 use crate::fbx::{self, Paint};
 use crate::furniture::{Furniture, Placed};
 use crate::materials::{self, TEXTURE_DIRECTORY};
 use crate::mesh::Mesh;
+use crate::package::PaintEntry;
 use crate::parts::{self, Files};
+use crate::props::{besides, Others};
 use crate::scene::{bounds_of, SceneAsset};
 use crate::tags::{self, Role};
 
@@ -43,8 +47,49 @@ pub struct ModelMaterial {
     /// Linear RGB, 0 to 1.
     pub color: [f64; 3],
     pub roughness: f64,
-    /// The picture that colours it, if any: an index into [`Model::images`].
+    pub metallic: f64,
+    /// Linear RGB, any strength.
+    pub emission: [f64; 3],
+    /// Its own share of what is behind it, 1 for none, and how its picture's is taken.
+    pub opacity: f64,
+    pub alpha: Alpha,
+    pub two_sided: bool,
+    /// The pictures that say it texel by texel, each an index into [`Model::images`]: the
+    /// colour, the normals, the roughness in green and the metal in blue, and the light.
     pub image: Option<usize>,
+    pub normal: Option<usize>,
+    pub surface: Option<usize>,
+    pub light: Option<usize>,
+}
+
+/// What a glTF does with the alpha of a surface.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Alpha {
+    #[default]
+    Opaque,
+    /// It is there where it has more than this, and otherwise not.
+    Mask(f64),
+    Blend,
+}
+
+impl Default for ModelMaterial {
+    /// Light grey, dull and solid.
+    fn default() -> Self {
+        ModelMaterial {
+            name: "Default".into(),
+            color: [0.8; 3],
+            roughness: 0.8,
+            metallic: 0.0,
+            emission: [0.0; 3],
+            opacity: 1.0,
+            alpha: Alpha::Opaque,
+            two_sided: false,
+            image: None,
+            normal: None,
+            surface: None,
+            light: None,
+        }
+    }
 }
 
 /// A picture a model carries: its bytes, as the file has them.
@@ -347,7 +392,9 @@ fn gltf_model(path: &Path, bytes: &[u8]) -> Result<Model, ExportError> {
     }
     for material in document.materials() {
         let surface = material.pbr_metallic_roughness();
-        let [r, g, b, _] = surface.base_color_factor();
+        let [r, g, b, opacity] = surface.base_color_factor();
+        let strength = f64::from(material.emissive_strength().unwrap_or(1.0));
+        let of = |texture: gltf::Texture| texture.source().index();
         if let Some(name) = material.name() {
             model.names.insert(format!("material:{name}"));
         }
@@ -358,9 +405,21 @@ fn gltf_model(path: &Path, bytes: &[u8]) -> Result<Model, ExportError> {
             ),
             color: [r, g, b].map(f64::from),
             roughness: f64::from(surface.roughness_factor()),
-            image: surface
-                .base_color_texture()
-                .map(|texture| texture.texture().source().index()),
+            metallic: f64::from(surface.metallic_factor()),
+            emission: material.emissive_factor().map(|v| f64::from(v) * strength),
+            opacity: f64::from(opacity),
+            alpha: match material.alpha_mode() {
+                gltf::material::AlphaMode::Opaque => Alpha::Opaque,
+                gltf::material::AlphaMode::Blend => Alpha::Blend,
+                gltf::material::AlphaMode::Mask => {
+                    Alpha::Mask(f64::from(material.alpha_cutoff().unwrap_or(0.5)))
+                }
+            },
+            two_sided: material.double_sided(),
+            image: surface.base_color_texture().map(|held| of(held.texture())),
+            normal: material.normal_texture().map(|held| of(held.texture())),
+            surface: (surface.metallic_roughness_texture()).map(|held| of(held.texture())),
+            light: material.emissive_texture().map(|held| of(held.texture())),
         });
     }
     model.mesh.materials = (0..model.materials.len()).collect();
@@ -502,16 +561,11 @@ fn add_primitive(
 
 /// The material of a surface that names none: light grey.
 fn plain(model: &mut Model) -> usize {
-    const NAME: &str = "Default";
-    match model.materials.iter().position(|held| held.name == NAME) {
+    let plain = ModelMaterial::default();
+    match (model.materials.iter()).position(|held| held.name == plain.name) {
         Some(index) => index,
         None => {
-            model.materials.push(ModelMaterial {
-                name: NAME.into(),
-                color: [0.8; 3],
-                roughness: 0.8,
-                image: None,
-            });
+            model.materials.push(plain);
             model.materials.len() - 1
         }
     }
@@ -631,9 +685,7 @@ fn mtl(text: &str, folder: &Path, model: &mut Model, library: &mut HashMap<Strin
             current = Some(model.materials.len());
             model.materials.push(ModelMaterial {
                 name: rest.to_owned(),
-                color: [0.8; 3],
-                roughness: 0.8,
-                image: None,
+                ..ModelMaterial::default()
             });
             continue;
         }
@@ -672,17 +724,29 @@ fn mtl(text: &str, folder: &Path, model: &mut Model, library: &mut HashMap<Strin
 #[derive(Debug, Clone)]
 pub struct Palette {
     paints: Vec<Paint>,
-    /// Where each asset's own materials begin.
-    begins: HashMap<AssetId, usize>,
+    /// Which paint each material of a model is.
+    used: HashMap<*const Model, Vec<usize>>,
+    /// Which paint has a name.
+    names: HashMap<String, usize>,
     pictures: Vec<(String, Vec<u8>)>,
+    /// Where each picture is, by its digest.
+    held: HashMap<[u8; 32], usize>,
+    /// And by the file it was read from.
+    files: HashMap<PathBuf, String>,
+    /// Which paint a look of a surface is, by all that is said of both.
+    looks: HashMap<String, usize>,
 }
 
 impl Default for Palette {
     fn default() -> Self {
         Palette {
             paints: fbx::paints(),
-            begins: HashMap::new(),
+            used: HashMap::new(),
+            names: HashMap::new(),
             pictures: Vec::new(),
+            held: HashMap::new(),
+            files: HashMap::new(),
+            looks: HashMap::new(),
         }
     }
 }
@@ -699,34 +763,139 @@ impl Palette {
             .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
     }
 
-    /// Where the asset's materials begin, adding them if they are not here yet.
-    fn begin(&mut self, entry: &SceneAsset) -> usize {
-        if let Some(&begin) = self.begins.get(&entry.asset.id) {
-            return begin;
+    /// Which paint this is, among them from now if it was not.
+    fn add(&mut self, mut paint: Paint) -> usize {
+        // Two of one name are one material to Unreal, so they had better be the same.
+        let first = paint.name.clone();
+        let mut again = 1;
+        loop {
+            match self.names.get(&paint.name) {
+                None => {
+                    self.names.insert(paint.name.clone(), self.paints.len());
+                    self.paints.push(paint);
+                    return self.paints.len() - 1;
+                }
+                Some(&at) if self.paints[at] == paint => return at,
+                Some(_) => {
+                    again += 1;
+                    paint.name = format!("{first}_{again}");
+                    if let Some(whole) = &mut paint.whole {
+                        whole.name.clone_from(&paint.name);
+                    }
+                }
+            }
         }
-        let begin = self.paints.len();
-        let name = tags::sanitize(entry.asset.id.as_str());
-        let path = |index: usize| {
-            let extension = entry.model.images[index].extension;
-            format!("{TEXTURE_DIRECTORY}/{name}_{index}.{extension}")
-        };
-        for material in &entry.model.materials {
-            let picture = material.image.filter(|&at| at < entry.model.images.len());
-            self.paints.push(Paint {
-                name: format!("M_{name}_{}", tags::sanitize(&material.name)),
+    }
+
+    /// The path in the map's folder of a picture that is put there; one that is there is
+    /// not put there again.
+    fn keep(&mut self, bytes: &[u8], stem: &str, extension: &str) -> String {
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        let at = *self.held.entry(digest).or_insert_with(|| {
+            let mut path = format!("{TEXTURE_DIRECTORY}/{stem}.{extension}");
+            if self.pictures.iter().any(|(held, _)| *held == path) {
+                let count = self.pictures.len();
+                path = format!("{TEXTURE_DIRECTORY}/{stem}_n{count}.{extension}");
+            }
+            self.pictures.push((path, bytes.to_vec()));
+            self.pictures.len() - 1
+        });
+        self.pictures[at].0.clone()
+    }
+
+    /// `under` with a look, as a paint of that name; which it is. What FBX can say of it is
+    /// its colour.
+    pub fn look(
+        &mut self,
+        name: &str,
+        look: &Look,
+        under: PaintEntry,
+    ) -> Result<usize, ExportError> {
+        // The same look of the same surface is one material, whoever has it.
+        let key = format!("{look:?} {under:?}");
+        if let Some(&at) = self.looks.get(&key) {
+            return Ok(at);
+        }
+        let name = format!("M_Look_{}", tags::sanitize(name));
+        let whole = look.on(under, |file| {
+            if let Some(path) = self.files.get(file) {
+                return Ok(path.clone());
+            }
+            let bytes = dressing::read(file)?;
+            let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+            let stem = format!("look_{}", tags::sanitize(&stem));
+            let path = self.keep(&bytes, &stem, &extension_of(file));
+            self.files.insert(file.clone(), path.clone());
+            Ok(path)
+        })?;
+        let at = self.add(Paint {
+            name: name.clone(),
+            color: whole.color,
+            roughness: whole.roughness,
+            pictures: Vec::new(),
+            whole: Some(PaintEntry { name, ..whole }),
+        });
+        self.looks.insert(key, at);
+        Ok(at)
+    }
+
+    /// Which paint each material of a model is. Every asset of one model has the same, and
+    /// they are called after the first.
+    pub(crate) fn of(&mut self, asset: &AssetId, model: &Arc<Model>) -> Vec<usize> {
+        let key = Arc::as_ptr(model);
+        if let Some(held) = self.used.get(&key) {
+            return held.clone();
+        }
+        let id = tags::sanitize(asset.as_str());
+        let mut paths = Vec::new();
+        for (index, image) in model.images.iter().enumerate() {
+            let stem = format!("{id}_{index}");
+            paths.push(self.keep(&image.bytes, &stem, image.extension));
+        }
+        let path = |at: Option<usize>| at.and_then(|at| paths.get(at)).cloned();
+        let mut used = Vec::new();
+        for material in &model.materials {
+            let name = format!("M_{id}_{}", tags::sanitize(&material.name));
+            let picture = path(material.image);
+            let stem = |path: &String| {
+                let file = path.rsplit('/').next().unwrap_or_default();
+                file.split('.').next().unwrap_or_default().to_owned()
+            };
+            let paint = Paint {
+                name: name.clone(),
                 color: material.color,
                 roughness: material.roughness,
-                pictures: picture
-                    .map(|index| (format!("{name}_{index}"), path(index), "DiffuseColor"))
-                    .into_iter()
+                pictures: (picture.iter())
+                    .map(|path| (stem(path), path.clone(), "DiffuseColor"))
                     .collect(),
-            });
+                whole: Some(PaintEntry {
+                    name,
+                    color: material.color,
+                    opacity: material.opacity,
+                    blend: match material.alpha {
+                        Alpha::Opaque => "opaque",
+                        Alpha::Mask(_) => "mask",
+                        Alpha::Blend => "blend",
+                    },
+                    cutoff: match material.alpha {
+                        Alpha::Mask(cutoff) => cutoff,
+                        _ => 0.0,
+                    },
+                    two_sided: material.two_sided,
+                    roughness: material.roughness,
+                    metallic: material.metallic,
+                    emission: material.emission,
+                    base: picture,
+                    normal: path(material.normal),
+                    surface: path(material.surface),
+                    light: path(material.light),
+                    ..PaintEntry::default()
+                }),
+            };
+            used.push(self.add(paint));
         }
-        for (index, image) in entry.model.images.iter().enumerate() {
-            self.pictures.push((path(index), image.bytes.clone()));
-        }
-        self.begins.insert(entry.asset.id.clone(), begin);
-        begin
+        self.used.insert(key, used.clone());
+        used
     }
 }
 
@@ -739,17 +908,21 @@ pub fn local_mesh(
     name: String,
     palette: &mut Palette,
 ) -> Mesh {
-    let begin = palette.begin(entry);
-    let mut mesh = entry.mesh();
+    let paints = palette.of(&entry.asset.id, &entry.model);
+    let mut mesh = seen_from(entry.mesh(), origin, heading);
+    mesh.name = name;
+    for material in &mut mesh.materials {
+        *material = paints[*material];
+    }
+    mesh
+}
+
+/// A mesh on the map, seen from `origin` in a frame turned `heading`.
+pub(crate) fn seen_from(mut mesh: Mesh, origin: Point3, heading: f64) -> Mesh {
     for point in &mut mesh.positions {
         *point = Point3::ORIGIN + (*point - origin);
     }
-    let mut mesh = mesh.placed(Point3::ORIGIN, -heading);
-    mesh.name = name;
-    for material in &mut mesh.materials {
-        *material += begin;
-    }
-    mesh
+    mesh.placed(Point3::ORIGIN, -heading)
 }
 
 /// The mesh made where an asset meets the ground, about the asset's own position, if
@@ -782,6 +955,7 @@ pub fn local_join(entry: &SceneAsset, name: String, palette: &mut Palette) -> Op
             color: paint.color,
             roughness: paint.roughness,
             pictures: Vec::new(),
+            whole: None,
         });
     }
     Some(mesh)
@@ -813,6 +987,7 @@ fn lamp_of(name: &str) -> Option<usize> {
 pub fn dress<'a>(
     furniture: &mut Furniture,
     models: &'a [SceneAsset],
+    others: &HashMap<AssetId, Others>,
     palette: &mut Palette,
 ) -> Vec<&'a SceneAsset> {
     let mut standing = Vec::new();
@@ -829,6 +1004,7 @@ pub fn dress<'a>(
         let all = furniture.lights.iter_mut().chain(&mut furniture.signs);
         for placed in all.filter(|placed| replaces(placed)) {
             let whole = entry.asset.component.is_none();
+            placed.asset = Some(entry.asset.id.clone());
             if whole {
                 let heading = entry.asset.placement.heading();
                 placed.position = entry.asset.placement.position;
@@ -849,8 +1025,11 @@ pub fn dress<'a>(
                 continue;
             }
             worn = true;
-            let begin = palette.begin(entry);
-            let lamp = |material: usize| lamp_of(&entry.model.materials[material - begin].name);
+            let paints = palette.of(&entry.asset.id, &entry.model);
+            let lamp = |material: usize| {
+                let own = paints.iter().position(|&paint| paint == material)?;
+                lamp_of(&entry.model.materials[own].name)
+            };
             let mesh = local_mesh(
                 entry,
                 placed.position,
@@ -865,6 +1044,29 @@ pub fn dress<'a>(
             match whole {
                 true => placed.mesh = post,
                 false => placed.mesh.absorb(&post),
+            }
+            placed.besides = besides(
+                &entry.asset,
+                &others[&entry.asset.id],
+                placed.position,
+                placed.heading,
+                &placed.mesh.name,
+                palette,
+            );
+            if lamps.is_some() {
+                // They are a mesh of their own, there from anywhere.
+                for (level, model) in placed
+                    .besides
+                    .levels
+                    .iter_mut()
+                    .zip(&others[&entry.asset.id].levels)
+                {
+                    let own: Vec<bool> = (model.mesh.materials.iter())
+                        .map(|&material| lamp_of(&model.materials[material].name).is_some())
+                        .collect();
+                    level.retain(|mesh, index| !own[mesh.slots[index]]);
+                }
+                placed.besides.levels.retain(|level| !level.is_empty());
             }
             if let Some(lamps) = lamps {
                 match &mut placed.lamps {

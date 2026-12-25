@@ -279,6 +279,7 @@ carry identifiers, not state: there is one model of the map and it is in Rust.
 | `womd_warnings()` | what a Waymo Open Motion scenario would lose |
 | `commonroad_warnings(benchmark_id=, planning_problem=, elevation=, light_cycle=)` | what a CommonRoad scenario would lose |
 | `carla_warnings(name=, package=, buildings=, ...)` | what a CARLA package cannot carry, and what its import will get wrong quietly |
+| `carla_notices(...)` | the same for a program: `code`, `severity`, `about`, `message` |
 | `osm_warnings()` | what a plain OpenStreetMap export would lose |
 | `sumo_warnings()` | what a SUMO export would lose |
 | `mgrs_grid()` | the grid square an MGRS map is reported in |
@@ -293,7 +294,7 @@ carry identifiers, not state: there is one model of the map and it is in Rust.
 | `export_gpudrive(path, scenario=, name=, scenario_id=, steps=, time_step=, speed=, route=)` | write a GPUDrive scene |
 | `export_womd(path, scenario_id=, steps=, time_step=, current_time_index=)` | write a TFRecord holding one Waymo Open Motion `Scenario` |
 | `export_commonroad(path, benchmark_id=, author=, affiliation=, source=, date=, time_step=, planning_problem=, goal_steps=, elevation=, light_cycle=)` | write a CommonRoad 2020a XML scenario |
-| `export_carla(directory, name=, package=, buildings=, use_carla_materials=, kerb_height=, verge_width=, ground_extent=, furniture=, carla_root=, engine=, sun_altitude=, sun_azimuth=)` | write a CARLA UE5 package and the script that imports it; returns what was written and what each mesh will be tagged |
+| `export_carla(directory, name=, package=, buildings=, use_carla_materials=, kerb_height=, verge_width=, ground_extent=, furniture=, carla_root=, engine=, sun_altitude=, sun_azimuth=, levels=)` | write a CARLA UE5 package and the script that imports it; returns what was written and what each mesh will be tagged |
 | `export_pointcloud_map(directory, name=, buildings=, kerb_height=, verge_width=, ground_extent=, spacing=, cell_size=)` | write Autoware's point-cloud map of the surface a CARLA package is built of: `pointcloud_map/*.pcd` and `pointcloud_map_metadata.yaml`, in the Lanelet2 map's frame |
 | `fetch_textures(package, overwrite=, resolution=)` | download the Poly Haven textures a written package asks for |
 | `carla_sky(carla_root, package, map_name, engine=, sun_altitude=, sun_azimuth=, weather=)` | after `Import.py`: give the imported level a sky, with the editor's own scripting: CARLA's weather-driven `BP_Carla_Sky` on 1.0 and later, a plain daylight before |

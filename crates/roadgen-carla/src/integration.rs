@@ -891,7 +891,7 @@ impl Joiner<'_> {
                             name: "Foundation".into(),
                             color: [0.42, 0.41, 0.39],
                             roughness: 0.9,
-                            image: None,
+                            ..ModelMaterial::default()
                         },
                         false => self.own_paint(shape),
                     };
@@ -911,7 +911,7 @@ impl Joiner<'_> {
                     name: "Apron".into(),
                     color: material.color,
                     roughness: material.roughness,
-                    image: None,
+                    ..ModelMaterial::default()
                 };
                 left = 0.0;
                 made = Some((mesh, paint, outer));
@@ -1065,9 +1065,13 @@ impl Joiner<'_> {
         let slot = (self.model.faces().map(off).zip(&self.model.slots))
             .min_by(|(a, _), (b, _)| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)))
             .map_or(0, |(_, &slot)| slot);
-        let mut paint = self.paints[self.model.materials[slot]].clone();
-        paint.image = None;
-        paint
+        let paint = self.paints[self.model.materials[slot]].clone();
+        ModelMaterial {
+            name: paint.name,
+            color: paint.color,
+            roughness: paint.roughness,
+            ..ModelMaterial::default()
+        }
     }
 }
 

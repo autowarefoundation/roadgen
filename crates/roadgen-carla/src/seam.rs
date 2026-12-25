@@ -8,7 +8,7 @@ use roadgen_core::geometry::{Point3, Vector3};
 
 use crate::integration::plan;
 use crate::measure::Measure;
-use crate::mesh::{self, Corner, Mesh};
+use crate::mesh::{self, Mesh};
 use crate::tags::Role;
 
 /// Two places this near are one, metres.
@@ -239,18 +239,8 @@ pub fn trimmed(mesh: &Mesh, height: impl Fn(Point3) -> f64) -> Option<Mesh> {
     let mut out = mesh.of_triangles(&whole);
     for index in split {
         let corners = mesh.triangles[index].map(|corner| corner as usize);
-        let corner = |at: usize| (mesh.positions[at], mesh.uvs[at]);
-        let mut kept: Vec<Corner> = Vec::new();
-        for side in 0..3 {
-            let (here, next) = (corners[side], corners[(side + 1) % 3]);
-            let (p, q) = (heights[here], heights[next]);
-            if p >= 0.0 {
-                kept.push(corner(here));
-            }
-            if (p >= 0.0) != (q >= 0.0) {
-                kept.push(mesh::between(corner(here), corner(next), p / (p - q)));
-            }
-        }
+        let corners = corners.map(|at| (mesh.positions[at], mesh.uvs[at]));
+        let kept = mesh::clip(&corners, |&(point, _)| height(point));
         out.piece(mesh, index, &kept);
     }
     Some(out)

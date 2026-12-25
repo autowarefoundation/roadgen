@@ -69,6 +69,7 @@ def carla_sky(
     sun_altitude=45.0,
     sun_azimuth=-50.0,
     weather=None,
+    environment=None,
     log=None,
 ):
     """Gives the level `Import.py` built for `map_name` in `package` a sky.
@@ -83,9 +84,13 @@ def carla_sky(
 
     `sun_altitude` and `sun_azimuth` are degrees, the way `carla.WeatherParameters`
     spells them: the daylight's sun, or the rig's in the editor until the weather
-    moves it. `log`, if given, receives the editor's output line by line.
+    moves it. `environment` is the `sky.manifest` of a package that `SceneManager.export_carla`
+    wrote, whose sun, light, fog, exposure and picture of a sky the daylight then has;
+    with one, `weather` is False unless it is said to be True. `log`, if given, receives the editor's output line by line.
     """
     editor, uproject = editor_paths(carla_root, engine, CarlaSkyError)
+    if weather is None and environment is not None:
+        weather = False
     if weather is None:
         weather = carla_weather_drives_sky(carla_root)
     level = "/Game/%s/Maps/%s/%s" % (package, map_name, map_name)
@@ -98,6 +103,8 @@ def carla_sky(
             "ROADGEN_SKY": "weather" if weather else "daylight",
             "ROADGEN_SUN_ALTITUDE": repr(float(sun_altitude)),
             "ROADGEN_SUN_AZIMUTH": repr(float(sun_azimuth)),
+            "ROADGEN_PACKAGE": package,
+            "ROADGEN_ENVIRONMENT": os.path.abspath(environment) if environment else "",
         },
         log=log,
     )
@@ -131,6 +138,7 @@ def main(argv=None):
     sky = parser.add_mutually_exclusive_group()
     sky.add_argument("--weather", dest="weather", action="store_true", default=None, help="CARLA's weather-driven BP_Carla_Sky, whatever the version")
     sky.add_argument("--daylight", dest="weather", action="store_false", help="the plain daylight the weather does not move, whatever the version")
+    parser.add_argument("--environment", help="the package's sky.manifest, for the daylight to be as it says")
     parser.add_argument("--verbose", action="store_true", help="show the editor's output")
     args = parser.parse_args(argv)
     carla_sky(
@@ -141,6 +149,7 @@ def main(argv=None):
         sun_altitude=args.sun_altitude,
         sun_azimuth=args.sun_azimuth,
         weather=args.weather,
+        environment=args.environment,
         log=print if args.verbose else None,
     )
     print("sky added to %s/%s" % (args.package, args.map_name))
