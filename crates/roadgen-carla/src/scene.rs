@@ -37,7 +37,7 @@ use crate::blocks::{square_of, Key, Keyed, Wanted};
 use crate::error::ExportError;
 use crate::integration::{self, Around, Contact, Ground, Hole, Join, Joined, Squares};
 use crate::mesh::Mesh;
-use crate::parts::{parts_written, written, Written};
+use crate::parts::Look;
 use crate::surfaces::Drawn;
 use crate::tags::Role;
 use crate::terrain::Patchwork;
@@ -191,24 +191,22 @@ impl SceneAsset {
 /// However many assets are of one file, it is read and held once.
 #[derive(Debug, Default, Clone)]
 pub struct Shelf {
-    held: HashMap<PathBuf, (Written, Vec<Written>, Arc<Model>)>,
+    held: HashMap<PathBuf, (Look, Arc<Model>)>,
 }
 
 impl Shelf {
     /// The model in a file: read again only when that, or a file it names, has been
     /// written since.
     pub(crate) fn load(&mut self, path: &Path) -> Result<Arc<Model>, ExportError> {
-        // As the file is before it is read: one written meanwhile is read again.
-        let own = written(path);
-        if let Some((was, parts, model)) = self.held.get(path) {
-            if own.is_some() && *was == own && *parts == parts_written(&model.files.parts) {
+        if let Some((look, model)) = self.held.get(path) {
+            if look.holds(path, &model.files.parts) {
                 return Ok(model.clone());
             }
         }
+        let before = Look::before(path);
         let model = Arc::new(assets::load(path)?);
-        let parts = parts_written(&model.files.parts);
-        self.held
-            .insert(path.to_owned(), (own, parts, model.clone()));
+        let look = Look::of(before, &model.files.parts);
+        self.held.insert(path.to_owned(), (look, model.clone()));
         Ok(model)
     }
 }
