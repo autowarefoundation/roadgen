@@ -261,6 +261,32 @@ def dress(mesh, wanted, component=None):
     return changed
 
 
+def name_lamp_slots(mesh, lamp_materials):
+    """Calls the slots that wear a lamp `led_0`, `led_1` and so on.
+
+    Two CARLAs find a light's lamps two ways. One looks for materials whose name holds
+    `TrafficLight`, which the lamps' instances are called. The other drives only the slots
+    named as the Traffic Light Tool names its lamps, `led_<i>`, and leaves a light whose
+    mesh has none dark however its state changes. The slot's name is only what Unreal
+    calls it; the name it was imported under stays, and is what `dress` finds it by again.
+    """
+    lamps = list(lamp_materials)
+    slots = mesh.get_editor_property("static_materials")
+    renamed = 0
+    for index in range(len(slots)):
+        # A struct read out of an Unreal array is a copy: changed, it goes back in.
+        slot = slots[index]
+        material = slot.get_editor_property("material_interface")
+        if material is None or not any(material == lamp for lamp in lamps):
+            continue
+        slot.set_editor_property("material_slot_name", unreal.Name("led_%d" % renamed))
+        slots[index] = slot
+        renamed += 1
+    if renamed:
+        mesh.set_editor_property("static_materials", slots)
+    return renamed
+
+
 def put_levels(mesh, paths):
     """Has the mesh be drawn as others from farther off, at the distances Unreal works
     out. Its own is still what a LiDAR meets."""
@@ -346,7 +372,7 @@ def add_component(actor, cls):
     return library.get_object(library.get_data(handle))
 
 
-def stand(mesh, label, position, heading, lift=0.0, about=(), picture=False):
+def stand(mesh, label, position, heading, lift=0.0, about=(), picture=False, names=()):
     """Spawns an actor holding `mesh` with its foot at `position`, facing `heading`.
 
     Not a StaticMeshActor. CARLA's `ApplyLaneIdsFromMapLogic` rebuilds the actor it
@@ -364,7 +390,8 @@ def stand(mesh, label, position, heading, lift=0.0, about=(), picture=False):
     A `picture` is one laid on something, which is all there is to run into.
 
     `about` is what the actor is of the IR, `(kind, id)` of each, which it carries as tags:
-    `roadgen.asset=…` and `roadgen.element=…`.
+    `roadgen.asset=…` and `roadgen.element=…`. `names` are more tags, by which CARLA may
+    look the actor up.
     """
     location, rotation = to_unreal(position, heading)
     location.z -= lift * 100.0
@@ -387,7 +414,7 @@ def stand(mesh, label, position, heading, lift=0.0, about=(), picture=False):
         # On the road and not of it: nothing meets it, and it casts nothing.
         component.set_collision_enabled(unreal.CollisionEnabled.NO_COLLISION)
         component.set_editor_property("cast_shadow", False)
-    words = [TAG] + ["roadgen.%s=%s" % held for held in about]
+    words = [TAG] + ["roadgen.%s=%s" % held for held in about] + list(names)
     actor.set_editor_property("tags", [unreal.Name(word) for word in words])
     return actor
 
@@ -409,7 +436,17 @@ def place(entry, kind, lamps):
         lamp_mesh = prepare(entry["lamps_asset"], lamps)
         if lamp_mesh is None:
             return None
-        if stand(lamp_mesh, entry["name"] + "_Lamps", *where, about=about) is None:
+        named = name_lamp_slots(lamp_mesh, lamps.values())
+        if named:
+            # Changed through Python, the mesh is not marked as changed: saved anyway.
+            assets.save_loaded_asset(lamp_mesh, False)
+            say("called %d lamp slots of %s led_*" % (named, lamp_mesh.get_name()))
+        # The map's logic names the light by the post's name, and a CARLA that looks for
+        # the light by a tag of that name before its label, or by the label alone (an
+        # editor's), takes the actor it finds for the light and drives its lamps. The tag
+        # is on the lamps, which are the ones to drive: by the label it found the post.
+        label = entry["name"] + "_Lamps"
+        if stand(lamp_mesh, label, *where, about=about, names=[entry["name"]]) is None:
             return None
     return stand(mesh, entry["name"], *where, lift=1.0 if kind == "light" else 0.0, about=about)
 

@@ -235,9 +235,25 @@ def test_a_light_that_is_modelled_is_still_switched(town, tmp_path, monkeypatch)
     for word, slot in manifest["lamps"].items():
         assert lamps[slot].parent is unreal.held[PARENT]
         assert "Emissive Color" in lamps[slot].settings, word
+    # And their slots are called as the Traffic Light Tool calls its lamps, which is how a
+    # CARLA that drives only those finds them; the names they came in under are kept.
+    slots = unreal.held[entry["lamps_asset"]].settings["static_materials"]
+    worn = [slot for slot in slots if slot.settings["material_interface"] is not None]
+    names = [str(slot.settings["material_slot_name"]) for slot in worn]
+    assert names == ["led_0", "led_1", "led_2"]
+    assert {slot.settings["imported_material_slot_name"] for slot in worn} == set(
+        manifest["lamps"].values()
+    )
     actors = {actor.label: actor for actor in unreal.actors}
     lamp = actors[entry["name"] + "_Lamps"]
     assert (lamp.location.x, lamp.location.y) == (9000.0, 600.0)
+    # CARLA finds the light by a tag of the name its map logic gives it, before the label,
+    # which is the post's: the lamps carry it, and the post does not.
+    logic = json.loads((tmp_path / "Import" / "T" / "map_logic.carla").read_text())
+    [named] = logic["TrafficLights"]
+    assert named["ActorName"] == entry["name"]
+    assert entry["name"] in lamp.tags
+    assert entry["name"] not in actors[entry["name"]].tags
     # The post from farther off has no lamps on it: they are there from anywhere.
     assert entry["levels"]
     text = next((tmp_path / "Import" / "T").glob("*TrafficLights.fbx")).read_text()
