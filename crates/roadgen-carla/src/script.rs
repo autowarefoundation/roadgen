@@ -40,7 +40,7 @@ pub fn script(config: &PackageConfig, furniture: bool, water: bool) -> String {
 """Written by roadgen beside the package for {map}. Imports it into a CARLA UE5
 checkout and gives the level a sky.
 
-    python {package}.py [--carla ROOT] [--engine DIR] [--no-navmesh] [--pack PACK] [--launch]
+    python {package}.py [--carla ROOT] [--engine DIR] [--no-navmesh] [--grow-textures] [--pack PACK] [--launch]
 
 `--carla` is the CARLA checkout (the one with Unreal/CarlaUnreal in it) and
 `--engine` the Unreal Engine it was built against. Each is taken from the option,
@@ -84,6 +84,7 @@ def main(argv=None):
     parser.add_argument("--carla", default=os.environ.get("CARLA_ROOT", CARLA_ROOT), help="the CARLA checkout")
     parser.add_argument("--engine", default=os.environ.get("CARLA_UNREAL_ENGINE_PATH", ENGINE), help="the Unreal Engine directory")
     parser.add_argument("--no-textures", action="store_true", help="do not fetch the package's textures")
+    parser.add_argument("--grow-textures", action="store_true", help="grow the package's textures rather than fetch them, without the network")
     parser.add_argument("--no-sky", action="store_true", help="leave the level without a sky")
     parser.add_argument("--no-furniture", action="store_true", help="leave the lights and signs unplaced")
     parser.add_argument("--no-water", action="store_true", help="leave the water in its flat colours")
@@ -111,8 +112,10 @@ def main(argv=None):
     if OWN_TEXTURES and not args.no_textures:
         # Not fatal: a package without them imports with flat colours in their place.
         try:
-            fetched = roadgen.fetch_textures(str(here / MAP))
-            print("%d textures fetched" % len(fetched))
+            if args.grow_textures:
+                print("%d textures grown" % len(roadgen.grow_textures(str(here / MAP))))
+            else:
+                print("%d textures fetched" % len(roadgen.fetch_textures(str(here / MAP))))
         except roadgen.TextureError as error:
             print("warning: %s" % error, file=sys.stderr)
 

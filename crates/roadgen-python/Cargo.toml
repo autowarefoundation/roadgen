@@ -31,3 +31,8 @@ roadgen-viewer.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 pyo3.workspace = true
+
+# Matsynth starts threads, which the browser build has none of; and the page has no use
+# for pictures it does not show. It needs Rust 1.95, which cargo asks for by its name.
+[target.'cfg(not(target_os = "emscripten"))'.dependencies]
+roadgen-matsynth.workspace = true

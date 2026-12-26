@@ -16,7 +16,8 @@
 //!   references it by file name, and writes [`manifest`] — a list of exactly which
 //!   Poly Haven asset, at which resolution, belongs at which path;
 //! - **`roadgen.fetch_textures()`**, in Python, reads that manifest and downloads
-//!   them.
+//!   them; or **`roadgen.grow_textures()`** grows stand-ins for them under the same
+//!   names, with the `roadgen-matsynth` crate.
 //!
 //! A package with no textures in it is still a complete, importable CARLA package:
 //! every material carries a flat colour that stands in for its texture, and
@@ -52,6 +53,9 @@ pub enum Map {
 }
 
 impl Map {
+    /// Every map Poly Haven publishes that this exporter asks for.
+    pub const ALL: &'static [Map] = &[Map::Diffuse, Map::Normal, Map::Roughness];
+
     /// The suffix Poly Haven puts in the file name, and the key its API lists the
     /// map under.
     pub fn suffix(self) -> &'static str {
@@ -146,8 +150,7 @@ impl fmt::Display for Material {
     }
 }
 
-/// Every map Poly Haven publishes that this exporter asks for.
-const FULL: &[Map] = &[Map::Diffuse, Map::Normal, Map::Roughness];
+const FULL: &[Map] = Map::ALL;
 
 /// The materials a package uses, in the order the rest of the crate indexes them by.
 ///
@@ -469,8 +472,11 @@ pub struct Entry {
     pub map: String,
     pub resolution: String,
     pub format: String,
-    /// Which material wants it, so a report can say what is missing a texture.
+    /// Which material wants it, so a report can say what is missing a texture, and
+    /// `roadgen.grow_textures` what to grow.
     pub material: String,
+    /// How many metres of it one repeat covers, as the FBX's coordinates have it.
+    pub metres: f64,
 }
 
 /// Every texture file a package made of these materials expects, once each.
@@ -498,6 +504,7 @@ pub fn manifest(materials: &[usize]) -> Vec<Entry> {
                 resolution: texture.resolution.to_owned(),
                 format: texture.format.to_owned(),
                 material: material.name.to_owned(),
+                metres: texture.scale,
             });
         }
     }
@@ -523,7 +530,9 @@ pub fn credits(entries: &[Entry]) -> String {
          They are fetched rather than shipped. `roadgen.fetch_textures()` reads \
          `polyhaven.manifest` beside this file and downloads exactly what is listed \
          there; until it has run, the materials fall back to the flat colours \
-         written into the FBX.\n\n",
+         written into the FBX. If `roadgen.grow_textures()` was run instead, the \
+         files of these names were grown by \
+         [Matsynth](https://github.com/xirtus/Matsynth) and are not Poly Haven's.\n\n",
     );
     for slug in slugs {
         text.push_str(&format!("- `{slug}` — <https://polyhaven.com/a/{slug}>\n"));

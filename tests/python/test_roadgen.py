@@ -2305,6 +2305,71 @@ def test_fetching_textures_leaves_alone_what_is_already_there(tmp_path):
     assert roadgen.fetch_textures(str(package)) == []
 
 
+def test_growing_textures_fills_the_package_without_the_network(tmp_path):
+    """Every file the manifest lists, under its name, and the same again for a seed."""
+    m = carla_street()
+    m.generate_buildings()
+    grown = []
+    for folder, seed in (("one", 1), ("again", 1), ("other", 2)):
+        m.export_carla(tmp_path / folder)
+        package = tmp_path / folder / "Town01"
+        # Nothing to fetch from, should anything try.
+        manifest_path = package / "Textures" / "polyhaven.manifest"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["api"] = "http://127.0.0.1:1"
+        manifest_path.write_text(json.dumps(manifest))
+
+        written = roadgen.grow_textures(str(package), seed=seed, resolution="128")
+        assert sorted(written) == sorted(entry["path"] for entry in manifest["files"])
+        assert roadgen.fetch_textures(str(package)) == []
+        assert roadgen.grow_textures(str(package), seed=seed, resolution="128") == []
+        grown.append({path: (package / path).read_bytes() for path in written})
+    one, again, other = grown
+    assert all(data.startswith(b"\xff\xd8\xff") for data in one.values())
+    assert one == again
+    assert one != other
+
+
+def test_growing_textures_reports_what_it_could_not_grow_and_grows_the_rest(tmp_path):
+    m = carla_street()
+    m.export_carla(tmp_path / "Import")
+    package = tmp_path / "Import" / "Town01"
+    manifest_path = package / "Textures" / "polyhaven.manifest"
+    manifest = json.loads(manifest_path.read_text())
+    slugs = sorted({entry["slug"] for entry in manifest["files"]})
+    assert len(slugs) >= 3
+    renamed, half = slugs[0], slugs[1]
+    for entry in manifest["files"]:
+        if entry["slug"] == renamed:
+            entry["material"] = "M_Someone_Elses"
+    manifest_path.write_text(json.dumps(manifest))
+    # One map of three, as a download that was cut short leaves it.
+    fetched = next(package / e["path"] for e in manifest["files"] if e["slug"] == half)
+    fetched.write_bytes(b"a scan")
+
+    with pytest.raises(roadgen.TextureError) as raised:
+        roadgen.grow_textures(str(package), resolution=64)
+    assert "M_Someone_Elses" in str(raised.value) and half in str(raised.value)
+    assert fetched.read_bytes() == b"a scan"
+    for entry in manifest["files"]:
+        expected = entry["slug"] not in (renamed, half) or package / entry["path"] == fetched
+        assert (package / entry["path"]).exists() == expected, entry["path"]
+
+    with pytest.raises(roadgen.TextureError, match="not a resolution"):
+        roadgen.grow_textures(str(package), resolution="big", overwrite=True)
+
+
+def test_textures_are_grown_from_the_command_line(tmp_path, capsys):
+    from roadgen.__main__ import main
+
+    carla_street().export_carla(tmp_path / "Import")
+    package = str(tmp_path / "Import" / "Town01")
+    assert main(["textures", package, "--grow", "--seed", "3", "--resolution", "64"]) == 0
+    assert "textures grown into" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        main(["textures", package, "--seed", "3"])
+
+
 def test_carla_sky_refuses_to_run_without_an_engine(tmp_path, monkeypatch):
     monkeypatch.delenv("CARLA_UNREAL_ENGINE_PATH", raising=False)
     with pytest.raises(roadgen.CarlaSkyError, match="CARLA_UNREAL_ENGINE_PATH"):

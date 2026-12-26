@@ -1,4 +1,4 @@
-"""Fetching the textures a CARLA package asks for.
+"""Fetching the textures a CARLA package asks for, or growing them.
 
 `Map.export_carla()` writes a package that *references* its textures and does not
 hold them: the FBX points at `Textures/asphalt_02_diff_2k.jpg`, and beside it is
@@ -14,6 +14,13 @@ roadgen compiled to WebAssembly. So the Rust side never opens a socket, and this
 
     m.export_carla("Import/")
     roadgen.fetch_textures("Import/Town01")     # downloads what the manifest lists
+
+`grow_textures` fills the same files without the network: Matsynth, compiled into this
+package, simulates how each surface forms and bakes the maps a scan would have had.
+
+    roadgen.grow_textures("Import/Town01", seed=7)
+
+They are stand-ins for the scans, not copies of them, and plainer up close.
 
 Nothing here is required. A package with no textures in it is a complete, importable
 CARLA package: every material carries a flat colour that stands in for its texture,
@@ -35,7 +42,7 @@ import os
 import urllib.error
 import urllib.request
 
-__all__ = ["fetch_textures", "texture_manifest", "TextureError"]
+__all__ = ["fetch_textures", "grow_textures", "texture_manifest", "TextureError"]
 
 #: Where the manifest sits inside a map's folder.
 MANIFEST = os.path.join("Textures", "polyhaven.manifest")
@@ -51,7 +58,7 @@ USER_AGENT = "roadgen/0.1 (+https://github.com/hakuturu583/hdmap_generator)"
 
 
 class TextureError(RuntimeError):
-    """A texture could not be fetched, with what was wrong and for which asset."""
+    """A texture could not be fetched or grown, with what was wrong and for which asset."""
 
 
 def texture_manifest(package):
@@ -146,6 +153,93 @@ def fetch_textures(package, *, overwrite=False, resolution=None, on_progress=Non
     return written
 
 
+def grow_textures(package, *, seed=0, overwrite=False, resolution=None, on_progress=None):
+    """Grows the textures a package's manifest lists, into that package, offline.
+
+    Returns the list of paths written, relative to `package`, as `fetch_textures` does.
+    The files take the names the scans would have had, so either function can fill a
+    package. The same `seed` grows the same surfaces; another grows others like them.
+
+    An asset whose files are all there is left alone unless `overwrite` is set. One that
+    has only some of them is reported and not touched: the maps of an asset belong
+    together, and a scan's colour over grown normals would be neither.
+
+    `resolution` overrides what the manifest asks for: `"1k"`, `"2k"`, `"4k"` or `"8k"`,
+    or a number of texels. Growing takes some seconds an asset at 2k, and four times
+    that at each doubling.
+
+    What is grown goes by the material that wants it and not by the asset, so a manifest
+    whose slugs were changed grows the same.
+
+    `on_progress` is called with `(path, index, total)` before each asset is grown: the
+    first of its files, and which asset of how many.
+
+    Raises `TextureError` naming every asset that could not be grown, having grown the
+    others.
+    """
+    try:
+        from ._roadgen import _grow_texture
+    except ImportError:
+        raise TextureError("this build of roadgen cannot grow textures: the browser's has no threads") from None
+
+    assets = {}
+    for entry in texture_manifest(package).get("files", []):
+        assets.setdefault((entry["slug"], entry["resolution"], entry["format"]), []).append(entry)
+
+    written = []
+    problems = []
+    for index, ((slug, asked, form), entries) in enumerate(assets.items()):
+        paths = [entry["path"] for entry in entries]
+        there = [] if overwrite else [path for path in paths if os.path.exists(os.path.join(package, path))]
+        if there:
+            if len(there) < len(paths):
+                problems.append(
+                    "%s: %s is there and the rest is not; overwrite=True grows them all" % (slug, ", ".join(there))
+                )
+            continue
+
+        if on_progress is not None:
+            on_progress(paths[0], index, len(assets))
+        material, metres = entries[0]["material"], entries[0].get("metres")
+        try:
+            if metres is None:
+                raise ValueError("the manifest does not say how large it is: export the package again")
+            maps = _grow_texture(material, metres, _texels(resolution or asked), seed, form)
+            missing = [entry["map"] for entry in entries if entry["map"] not in maps]
+            if missing:
+                raise ValueError("there is no `%s` map to grow" % "`, `".join(missing))
+            for entry in entries:
+                _write([maps[entry["map"]]], os.path.join(package, entry["path"]))
+                written.append(entry["path"])
+        except (ValueError, OSError) as error:
+            problems.append("%s: %s" % (slug, error))
+
+    if problems:
+        raise TextureError(
+            "%d of %d assets could not be grown:\n  %s" % (len(problems), len(assets), "\n  ".join(problems))
+        )
+    return written
+
+
+def _texels(resolution):
+    """`"2k"` as 2048; a number as itself."""
+    text = str(resolution).lower()
+    try:
+        return int(text[:-1]) * 1024 if text.endswith("k") else int(text)
+    except ValueError:
+        raise ValueError("%r is not a resolution: 1k, 2k, 4k, 8k or a number of texels" % (resolution,)) from None
+
+
+def _write(chunks, target):
+    """Writes one file through a temporary name, so that an interrupted run does not
+    leave half a picture that the next one takes for a file it already has."""
+    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+    partial = target + ".part"
+    with open(partial, "wb") as file:
+        file.writelines(chunks)
+    os.replace(partial, target)
+
+
 def _request(url):
     """A request that identifies itself; see `USER_AGENT`."""
     return urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -205,18 +299,6 @@ def _url(listing, entry, resolution):
 
 
 def _download(url, target):
-    """Fetches one file, through a temporary name.
-
-    Through a temporary name so that an interrupted download does not leave a
-    half-written JPEG that the next run takes for a file it already has.
-    """
-    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
-    partial = target + ".part"
+    """Fetches one file."""
     with urllib.request.urlopen(_request(url), timeout=TIMEOUT) as response:
-        with open(partial, "wb") as file:
-            while True:
-                chunk = response.read(1 << 16)
-                if not chunk:
-                    break
-                file.write(chunk)
-    os.replace(partial, target)
+        _write(iter(lambda: response.read(1 << 16), b""), target)

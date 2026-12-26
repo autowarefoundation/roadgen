@@ -71,7 +71,8 @@ The CARLA export is a folder: the descriptor CARLA's importer reads, the map's `
 the `.xodr` of the same name beside it, and a manifest naming the textures. CARLA
 decides what a mesh *means* by matching its name, so the one thing worth reading before
 importing one is `m.carla_warnings()`. The textures are listed rather than shipped, and
-`roadgen.fetch_textures(folder)` downloads them:
+`roadgen.fetch_textures(folder)` downloads them, or `roadgen.grow_textures(folder)` grows
+others in their place without the network:
 
     m.export_carla("Import/", name="Town01")
     for warning in m.carla_warnings(name="Town01"):
@@ -152,7 +153,7 @@ from .furniture import CarlaFurnitureError, carla_furniture
 from .pack_assets import CarlaPackAssetsError, carla_pack_assets
 from .pack_level import CarlaPackLevelError, carla_pack_level
 from .sky import CarlaSkyError, carla_sky, carla_weather_drives_sky
-from .textures import TextureError, fetch_textures, texture_manifest
+from .textures import TextureError, fetch_textures, grow_textures, texture_manifest
 from .water import CarlaWaterError, carla_water
 
 
@@ -175,6 +176,7 @@ __all__ = [
     "__version__",
     "building_presets",
     "building_rules",
+    "grow_textures",
     "mesh_materials",
     "model_digest",
     "model_files",

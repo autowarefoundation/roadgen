@@ -200,7 +200,7 @@ pip install roadgen
 
 Wheels are published for Linux, x86_64 and aarch64, on the stable ABI, so one wheel
 serves Python 3.9 through 3.13; anywhere else `pip` builds from the sdist, which
-needs a Rust toolchain. From a checkout:
+needs a Rust toolchain, 1.95 or later. From a checkout:
 
 ```bash
 pip install maturin
@@ -299,6 +299,7 @@ carry identifiers, not state: there is one model of the map and it is in Rust.
 | `export_carla(directory, name=, package=, buildings=, use_carla_materials=, carla_root=, engine=, sun_altitude=, sun_azimuth=, levels=, textures=, sky=)` | write a CARLA UE5 package and the script that imports it; returns what was written and what each mesh will be tagged |
 | `export_pointcloud_map(directory, name=, spacing=, cell_size=, scope="scene")` | write Autoware's point-cloud map of the surface a CARLA package is built of, or with `scope="road"` of the road, its kerbs and its pavements alone: `pointcloud_map/*.pcd` and `pointcloud_map_metadata.yaml`, in the Lanelet2 map's frame |
 | `fetch_textures(package, overwrite=, resolution=)` | download the Poly Haven textures a written package asks for |
+| `grow_textures(package, seed=, overwrite=, resolution=)` | grow stand-ins for them instead, offline |
 | `carla_sky(carla_root, package, map_name, engine=, sun_altitude=, sun_azimuth=, weather=)` | after `Import.py`: give the imported level a sky, with the editor's own scripting: CARLA's weather-driven `BP_Carla_Sky` on 1.0 and later, a plain daylight before |
 | `carla_furniture(carla_root, package, map_name, engine=, manifest=)` | after `Import.py`: stand the package's traffic lights, signs and props town in the level, and make CARLA adopt the lights and signs |
 | `carla_water(carla_root, package, map_name, engine=, descriptor=, flowing=, still=)` | after `Import.py`: put the Unreal materials the descriptor names in the water's slots — `M_Water_Flowing` on rivers, whose UVs run downstream for a panning normal map, and `M_Water_Still` on lakes and ponds |
@@ -1837,7 +1838,8 @@ new everything else.
 
 Run it with the interpreter that has `roadgen` and CARLA's own `carla` module, which
 `Import.py` needs. `--carla` and `--engine` override what was baked in, `--no-sky`,
-`--no-furniture` and `--no-textures` skip those steps.
+`--no-furniture` and `--no-textures` skip those steps, and `--grow-textures` grows the
+textures rather than fetching them.
 
 The `.fbx` and the `.xodr` share a name because CARLA requires it in three separate
 places: `Import.py` pairs them by name when it generates a descriptor itself, it copies
@@ -2184,6 +2186,17 @@ all anyway when `use_carla_materials` is on, which it is by default — its road
 are built for its lighting and its sensors, and a map that wears them looks like the
 maps it will be benchmarked against. Pass `use_carla_materials=False` to see the
 package's own.
+
+**They can be grown instead of fetched.** `roadgen.grow_textures(folder, seed=0)` fills
+the same files without the network, with [Matsynth](https://github.com/xirtus/Matsynth):
+it simulates how a surface forms — stones laid in courses, tufts growing over soil, rock
+jointing — and bakes the colour, normal and roughness maps a scan would have come with,
+at the size in metres the scan is laid at and tiling without a seam. The same seed grows
+the same surfaces and another seed grows others like them, so a town can be had in as
+many skins as wanted. They are stand-ins, plainer than a photograph up close.
+`python -m roadgen textures <folder> --grow` does it from a shell, and `--grow-textures`
+in the build script. The recipes are in `crates/roadgen-matsynth`, one for every material a
+package has a picture for. The demo page cannot grow them: Matsynth starts threads.
 
 Lane markings have no texture and are not meant to: a painted line is flat white or flat
 yellow, its edge comes from the geometry, and scanned paint would tile visibly down a
@@ -3257,6 +3270,7 @@ roadgen/
 │   ├── roadgen-buildings/   a town beside the roads, from a CGA shape grammar
 │   ├── roadgen-carla/       meshes, FBX and the package CARLA UE5 imports, and
 │   │                        Autoware's point-cloud map of the same surface
+│   ├── roadgen-matsynth/    growing the textures that package asks for
 │   ├── roadgen-opendrive/   lowering onto the `opendrive` crate, and reading it back
 │   ├── roadgen-lanelet2/    lowering onto `simple_lanelet2`
 │   ├── roadgen-clipgt/      lowering onto ClipGT's parquet layers
@@ -3376,7 +3390,9 @@ Apache-2.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
 Dependencies are kept to licences an Apache-2.0 project may redistribute — the
 OpenDRIVE data model and writer (`opendrive`, MIT), the Lanelet2 model, OSM I/O and
 projections (`simple_lanelet2`, BSD-3-Clause), and Arrow and Parquet
-(`arrow`/`parquet`, Apache-2.0), plus MIT/Apache-2.0 transitive crates.
+(`arrow`/`parquet`, Apache-2.0), plus MIT/Apache-2.0 transitive crates. One is copyleft,
+file by file: `matsynth`, MPL-2.0, which is used unmodified and leaves the rest of what it
+is linked into under Apache-2.0.
 
 The demo page ships three more, copied in at build time and pinned by
 `web/package-lock.json`: [Leaflet](https://leafletjs.com/) (BSD-2-Clause),
