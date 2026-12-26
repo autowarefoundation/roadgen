@@ -79,7 +79,7 @@ mod blocks;
 pub mod brief;
 pub mod crosswalks;
 mod depend;
-pub mod dressing;
+mod dressing;
 pub mod environment;
 pub mod error;
 pub mod facades;
@@ -103,6 +103,7 @@ pub mod scene;
 pub mod script;
 mod seam;
 pub mod simplify;
+mod sky;
 pub mod structures;
 pub mod surfaces;
 pub mod tags;
@@ -120,7 +121,9 @@ use roadgen_core::semantics::{MapObjectKind, SemanticClass};
 use roadgen_core::trace::{IrRef, Relation, Trace};
 use roadgen_core::ValidatedMap;
 
+use dressing::Dressing;
 use integration::Outcome;
+use roadgen_core::look::Overlay;
 
 pub use brief::{brief, Brief};
 pub use environment::{HeapSpec, PadSpec, PitSpec, Places, RampSpec};
@@ -197,8 +200,12 @@ pub struct PackageConfig {
     /// Whether a model with no levels of its own is given some, to be drawn as from
     /// farther off.
     pub levels: bool,
-    /// What the scene wears that the map does not say.
-    pub dressing: dressing::Dressing,
+    /// A folder that `roadgen.fetch_textures` filled, for a surface whose look changes
+    /// only some of it to keep the pictures of the rest.
+    pub textures: Option<PathBuf>,
+    /// Whether the map's sky is written for the script to give the level. When it is not
+    /// said, if it is any but a clear day.
+    pub sky: Option<bool>,
 }
 
 impl Default for PackageConfig {
@@ -223,7 +230,8 @@ impl PackageConfig {
             water: package::WaterMaterials::default(),
             assets: PathBuf::new(),
             levels: false,
-            dressing: dressing::Dressing::default(),
+            textures: None,
+            sky: None,
         }
     }
 
@@ -299,6 +307,8 @@ pub struct Package {
     /// How many traffic lights and signs were built.
     pub lights: usize,
     pub signs: usize,
+    /// The map's sky, when it was written.
+    pub sky: Option<PathBuf>,
     /// How many meshes the map's FBX holds.
     pub meshes: usize,
     pub triangles: usize,
@@ -333,26 +343,15 @@ fn divided(mut drawn: Vec<Arc<SceneMesh>>) -> (Vec<Mesh>, Vec<Mesh>) {
     meshes.partition(|mesh| mesh.role != Role::Building)
 }
 
-/// What is in a level: the map's surface, its town, and the models that stand there.
-struct Staged {
-    surface: Vec<Mesh>,
-    town: Vec<Mesh>,
-    models: Vec<SceneAsset>,
-}
-
 /// The map's scene as anything that draws it has it — see [`divided`] — and the models that
 /// stand in it. Nothing that is written of a map has its meshes from anywhere else.
-fn staged(map: &ValidatedMap, config: &PackageConfig) -> Result<Staged, ExportError> {
+fn staged(
+    map: &ValidatedMap,
+    config: &PackageConfig,
+) -> Result<(Vec<Arc<SceneMesh>>, Vec<SceneAsset>), ExportError> {
     let generated = Surface::build(map, config, None);
     let models = generated.stand(map, config, &mut Shelf::default(), false, &[])?;
-    let drawn = generated.drawn(map, &models);
-    drop(generated);
-    let (surface, town) = divided(drawn);
-    Ok(Staged {
-        surface,
-        town,
-        models,
-    })
+    Ok((generated.drawn(map, &models), models))
 }
 
 /// Writes Autoware's point-cloud map of the surface the package's level is built
@@ -374,11 +373,8 @@ pub fn write_pointcloud_map<E: std::fmt::Display>(
     pointcloud.validate()?;
     // With whatever somebody modelled, which a LiDAR sees as well as anything, with
     // what it stands on and without the ground under that.
-    let Staged {
-        surface: mut meshes,
-        town,
-        models,
-    } = staged(map, config)?;
+    let (drawn, models) = staged(map, config)?;
+    let (mut meshes, town) = divided(drawn);
     meshes.extend(town);
     if pointcloud.road_only {
         use tags::Role::*;
@@ -425,11 +421,10 @@ pub fn write_traced(
         return Err(ExportError::Name("the map has no name".into()));
     }
     // Before anything is written: a model that cannot be read is found out now.
-    let Staged {
-        surface: mut meshes,
-        mut town,
-        models,
-    } = staged(map, config)?;
+    let (drawn, models) = staged(map, config)?;
+    let wears = Dressing::of(map, &drawn, config);
+    let pictures = dressing::lay(&drawn, &wears.overlays);
+    let (mut meshes, mut town) = divided(drawn);
     if config.buildings == BuildingPlacement::InMap {
         meshes.append(&mut town);
     }
@@ -438,6 +433,7 @@ pub fn write_traced(
     let folder = root.join(&config.map);
     let textures = folder.join(materials::TEXTURE_DIRECTORY);
     fs::create_dir_all(&textures).map_err(|error| ExportError::Io(error.to_string()))?;
+    let sky = sky::write(map, &folder, config)?;
 
     let fbx_path = folder.join(format!("{}.fbx", config.map));
     write_text(&fbx_path, &fbx::document(&meshes, creator()))?;
@@ -497,7 +493,7 @@ pub fn write_traced(
     // any other furniture to stand.
     let lit = !structures::tunnel_lamps(map).is_empty();
     let mut assets_fbx = Vec::new();
-    let dressed = config.dressing != dressing::Dressing::default();
+    let dressed = !wears.is_empty();
     let joined = models.iter().any(|entry| entry.join.is_some());
     let placing = !furniture.is_empty()
         || !town.is_empty()
@@ -507,7 +503,7 @@ pub fn write_traced(
         || dressed;
     if placing {
         let looks = dressing::looks(
-            &config.dressing,
+            &wears,
             &models,
             |asset| {
                 // By the name of the mesh it is drawn as: a light's or a sign's, or its own.
@@ -518,12 +514,12 @@ pub fn write_traced(
             &mut palette,
         )?;
         let mut laid = Vec::new();
-        for (which, class, mut mesh) in dressing::lay(map, &meshes, &config.dressing.overlays) {
-            let overlay = &config.dressing.overlays[which];
+        for (which, class, mut mesh) in pictures {
+            let held = &wears.overlays[which];
             let word = class.as_str();
             mesh.name = format!("{}_Overlay_{which}_{word}", config.map);
-            mesh.materials = vec![palette.look(&overlay.id, &overlay.look, overlay.under())?];
-            laid.push((overlay, class, mesh));
+            mesh.materials = vec![palette.look(&held.overlay.id, &held.look, held.under())?];
+            laid.push((&held.overlay, class, mesh));
         }
         let (paths, stood) = write_assets(
             &folder,
@@ -639,6 +635,7 @@ pub fn write_traced(
     let package = Package {
         script: script_path,
         obj: obj_path,
+        sky,
         descriptor: descriptor_path,
         fbx: fbx_path,
         xodr: xodr_path,
@@ -681,7 +678,7 @@ fn write_assets(
     standing: &[&SceneAsset],
     models: &[SceneAsset],
     others: &HashMap<AssetId, props::Others>,
-    laid: Vec<(&dressing::Overlay, SemanticClass, Mesh)>,
+    laid: Vec<(&Overlay, SemanticClass, Mesh)>,
     palette: &mut assets::Palette,
     props: &mut Vec<PropEntry>,
     trace: &mut Trace,
@@ -736,7 +733,7 @@ fn write_assets(
     }
     for (overlay, class, mut mesh) in laid {
         // About the middle of the overlay, as every prop is about its own.
-        let (x, y, z) = overlay.position;
+        let ([x, y], z) = (overlay.position, overlay.height);
         let middle = Point3::new(x, y, z.unwrap_or(0.0));
         mesh = assets::seen_from(mesh, middle, 0.0);
         let tag = assets::folder_of(class);
@@ -1068,7 +1065,12 @@ pub fn notices(map: &ValidatedMap, config: &PackageConfig) -> Vec<Notice> {
         ));
     }
 
-    let meshes = to_meshes(map, config);
+    let drawn = scene(map, config);
+    let dressed = dressing::notices(map, &drawn);
+    let (mut meshes, town) = divided(drawn);
+    if config.buildings == BuildingPlacement::InMap {
+        meshes.extend(town);
+    }
     if meshes.is_empty() {
         notices.push(Notice::error(
             "no-surface",
@@ -1476,6 +1478,8 @@ pub fn notices(map: &ValidatedMap, config: &PackageConfig) -> Vec<Notice> {
         ));
     }
 
+    notices.extend(dressed);
+    notices.extend(sky::notices(map, config));
     notices
 }
 

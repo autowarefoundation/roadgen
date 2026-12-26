@@ -26,7 +26,7 @@ const FORMAT: &str = "roadgen-construction";
 /// refuses the file and does not leave it out. What was written before is still read: a
 /// field that is added has a `serde(default)`, and one that is changed is brought up to
 /// date from the version that has it otherwise.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// Everything a map is generated from.
 #[derive(Serialize, Deserialize)]
@@ -35,7 +35,8 @@ struct Construction<B> {
     buildings: Option<BuildingRules>,
     land: Option<(environment::GroundSpec, u64)>,
     places: environment::Places,
-    /// How it is drawn; before version 2, how its surface was and nothing else.
+    /// How it is drawn; before version 3, with nothing of what it looks like, and before
+    /// version 2, how its surface was and nothing else.
     #[serde(default)]
     scene: Option<SceneSettings>,
     #[serde(default, skip_serializing)]
@@ -95,7 +96,7 @@ impl PyMap {
                 buildings: self.buildings.clone(),
                 land: self.land.clone(),
                 places: self.places.clone(),
-                scene: Some(self.drawing),
+                scene: Some(self.drawing.clone()),
                 surface: None,
             },
         };

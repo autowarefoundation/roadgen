@@ -576,9 +576,14 @@ class _Follower:
         state = self.state.with_environment(environment)
         if self.manager is None:
             return self._bring(_scene.ScenePatch.between(self.state, state))
+        was, behind = self.manager._at, self.manager.behind()
         self.manager.environment = environment
         try:
-            return self.apply(self.manager.advance(state))
+            patch = self.manager.advance(state)
+            if behind:
+                # The sky is not all that is different of it.
+                self.manager._at = was
+            return self.apply(patch)
         except BaseException:
             self.manager.environment = held
             raise

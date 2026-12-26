@@ -10,12 +10,12 @@ two, and what an agent needs to go round the loop of *look, change, look again*.
 
 ```
                     ┌──────────────── Map (Rust): the one source of truth ───────────────┐
- a log, a scan ───▶ │ roads · lanes · rules · ground · assets by ID, with their pose     │
+ a log, a scan ───▶ │ roads · lanes · rules · ground · assets by ID · looks · sky        │
    roadgen.fitting  └───┬──────────────────┬─────────────────────────────┬───────────────┘
                         │ meshes, by ID,   │ joins                       │ exporters
                         │ digest and tile  │ (integration)               ▼
                         ▼                  ▼                      Lanelet2, OpenDRIVE,
-                    SceneManager: looks, overlays, sky            CARLA, point cloud, …
+                    SceneManager: tiles, detail, patches          CARLA, point cloud, …
                         │ SceneState ── ScenePatch
                         ▼
                     roadgen.blender: objects, renders, .blend ───▶ roadgen.evaluate
@@ -207,16 +207,20 @@ bridge or a tunnel is on the map. It comes out right, and takes as long as it di
 ## A picture on a mesh, and no new mesh
 
 ```python
-manager.set_look("road", image="asphalt.png", uv_scale=4.0)       # in place of
-manager.set_look("lane/main/0", color=(0.05, 0.05, 0.06), roughness=0.4)
-manager.set_overlay("stain", "oil.png", position=(75, -2), size=(4, 2), heading=0.3)  # on top
+m.set_look("road", image="asphalt.png", uv_scale=4.0)       # in place of
+m.set_look("lane/main/0", color=(0.05, 0.05, 0.06), roughness=0.4)
+m.set_overlay("stain", "oil.png", position=(75, -2), size=(4, 2), heading=0.3)  # on top
 ```
 
 A look is what a material, a class, an element or an asset is surfaced with. An overlay is
 a picture with an alpha, laid on whatever ground is under it, across lanes and tiles:
 dirt, a patch, a tyre mark, a crop of a photograph taken straight down. Neither changes a
-triangle, and both are `UPDATE_TEXTURE`. They are the scene's and not the map's: Blender
-draws them, and CARLA's package has them when it is the manager that exports it.
+triangle, and both are `UPDATE_TEXTURE`. They are the map's, as its roads are: Blender
+draws them, CARLA's package has them, and they are in the map's own files.
+`manager.set_look` and `manager.set_overlay` are the same by another way.
+
+A picture is kept as an asset's file is, by where it is in `asset_root` if it is in there and
+by its whole path if not: set `asset_root` first, and a map and its folder can be moved.
 
 Both take a `normal_image`, `roughness_image`, `metallic_image`, `emission_image` and
 `opacity_image` beside the `image`. An overlay with a `normal` is laid on what faces that
@@ -473,7 +477,7 @@ has the stages too.
 
 ## The sky
 
-`scene.set_environment("overcast")`, or `clear`, `sunset`, `sunrise`, `night`, needs no
+`m.set_environment("overcast")`, or `scene.set_environment` to see it at once, or `clear`, `sunset`, `sunrise`, `night`, needs no
 file. `skybox=` takes an `.hdr`, an `.exr`, a panorama, six faces of a cube, or a `.blend`
 whose world it is. What a camera sees (`background_strength`) and what lights the scene
 (`ambient_strength`) are apart. A photograph's sky has its own sun, so it is given no other
@@ -721,7 +725,7 @@ RoadGen's checks.
 ## Keeping it
 
 `Project(folder, manager, cameras).save(scripts=[__file__])` writes the map, what it was
-asked to be, the scene's settings, the sky, the cameras, the models, the scripts and a line
+asked to be and looks like, the scene's settings, the cameras, the models, the scripts and a line
 of history. `Project.open(folder)` has the same scene again, to the same revision, with or
 without `cache/`, and its roads are edited as they were before. `export()`, `render()` and
 `evaluate()` write beside them.
@@ -779,20 +783,23 @@ examples/blender_session.py out/` does with one that stays open, against picture
 
 Every mesh is made of the IR, by one generator, and the IR has all that says how: the
 kerbs' height, the lines' width, how far the land goes on, whether the town and the lights
-are there.
+are there. So it has what they look like: the looks, the overlays and the sky.
 
 ```python
 m.set_surface(kerb_height=0.12, ground_extent=80)
 m.set_scene(furniture=False)
-manager.update()                  # Blender's scene has it
-manager.export_carla("Import/")   # and so has CARLA's package
+m.set_look("road", roughness=0.4)
+m.set_environment("sunset")
+manager.update()            # Blender's scene has it
+m.export_carla("Import/")   # and so has CARLA's package
 ```
 
 There is no other place to say it. An export that is asked for another `kerb_height`,
 `verge_width`, `ground_extent` or `furniture` than the map's, or for `buildings="omitted"`
 of a map that has them drawn, is refused with an error that names the call to make.
 `export_proto`, `construction` and a `Project` keep it with the map, so that one that is
-read again is drawn as it was.
+read again is drawn as it was. A map that is made anew says nothing of the one before:
+`other.set_scene(like=m)` has it drawn the same.
 
 `tests/python/test_same_map.py` reads the package's FBX back, stands every prop where the
 manifest has it, and holds it against the scene's meshes and against what a Blender has
@@ -806,9 +813,10 @@ What is not the same by itself:
   has everything.
 - **A scene that is behind.** The package is of the map as it is; what is open in Blender is of
   the last `update()`. The manager's `export_carla` has the notice `scene-is-older` then.
-- **What it looks like.** The looks, the overlays and the sky are the manager's, so it is the
-  manager's `export_carla` that carries them. CARLA puts its own materials on the roads unless
-  `use_carla_materials=False`, and an overlay is a thin mesh there.
+- **How it is shaded.** The surfaces, the pictures and the sun are the same, and the two
+  renderers are not. CARLA puts its own materials on the roads that have no look unless
+  `use_carla_materials=False`, an overlay is a thin mesh there, a drawn sky is Unreal's own
+  atmosphere, and it has a tone curve of its own.
 - **What Unreal does on import**, which has not been tried.
 
 ## Into CARLA
@@ -831,11 +839,7 @@ them in the level. A model is there as its file has it:
   names hold `lamp` and a colour are the lamps CARLA switches, and the lanes, the group and
   the timing are the map's as before.
 
-What the scene wears and stands under is no part of the map, so it is the manager that has it:
-
-```python
-report = manager.export_carla("Import/")        # as Map.export_carla, with the scene's own
-```
+What the map looks like goes with it:
 
 - **Looks** are materials the script makes and puts on the slots of the meshes in the level,
   over CARLA's own. A class's, a material's, an asset's, and an element's that is drawn in a
@@ -843,15 +847,16 @@ report = manager.export_carla("Import/")        # as Map.export_carla, with the 
 - **Overlays** are thin meshes: the triangles that the picture is on, cut to its outline, 4 mm
   over them and in a translucent material. Vehicles and rays do not meet them, and nothing
   that drives over one is painted. One without a colour or a light of its own is not carried.
-- **The environment**, with `sky=True` or when it is not the "clear" one a manager starts
+- **The environment**, with `sky=True` or when it is not the "clear" one a map starts
   with, is a `sky.manifest` that `carla_sky` reads: the sun's place, strength
   and colour, the sky's light, the fog, the exposure, and an `.hdr` as the sky and its light.
   CARLA's weather then moves none of it. A drawn sky is Unreal's atmosphere instead.
 
 `carla_notices()` lists what of a map the package does not carry, as `code`, `severity`, the
 asset or element it is `about`, and `message`; `carla_warnings()` is the messages alone. The
-report of a manager's export has them as `notices`, with those of the looks, the overlays
-and the sky.
+report of `export_carla` has them as `notices`. With the folder `fetch_textures`
+filled as its `textures`, which `manager.export_carla` hands on, a look
+that changes only some of a surface keeps the pictures of the rest.
 
 **None of this has been run in Unreal or CARLA.** The files are tested as files, and the
 script against a stand-in for Unreal's Python that records what it is asked for.

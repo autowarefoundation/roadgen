@@ -2,20 +2,56 @@
 //! road: how high a kerb is that nobody measured, how wide a line is painted, how far the
 //! land goes on, and whether the town and the lights are there at all.
 //!
+//! And what it looks like, which is [`crate::look`]'s.
+//!
 //! It is part of the map, so that there is one answer. Whatever makes a surface of a map —
 //! a scene in Blender, a package for CARLA, a point cloud — reads it here and takes none of
 //! it as a setting of its own, and a map that is written down and read again is drawn as it
 //! was.
 
+use crate::look::{self, Environment, Looks, Overlay};
+
 /// How the map is drawn, wherever it is.
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
 pub struct SceneSettings {
     pub surface: SurfaceConfig,
     /// Whether the generated buildings are drawn.
     pub buildings: bool,
     /// Whether traffic lights and signs are.
     pub furniture: bool,
+    /// The surfaces that are to look otherwise than they would.
+    pub looks: Looks,
+    /// The pictures laid over them, each over those before it.
+    pub overlays: Vec<Overlay>,
+    /// The sky, the light and the air.
+    pub environment: Environment,
+}
+
+impl SceneSettings {
+    /// Whether what is drawn has the same shape, whatever it looks like.
+    pub fn has_the_shape_of(&self, other: &SceneSettings) -> bool {
+        (self.surface, self.buildings, self.furniture)
+            == (other.surface, other.buildings, other.furniture)
+    }
+
+    /// What is wrong with it, by the name of each part that is.
+    pub fn problems(&self) -> Vec<(String, String)> {
+        let lengths = self.surface.problems().into_iter();
+        let mut out: Vec<_> = lengths
+            .map(|(name, said)| (name.to_owned(), said))
+            .collect();
+        out.extend(look::problems(
+            &self.looks,
+            &self.overlays,
+            &self.environment,
+        ));
+        out
+    }
 }
 
 impl Default for SceneSettings {
@@ -24,6 +60,9 @@ impl Default for SceneSettings {
             surface: SurfaceConfig::default(),
             buildings: true,
             furniture: true,
+            looks: Looks::new(),
+            overlays: Vec::new(),
+            environment: Environment::default(),
         }
     }
 }

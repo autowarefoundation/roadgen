@@ -551,7 +551,8 @@ fn asset_dict<'py>(py: Python<'py>, asset: &Asset) -> PyResult<Bound<'py, PyDict
 #[pymethods]
 impl PyMap {
     /// Where the files of the map's assets are kept: what a relative `file` is
-    /// relative to. The working directory, until it is set; the document's own
+    /// relative to, and the looks' pictures. What is named already is looked for in the
+    /// new one when it is set. The working directory, until it is set; the document's own
     /// directory for a map `read_proto` read.
     #[getter]
     fn asset_root(&self) -> PathBuf {
@@ -559,7 +560,7 @@ impl PyMap {
     }
 
     #[setter]
-    fn set_asset_root(&mut self, directory: PathBuf) {
+    pub(crate) fn set_asset_root(&mut self, directory: PathBuf) {
         // The assets themselves are the map's and have not changed.
         if self.asset_root != directory {
             self.asset_root = directory;

@@ -172,7 +172,7 @@ def test_a_sky_that_cannot_be_read_changes_nothing(town, ready, tmp_path):  # no
     held_sky = ready.manager.environment
     with pytest.raises(Exception):  # noqa: B017
         ready.set_environment(Environment(skybox=str(blend)))
-    assert ready.manager.environment is held_sky
+    assert ready.manager.environment == held_sky
     assert held() == count and fingerprint() == was
     assert not ready.update()
 

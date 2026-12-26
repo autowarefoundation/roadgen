@@ -12,7 +12,7 @@ description = "Lowers the roadgen canonical IR onto a CARLA UE5 asset package: F
 serde = ["roadgen-core/serde", "roadgen-buildings/serde"]
 
 [dependencies]
-roadgen-core.workspace = true
+roadgen-core = { workspace = true, features = ["serde"] }
 roadgen-buildings.workspace = true
 roadgen-opendrive.workspace = true
 base64.workspace = true

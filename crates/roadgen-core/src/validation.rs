@@ -217,7 +217,7 @@ impl Deref for ValidatedMap {
 }
 
 fn scene_issues(scene: &SceneSettings) -> Vec<ValidationIssue> {
-    let problems = scene.surface.problems().into_iter();
+    let problems = scene.problems().into_iter();
     problems
         .map(|(name, detail)| ValidationIssue::ImplausibleFeature {
             feature: format!("scene/{name}"),

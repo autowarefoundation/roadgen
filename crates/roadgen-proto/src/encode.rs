@@ -12,6 +12,7 @@ use roadgen_core::geometry::{
     Curve3, LaneHeight, Point3, Poly3Profile, SamplingConfig, Taper, Vector3, WidthProfile,
 };
 use roadgen_core::land_cover::LandCover;
+use roadgen_core::look::{Environment, Fog, Look, Overlay, Pictures, Skybox};
 use roadgen_core::map::{Lane, Map, MapMetadata, Projection, Road, TrafficHandedness};
 use roadgen_core::scene::SceneSettings;
 use roadgen_core::semantics::{
@@ -95,6 +96,100 @@ fn scene(scene: &SceneSettings) -> v1::SceneSettings {
         }),
         buildings: scene.buildings,
         furniture: scene.furniture,
+        looks: scene
+            .looks
+            .iter()
+            .map(|(target, held)| look(target, held))
+            .collect(),
+        overlays: scene.overlays.iter().map(overlay).collect(),
+        environment: Some(environment(&scene.environment)),
+    }
+}
+
+fn pictures(pictures: &Pictures) -> v1::Pictures {
+    let held = pictures.clone();
+    v1::Pictures {
+        color: held.color,
+        normal: held.normal,
+        roughness: held.roughness,
+        metallic: held.metallic,
+        emission: held.emission,
+        opacity: held.opacity,
+    }
+}
+
+fn color([red, green, blue]: [f64; 3]) -> v1::Color {
+    v1::Color { red, green, blue }
+}
+
+fn look(target: &str, look: &Look) -> v1::Look {
+    v1::Look {
+        target: target.to_owned(),
+        color: look.color.map(color),
+        roughness: look.roughness,
+        metallic: look.metallic,
+        uv_scale: look.uv_scale,
+        pictures: Some(pictures(&look.pictures)),
+    }
+}
+
+fn overlay(overlay: &Overlay) -> v1::Overlay {
+    let [x, y] = overlay.position;
+    let [width, height] = overlay.size;
+    let classes = overlay.classes.as_ref().map(|held| v1::SemanticClasses {
+        classes: held
+            .iter()
+            .map(|&class| semantic_class(class) as i32)
+            .collect(),
+    });
+    let elements = overlay.elements.clone();
+    v1::Overlay {
+        id: overlay.id.clone(),
+        pictures: Some(pictures(&overlay.pictures)),
+        x,
+        y,
+        z: overlay.height,
+        width,
+        height,
+        heading: overlay.heading,
+        normal: overlay.normal.map(|[x, y, z]| v1::Vector3 { x, y, z }),
+        opacity: overlay.opacity,
+        roughness: overlay.roughness,
+        classes,
+        elements: elements.map(|names| v1::Names { names }),
+        reach: overlay.reach,
+    }
+}
+
+fn environment(held: &Environment) -> v1::Environment {
+    let files = |sky: &Option<Skybox>| sky.as_ref().map_or(Vec::new(), |sky| sky.files().to_vec());
+    v1::Environment {
+        skybox: files(&held.skybox),
+        rotation_deg: held.rotation_deg,
+        zenith: Some(color(held.zenith)),
+        horizon: Some(color(held.horizon)),
+        ground: Some(color(held.ground)),
+        cloudiness: held.cloudiness,
+        hdri: files(&held.hdri),
+        hdri_rotation_deg: held.hdri_rotation_deg,
+        background_strength: held.background_strength,
+        ambient_strength: held.ambient_strength,
+        sun: held.sun,
+        sun_azimuth_deg: held.sun_azimuth_deg,
+        sun_elevation_deg: held.sun_elevation_deg,
+        sun_strength: held.sun_strength,
+        sun_color: Some(color(held.sun_color)),
+        sun_angle_deg: held.sun_angle_deg,
+        sun_temperature_k: held.sun_temperature_k,
+        exposure: held.exposure,
+        view_transform: held.view_transform.clone(),
+        gamma: held.gamma,
+        white_balance_k: held.white_balance_k,
+        fog_density: held.fog_density,
+        fog_color: Some(color(held.fog_color)),
+        fog_volume: held.fog == Fog::Volume,
+        fog_height: held.fog_height,
+        fog_anisotropy: held.fog_anisotropy,
     }
 }
 

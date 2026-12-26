@@ -238,3 +238,65 @@ fn every_curve_carries_the_vertices_an_importer_needs() {
         }
     }
 }
+
+#[test]
+fn what_a_map_looks_like_comes_back_as_it_was_written() {
+    use roadgen_core::look::{Environment, Fog, Look, Overlay, Pictures, Skybox};
+    use roadgen_core::SemanticClass;
+
+    let pictures = Pictures {
+        color: Some("a.png".into()),
+        opacity: Some("/somewhere/else.png".into()),
+        ..Pictures::default()
+    };
+    let look = Look {
+        color: Some([0.1, 0.0, 1.0]),
+        metallic: Some(0.0),
+        pictures: pictures.clone(),
+        ..Look::default()
+    };
+    let overlay = |id: &str| Overlay {
+        id: id.to_owned(),
+        pictures: pictures.clone(),
+        position: [1.0, -2.0],
+        height: None,
+        size: [3.0, 4.0],
+        heading: 0.5,
+        normal: None,
+        opacity: 0.0,
+        roughness: Some(0.0),
+        classes: None,
+        elements: None,
+        reach: 2.0,
+    };
+    let on_a_wall = Overlay {
+        height: Some(0.0),
+        normal: Some([0.0, 1.0, 0.0]),
+        classes: Some(vec![SemanticClass::Building]),
+        elements: Some(vec!["asset/a".to_owned()]),
+        ..overlay("a")
+    };
+    let round = Environment {
+        skybox: Some(Skybox::Round("sky.hdr".into())),
+        fog: Fog::Volume,
+        hdri_rotation_deg: Some(0.0),
+        ..Environment::default()
+    };
+    let cube = Environment {
+        skybox: Some(Skybox::Cube(
+            ["a", "b", "c", "d", "e", "f"].map(String::from),
+        )),
+        sun: false,
+        ..Environment::default()
+    };
+    for environment in [round, cube] {
+        let mut map = scenarios::straight_road();
+        let mut scene = map.scene.clone();
+        scene.looks.insert("road".into(), look.clone());
+        // The order they are laid in is theirs, and not their names'.
+        scene.overlays = vec![overlay("z"), on_a_wall.clone()];
+        scene.environment = environment;
+        map.draw(scene).unwrap();
+        round_trip("dressed", &map);
+    }
+}
