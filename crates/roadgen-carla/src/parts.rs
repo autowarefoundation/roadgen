@@ -8,7 +8,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use std::{fs, io};
 
 use sha2::{Digest, Sha256};
@@ -48,6 +48,54 @@ pub(crate) fn parts_written(parts: &[Part]) -> Vec<Written> {
     parts.iter().map(|part| written(&part.path)).collect()
 }
 
+/// How long after it was written a file's time is trusted to tell it from one written
+/// again. A file's time moves on only with the clock's tick, of some milliseconds, or of
+/// seconds on some disks: a file written again within one, to the same length, has the
+/// same time and length as the one before it.
+const SETTLING: Duration = Duration::from_secs(2);
+
+/// What a model's files were when they were looked at, and when that was.
+#[derive(Debug, Clone)]
+pub(crate) struct Look {
+    own: Written,
+    parts: Vec<Written>,
+    at: SystemTime,
+}
+
+impl Look {
+    /// The file's own time is taken before it is read, so that one written meanwhile is
+    /// read again; `parts` are those of what was read.
+    pub(crate) fn before(path: &Path) -> (Written, SystemTime) {
+        (written(path), SystemTime::now())
+    }
+
+    pub(crate) fn of((own, at): (Written, SystemTime), parts: &[Part]) -> Look {
+        Look {
+            own,
+            parts: parts_written(parts),
+            at,
+        }
+    }
+
+    /// Whether the file and `parts` are still what they were, as far as can be told: a
+    /// file that had been written too short a time before it was looked at may have been
+    /// written again since, and is not taken to be.
+    pub(crate) fn holds(&self, path: &Path, parts: &[Part]) -> bool {
+        let settled = |written: &Written| match written {
+            Some((time, _)) => time
+                .checked_add(SETTLING)
+                .is_some_and(|time| time <= self.at),
+            None => true,
+        };
+        let own = written(path);
+        own.is_some()
+            && own == self.own
+            && parts_written(parts) == self.parts
+            && settled(&self.own)
+            && self.parts.iter().all(settled)
+    }
+}
+
 impl Files {
     /// Those of the model whose file has those bytes.
     pub fn of(path: &Path, bytes: &[u8]) -> Files {
@@ -76,23 +124,23 @@ impl Files {
     /// Those of the model in a file, which are looked at again only when one of them has
     /// been written since they last were.
     pub fn look(path: &Path) -> io::Result<Arc<Files>> {
-        type Seen = HashMap<PathBuf, (Written, Vec<Written>, Arc<Files>)>;
+        type Seen = HashMap<PathBuf, (Look, Arc<Files>)>;
         static SEEN: OnceLock<Mutex<Seen>> = OnceLock::new();
         let seen = || {
             let seen = SEEN.get_or_init(Mutex::default).lock();
             seen.expect("no thread panicked with it")
         };
         let path = std::path::absolute(path)?;
-        let own = written(&path);
         let held = seen().get(&path).cloned();
-        if let Some((was, parts, files)) = held {
-            if own.is_some() && was == own && parts == parts_written(&files.parts) {
+        if let Some((look, files)) = held {
+            if look.holds(&path, &files.parts) {
                 return Ok(files);
             }
         }
+        let before = Look::before(&path);
         let files = Arc::new(Files::of(&path, &fs::read(&path)?));
-        let parts = parts_written(&files.parts);
-        seen().insert(path, (own, parts, files.clone()));
+        let look = Look::of(before, &files.parts);
+        seen().insert(path, (look, files.clone()));
         Ok(files)
     }
 }
@@ -275,6 +323,33 @@ pub(crate) fn picture(rest: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_written_again_within_a_tick_of_the_clock_is_read_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("it.obj");
+        // Written twice to the same length within one tick: the same time, the same length.
+        fs::write(&path, "o stop\n").unwrap();
+        let time = fs::metadata(&path).unwrap().modified().unwrap();
+        let first = Files::look(&path).unwrap();
+        fs::write(&path, "o lamp\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        let second = Files::look(&path).unwrap();
+        assert_ne!(first.own, second.own);
+        assert_eq!(second.own, digest(b"o lamp\n"));
+        // Once it has settled, it is not read again.
+        let look = Look {
+            at: time + SETTLING,
+            ..Look::of((written(&path), time), &[])
+        };
+        assert!(look.holds(&path, &[]));
+        assert!(!Look::of((written(&path), time), &[]).holds(&path, &[]));
+    }
 
     #[test]
     fn a_uri_is_a_file_unless_it_is_the_data() {
