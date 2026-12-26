@@ -334,6 +334,12 @@ impl Mesh {
     /// texture laid on a road follows the road rather than the compass, and a lane
     /// that widens stretches its paint rather than repeating it mid-line.
     ///
+    /// `v` is zero on the left edge and grows towards it, negative across the
+    /// ribbon: along and to the left turn the way `x` and `y` do seen from the
+    /// side the ribbon faces, so a picture laid on it reads as drawn rather than
+    /// mirrored. Measured the other way, from the left edge to the right, every
+    /// image on a road came out as its mirror image, in Blender and in CARLA alike.
+    ///
     /// A rung where the two rails coincide is kept: a lane that tapers to nothing
     /// ends in degenerate triangles, and dropping them would leave a hole where the
     /// taper met its neighbour.
@@ -359,7 +365,7 @@ impl Mesh {
             self.positions.push(left[index]);
             self.uvs.push([u, 0.0]);
             self.positions.push(right[index]);
-            self.uvs.push([u, across / scale]);
+            self.uvs.push([u, -across / scale]);
         }
 
         for index in 0..rungs - 1 {
@@ -380,7 +386,8 @@ impl Mesh {
     ///
     /// Texture coordinates follow the ribbon as [`Mesh::strip`]'s do: `u` along
     /// its middle column, `v` across each rung by the distance from its left edge,
-    /// so a grid and a strip of the same road read the same.
+    /// negative towards the right as a strip's is, so a grid and a strip of the
+    /// same road read the same.
     pub fn grid(&mut self, rows: &[Vec<Point3>], slot: usize) {
         self.grid_from(rows, slot, 0.0);
     }
@@ -407,7 +414,7 @@ impl Mesh {
                     across += row[column - 1].distance_to(row[column]);
                 }
                 self.positions.push(row[column]);
-                self.uvs.push([along / scale, across / scale]);
+                self.uvs.push([along / scale, -across / scale]);
             }
         }
         let at = |row: usize, column: usize| base + (row * columns + column) as u32;
@@ -660,7 +667,45 @@ mod tests {
         let scale = MATERIALS[crate::materials::ASPHALT].texture.unwrap().scale;
         let last = mesh.uvs.last().unwrap();
         assert!((last[0] - 30.0 / scale).abs() < 1e-9);
-        assert!((last[1] - 4.0 / scale).abs() < 1e-9);
+        assert!((last[1] + 4.0 / scale).abs() < 1e-9);
+    }
+
+    /// Twice the signed area of a triangle's texture coordinates: positive when
+    /// they turn anticlockwise.
+    fn turn_in_uv(mesh: &Mesh, [a, b, c]: [u32; 3]) -> f64 {
+        let [a, b, c] = [a, b, c].map(|index| mesh.uvs[index as usize]);
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    }
+
+    #[test]
+    fn a_picture_on_a_strip_is_not_mirrored() {
+        // Every triangle faces up and turns anticlockwise seen from above; its
+        // texture coordinates have to turn the same way, or the picture is drawn
+        // as its mirror image.
+        let mut mesh = Mesh::new("t", Role::Road, 0);
+        mesh.strip(&rail(2.0), &rail(-2.0), 0);
+        for &triangle in &mesh.triangles {
+            assert!(turn_in_uv(&mesh, triangle) > 0.0, "a mirrored triangle");
+        }
+    }
+
+    #[test]
+    fn a_picture_on_a_grid_is_not_mirrored() {
+        let mut mesh = Mesh::new("t", Role::Road, 0);
+        let rows: Vec<Vec<Point3>> = (0..4)
+            .map(|x| {
+                (0..3)
+                    .map(|column| Point3::new(x as f64 * 10.0, 2.0 - column as f64 * 2.0, 0.0))
+                    .collect()
+            })
+            .collect();
+        mesh.grid(&rows, 0);
+        for normal in mesh.normals() {
+            assert!(normal.z > 0.99);
+        }
+        for &triangle in &mesh.triangles {
+            assert!(turn_in_uv(&mesh, triangle) > 0.0, "a mirrored triangle");
+        }
     }
 
     #[test]

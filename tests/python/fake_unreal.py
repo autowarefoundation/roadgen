@@ -22,13 +22,23 @@ class Thing:
 
 class Mesh(Thing):
     def __init__(self, name, slots):
-        held = [Thing(material_slot_name=s, imported_material_slot_name=s) for s in slots]
+        held = [
+            Thing(material_slot_name=s, imported_material_slot_name=s, material_interface=None)
+            for s in slots
+        ]
         super().__init__(name, static_materials=held, body_setup=Thing())
         self.materials, self.levels = {}, {}
+
+    def get_editor_property(self, name):
+        # As Unreal gives an array of structs: copies, which change nothing until set back.
+        if name == "static_materials":
+            return [Thing(slot.name, **slot.settings) for slot in self.settings[name]]
+        return super().get_editor_property(name)
 
     def set_material(self, index, material):
         slot = self.settings["static_materials"][index]
         self.materials[slot.settings["material_slot_name"]] = material
+        slot.settings["material_interface"] = material
 
 
 class Actor(Thing):
@@ -128,7 +138,7 @@ def editor(meshes):
     class Assets:
         does_asset_exist = staticmethod(lambda path: path in held)
         load_asset = staticmethod(lambda path: held.get(path))
-        save_loaded_asset = staticmethod(lambda asset: True)
+        save_loaded_asset = staticmethod(lambda asset, only_if_is_dirty=True: True)
 
     class Tools:
         @staticmethod
