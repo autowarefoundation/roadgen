@@ -406,11 +406,11 @@ def test_what_cannot_be_is_refused(town, look):
 
 
 def test_the_map_is_not_touched(town, look):
-    before = town.construction(), [mesh.digest for mesh in town.meshes()]
+    before = town.element_digests(), [mesh.digest for mesh in town.meshes()]
     look.add_ground("ground", (32, 0), (4, 3), pixel=0.05)
     drive(town, look, count=1)
     look.apply()
-    assert (town.construction(), [mesh.digest for mesh in town.meshes()]) == before
+    assert (town.element_digests(), [mesh.digest for mesh in town.meshes()]) == before
 
 
 def test_a_lens_is_looked_along_its_axis():

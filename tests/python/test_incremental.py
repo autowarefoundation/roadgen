@@ -235,14 +235,14 @@ def test_a_map_read_from_a_file_is_drawn_as_the_one_it_was_written_from(town, tm
 def test_nothing_changed_is_not_looked_at_again(town):
     manager = SceneManager(town, tile_size=100.0)
     manager.update()
-    state, revision = manager.state, town.revision
+    state, surface = manager.state, town.surface_revision
     assert not manager.update() and manager.state is state
     manager.set_look("road", color=(1, 0, 0))
     patch = manager.update()
     assert patch and "UPDATE_MESH" not in patch.counts()
-    assert town.revision == revision
+    assert town.surface_revision == surface
     town.update_lane("lane/far/0", width=3.9)
-    assert town.revision != revision and manager.update()
+    assert town.surface_revision != surface and manager.update()
 
 
 def test_a_picture_that_is_gone_is_said_to_be_every_time(town, tmp_path):

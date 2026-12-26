@@ -11,7 +11,7 @@ import roadgen
 from roadgen.frames import Camera, Transform
 from roadgen.modeling import Model, attach
 from roadgen.project import Project
-from roadgen.scene import SceneManager
+from roadgen.scene import SceneManager, _with_files
 
 
 def box(size=1.0):
@@ -236,7 +236,7 @@ def everything(project):
     return (
         project.map.element_digests(),
         project.manager.look().revision,
-        project.manager.settings()["looks"],
+        project.map.scene(),
         {name: camera.to_dict() for name, camera in project.cameras.items()},
     )
 
@@ -271,6 +271,32 @@ def test_a_transaction_in_another_goes_back_to_its_own_start(project):
                 project.map.update_lane("lane/main/1", width=3.9)
                 raise KeyError
         assert everything(project) == inner
+
+
+def test_a_project_whose_looks_were_the_scenes_is_opened_with_them(project):
+    project.save()
+    held = project.map.scene()
+    settings = json.loads(read(project, "project.json"))
+    construction = json.loads(read(project, "construction.json"))
+    # As the version before had them: beside the map, from the folder.
+    was = construction["construction"]["scene"]
+    said = {name: was.pop(name) for name in ("looks", "overlays", "environment")}
+    assert said["looks"] and said["overlays"] and said["environment"]["skybox"]
+    construction["version"] = 2
+    text = json.dumps(construction)
+    Path(project.path("construction.json")).write_text(text, encoding="utf-8")
+    settings["version"] = 2
+    settings["construction"]["sha256"] = project._digest("construction.json")
+    relative = _with_files(
+        {"looks": held["looks"], "overlays": held["overlays"]},
+        lambda file: str(Path(file).relative_to(project.directory)),
+    )
+    settings["scene"].update(relative)
+    Path(project.path("project.json")).write_text(json.dumps(settings), encoding="utf-8")
+    again = Project.open(project.directory)
+    assert again.map.scene() == held
+    again.save()
+    assert Project.open(project.directory).map.scene() == held
 
 
 # The past

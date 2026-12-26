@@ -39,6 +39,7 @@ mod construction;
 mod edit;
 mod frames;
 mod highway;
+mod looks;
 mod scene;
 mod trace;
 
@@ -624,7 +625,7 @@ impl PyMap {
         trace: roadgen_core::trace::Trace,
     ) -> Self {
         PyMap {
-            drawing: map.as_map().scene,
+            drawing: map.as_map().scene.clone(),
             ..PyMap::of(Source::Read {
                 map: Arc::new(map),
                 notes,
@@ -700,6 +701,19 @@ impl Source {
             Source::Read { map, .. } => &map.as_map().metadata,
         }
     }
+}
+
+/// What a package does not carry, as Python has it.
+fn told(py: Python<'_>, notices: Vec<roadgen_carla::Notice>) -> PyResult<Vec<Py<PyDict>>> {
+    let notices = notices.into_iter().map(|notice| {
+        let held = PyDict::new(py);
+        held.set_item("code", notice.code)?;
+        held.set_item("severity", if notice.error { "error" } else { "warning" })?;
+        held.set_item("about", notice.about)?;
+        held.set_item("message", notice.message)?;
+        Ok(held.unbind())
+    });
+    notices.collect()
 }
 
 #[pymethods]
@@ -2033,6 +2047,12 @@ impl PyMap {
     /// `set_scene(furniture=False)`, CARLA spawns its own blueprints at the signals, which the `.xodr` then
     /// places where the IR put the bar: over the middle of the lane.
     ///
+    /// The map's looks are materials that the package's script makes, and its overlays
+    /// thin meshes over what they are on. A look that changes only some of a surface keeps
+    /// the pictures of the rest where `textures`, a folder `fetch_textures` filled, has
+    /// them. `sky` writes the map's environment for the script to give the level: without
+    /// it, if it is any but the clear day a map starts with.
+    ///
     /// Also writes `<name>.carla.trace.json` in `directory` — the `.xodr`'s ids, as the
     /// OpenDRIVE export's, and the actor each light and sign became — unless `trace`
     /// is false. The meshes are not traced.
@@ -2052,7 +2072,8 @@ impl PyMap {
         sun_azimuth = None,
         trace = true,
         levels = false,
-        dressing = None,
+        textures = None,
+        sky = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn export_carla(
@@ -2073,7 +2094,8 @@ impl PyMap {
         sun_azimuth: Option<f64>,
         trace: bool,
         levels: bool,
-        dressing: Option<&str>,
+        textures: Option<PathBuf>,
+        sky: Option<bool>,
     ) -> PyResult<Py<PyDict>> {
         let mut config = self.carla_config(
             name,
@@ -2088,9 +2110,8 @@ impl PyMap {
         // What the package's script imports into, when the caller says now rather
         // than when running it.
         config.levels = levels;
-        if let Some(dressing) = dressing {
-            config.dressing = serde_json::from_str(dressing).map_err(value_error)?;
-        }
+        config.textures = textures;
+        config.sky = sky;
         config.carla_root = carla_root.or_else(|| std::env::var("CARLA_ROOT").ok());
         config.engine = engine.or_else(|| std::env::var("CARLA_UNREAL_ENGINE_PATH").ok());
         if let Some(sun_altitude) = sun_altitude {
@@ -2102,6 +2123,7 @@ impl PyMap {
         let map = self.built.as_ref().expect("just built");
         let (written, traced) =
             roadgen_carla::write_traced(map, &directory, &config).map_err(runtime_error)?;
+        let notices = told(py, roadgen_carla::notices(map, &config))?;
         if trace {
             // Named after the map, which names the `.xodr` and the `.fbx` too.
             let path = roadgen_trace::directory_sidecar(&directory, &config.map, &traced.format);
@@ -2132,6 +2154,9 @@ impl PyMap {
                 .as_ref()
                 .map(|path| path.to_string_lossy()),
         )?;
+        if let Some(path) = &written.sky {
+            report.set_item("sky", path.to_string_lossy())?;
+        }
         report.set_item("assets", written.assets)?;
         report.set_item(
             "assets_fbx",
@@ -2160,6 +2185,7 @@ impl PyMap {
                 .map(|entry| entry.path.clone())
                 .collect::<Vec<_>>(),
         )?;
+        report.set_item("notices", notices)?;
         Ok(report.into())
     }
 
@@ -2268,6 +2294,7 @@ impl PyMap {
         verge_width = None,
         ground_extent = None,
         furniture = None,
+        sky = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn carla_warnings(
@@ -2280,8 +2307,9 @@ impl PyMap {
         verge_width: Option<f64>,
         ground_extent: Option<f64>,
         furniture: Option<bool>,
+        sky: Option<bool>,
     ) -> PyResult<Vec<String>> {
-        let config = self.carla_config(
+        let mut config = self.carla_config(
             name,
             package,
             buildings,
@@ -2291,6 +2319,7 @@ impl PyMap {
             ground_extent,
             furniture,
         )?;
+        config.sky = sky;
         let map = self.built.as_ref().expect("just built");
         Ok(roadgen_carla::check(map, &config))
     }
@@ -2307,6 +2336,7 @@ impl PyMap {
         verge_width = None,
         ground_extent = None,
         furniture = None,
+        sky = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn carla_notices(
@@ -2320,8 +2350,9 @@ impl PyMap {
         verge_width: Option<f64>,
         ground_extent: Option<f64>,
         furniture: Option<bool>,
+        sky: Option<bool>,
     ) -> PyResult<Vec<Py<PyDict>>> {
-        let config = self.carla_config(
+        let mut config = self.carla_config(
             name,
             package,
             buildings,
@@ -2331,18 +2362,9 @@ impl PyMap {
             ground_extent,
             furniture,
         )?;
+        config.sky = sky;
         let map = self.built.as_ref().expect("just built");
-        let notices = roadgen_carla::notices(map, &config).into_iter();
-        notices
-            .map(|notice| {
-                let held = PyDict::new(py);
-                held.set_item("code", notice.code)?;
-                held.set_item("severity", if notice.error { "error" } else { "warning" })?;
-                held.set_item("about", notice.about)?;
-                held.set_item("message", notice.message)?;
-                Ok(held.unbind())
-            })
-            .collect()
+        told(py, roadgen_carla::notices(map, &config))
     }
 
     /// The GPUDrive scene as a JSON string, with the same arguments as
@@ -3525,7 +3547,7 @@ impl PyMap {
                 .map_err(value_error)?,
             Source::Read { map, .. } => (**map).clone(),
         };
-        map.as_map_mut().scene = self.drawing;
+        map.as_map_mut().scene = self.drawing.clone();
         // After the roads and before validation, which is the only moment buildings
         // can be generated: a lot is measured against generated geometry, and
         // validation has something to say about what comes out.

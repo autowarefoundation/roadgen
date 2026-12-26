@@ -276,6 +276,8 @@ class Map:
         kerb_height: Optional[float] = None,
         verge_width: Optional[float] = None,
         ground_extent: Optional[float] = None,
+        furniture: Optional[bool] = None,
+        sky: Optional[bool] = None,
     ) -> list[str]: ...
     def carla_notices(
         self,
@@ -287,6 +289,7 @@ class Map:
         verge_width: Optional[float] = None,
         ground_extent: Optional[float] = None,
         furniture: Optional[bool] = None,
+        sky: Optional[bool] = None,
     ) -> list[dict[str, Any]]:
         """`carla_warnings`, each as its `code`, `severity`, `about` and `message`."""
     def osm_warnings(self) -> list[str]: ...
@@ -405,7 +408,8 @@ class Map:
         sun_azimuth: Optional[float] = None,
         trace: bool = True,
         levels: bool = False,
-        dressing: Optional[str] = None,
+        textures: Optional[str] = None,
+        sky: Optional[bool] = None,
     ) -> dict[str, Any]: ...
     def meshes(
         self,
@@ -510,12 +514,63 @@ class Map:
     def surface(self) -> dict[str, float]:
         """Every setting `set_surface` takes, as it is."""
     def set_scene(
-        self, buildings: Optional[bool] = None, furniture: Optional[bool] = None
+        self,
+        buildings: Optional[bool] = None,
+        furniture: Optional[bool] = None,
+        like: Optional[Map] = None,
     ) -> None:
         """Whether the generated buildings are drawn, and the lights and signs: in every
-        scene of the map and everything it is exported to."""
+        scene of the map and everything it is exported to. Or all of `scene()` as it is of
+        another map, the one it is to be drawn `like`."""
     def scene(self) -> dict[str, Any]:
-        """How the map is drawn: its `surface`, `buildings` and `furniture`."""
+        """How the map is drawn: its `surface`, `buildings`, `furniture`, `looks`, `overlays`
+        and `environment`."""
+    def set_look(
+        self,
+        target: str,
+        color: Optional[tuple[float, float, float]] = None,
+        roughness: Optional[float] = None,
+        metallic: Optional[float] = None,
+        image: Optional[str] = None,
+        normal_image: Optional[str] = None,
+        roughness_image: Optional[str] = None,
+        uv_scale: Optional[float] = None,
+        metallic_image: Optional[str] = None,
+        emission_image: Optional[str] = None,
+        opacity_image: Optional[str] = None,
+    ) -> None:
+        """What a surface looks like, in every scene of the map and in CARLA's package, and
+        without changing its shape. `target` is one of `mesh_materials`, one of
+        `semantic_classes`, or the ID of an element or an asset; the last of those that says
+        something wins. Nothing given takes the look away."""
+    def looks(self) -> dict[str, dict[str, Any]]: ...
+    def set_overlay(
+        self,
+        overlay_id: str,
+        image: Optional[str] = None,
+        position: Optional[Sequence[float]] = None,
+        size: Optional[tuple[float, float]] = None,
+        heading: float = 0.0,
+        opacity: float = 1.0,
+        roughness: Optional[float] = None,
+        classes: Optional[Sequence[str]] = None,
+        elements: Optional[Sequence[str]] = None,
+        reach: float = 2.0,
+        normal: Optional[tuple[float, float, float]] = None,
+        normal_image: Optional[str] = None,
+        roughness_image: Optional[str] = None,
+        metallic_image: Optional[str] = None,
+        emission_image: Optional[str] = None,
+        opacity_image: Optional[str] = None,
+    ) -> None:
+        """Lays a picture on the ground, or with a `normal` on a wall: dirt, a patch, a tyre
+        mark. The same `overlay_id` again is the same overlay, changed."""
+    def remove_overlay(self, overlay_id: str) -> None: ...
+    def overlays(self) -> dict[str, dict[str, Any]]: ...
+    def set_environment(self, environment: Union[Environment, str]) -> None:
+        """The sky, the sun and the air the map is seen in: an `Environment` or the name of
+        a preset."""
+    def environment(self) -> Environment: ...
     def export_pointcloud_map(
         self,
         directory: str,
@@ -629,6 +684,8 @@ class Map:
     def to_autoware(self, points: Sequence[Point]) -> list[Point]:
         """Into the frame of the Lanelet2 nodes' `local_x`, `local_y`, `ele`."""
     def from_autoware(self, points: Sequence[Point]) -> list[Point]: ...
+    #: The folder that the names of the models' files and of the looks' pictures are found
+    #: from. Set it before them: what is named already is looked for in the new one.
     asset_root: str
     def add_asset(
         self,

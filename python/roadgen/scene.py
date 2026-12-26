@@ -18,13 +18,13 @@ values are a few hundred bytes an object and go in JSON; the meshes do not, and 
 through `SceneState.arrays`. `SceneState.write` puts both in a folder, for a program that
 RoadGen is not in, and `SceneState.read` has them back.
 
-What a surface looks like is the manager's as well: `set_look` puts other colours and
-pictures on a material, a class of things or one element, and `set_overlay` lays a picture
+What a surface looks like is the map's as well: `Map.set_look` puts other colours and
+pictures on a material, a class of things or one element, and `Map.set_overlay` lays a picture
 on the ground at a place on the map — dirt, a crack, tyre marks, an orthophoto. Neither
 moves a vertex, so neither makes a mesh anew.
 """
 
-import copy
+import collections.abc
 import hashlib
 import json
 import math
@@ -696,15 +696,69 @@ class DependencyGraph:
         return sorted(seen)
 
 
+class _Kept(collections.abc.MutableMapping):
+    """The looks or the overlays of a manager's map, as a dictionary that changes them."""
+
+    def __init__(self, manager, what):
+        self._manager, self._what = manager, what
+
+    def _all(self):
+        return getattr(self._manager.map, self._what)()
+
+    def __getitem__(self, name):
+        return self._all()[name]
+
+    def __iter__(self):
+        return iter(self._all())
+
+    def __len__(self):
+        return len(self._all())
+
+    def __setitem__(self, name, held):
+        road_map = self._manager.map
+        put = road_map.set_look if self._what == "looks" else road_map.set_overlay
+        put(name, **held)
+
+    def __delitem__(self, name):
+        if self._what == "overlays":
+            self._manager.map.remove_overlay(name)
+        elif name in self._all():
+            self._manager.map.set_look(name)
+        else:
+            raise KeyError(name)
+
+    def clear(self):
+        self.become({})
+
+    def become(self, held):
+        """Has all of these and no others."""
+        self._manager.map._put_looks(**{self._what: dict(held)})
+
+    def __repr__(self):
+        return repr(self._all())
+
+
+def _sorted_looks(looks, materials, classes):
+    """The targets of the looks by what they are."""
+    out = {"material": set(), "class": set(), "element": set(), "asset": set()}
+    for name in looks:
+        kind = "asset" if name.startswith("asset/") else "element"
+        kind = "material" if name in materials else "class" if name in classes else kind
+        out[kind].add(name)
+    return out
+
+
 class SceneManager:
     """Keeps the scene of a map. `state` is the one last seen; `update` looks again.
 
     `tile_size` cuts the generated meshes into squares of the plan that many metres
     across: what an edit changes is then the squares it is in, and `region` can leave the
-    rest out. `textures` is a folder `fetch_textures` filled. `buildings` and `furniture`,
-    true or false, are the map's own, as `Map.set_scene` has them: given here, they are set
-    there, so that whatever the map is exported to is this scene. `environment` is an `Environment` or the name of a preset. `detail`
-    is a `Detail`, for a scene that is more than can be drawn at once: `state` is then what
+    rest out. `textures` is a folder `fetch_textures` filled.
+
+    How the map is drawn and what it looks like is the map's own: `buildings` and
+    `furniture`, true or false, and the `environment`, an `Environment` or the name of a
+    preset. Given here they are set there, as the looks and the overlays are, so that
+    whatever the map is exported to is this scene. `detail` is a `Detail`, for a scene that is more than can be drawn at once: `state` is then what
     that leaves of it for the cameras a scene has, and `whole` is all of it.
     """
 
@@ -712,7 +766,7 @@ class SceneManager:
         self,
         road_map,
         tile_size=None,
-        environment="clear",
+        environment=None,
         textures=None,
         buildings=None,
         furniture=None,
@@ -721,18 +775,14 @@ class SceneManager:
         detail=None,
     ):
         from .detail import Levels
-        from .environment import Environment
 
-        if isinstance(environment, str):
-            environment = Environment.preset(environment)
         self.map = road_map
         self.tile_size = None if tile_size is None else float(tile_size)
-        self.environment = environment
+        if environment is not None:
+            self.environment = environment
         self.textures = None if textures is None else os.path.abspath(os.fspath(textures))
         self.buildings, self.furniture = buildings, furniture
         self.region = region
-        self.looks = {}
-        self.overlays = {}
         self.detail, self._eyes = detail, []
         # What everything is called in the masks.
         self.numbers = Numbers()
@@ -748,16 +798,16 @@ class SceneManager:
         # What the last look was at, what was seen, and the files that were read for it.
         self._seen = (None, None)
         self._read = {}
+        # The map as it was in the `state`.
+        self._at = None
 
     def settings(self):
-        """Everything it was told, as plain values: `from_settings` has it again."""
+        """Everything it was told that is not the map's, as plain values: `from_settings`
+        has it again."""
         return {
             "tile_size": self.tile_size,
-            "environment": self.environment.to_dict(),
             "textures": self.textures,
             "region": self.region,
-            "looks": copy.deepcopy(self.looks),
-            "overlays": copy.deepcopy(self.overlays),
             "detail": None if self.detail is None else self.detail.to_dict(),
         }
 
@@ -769,20 +819,24 @@ class SceneManager:
         settings = dict(settings)
         if settings.get("detail") is not None:
             settings["detail"] = Detail.from_dict(settings["detail"])
+        # Those of before all that was the map's, which are now put there: into a map that
+        # says nothing of it itself.
         looks, overlays = settings.pop("looks", {}), settings.pop("overlays", {})
-        if "environment" in settings:
-            settings["environment"] = Environment.from_dict(settings["environment"])
+        environment = Environment.from_dict(settings.pop("environment", {}))
+        plain = road_map.environment() == Environment()
+        if plain and not road_map.looks() and not road_map.overlays():
+            road_map._put_looks(looks, overlays)
+            road_map.set_environment(environment)
         manager = cls(road_map, cache=cache, **settings)
-        manager.looks.update(looks)
-        manager.overlays.update(overlays)
         return manager
 
     def take_settings(self, settings):
         """Has it told what `settings` gave, and nothing else: `state` stays the scene
         last seen, so that the next `update` is from it."""
         told = SceneManager.from_settings(self.map, settings)
-        for name in settings:
-            setattr(self, name, getattr(told, name))
+        for name in ("tile_size", "textures", "region", "detail"):
+            if name in settings:
+                setattr(self, name, getattr(told, name))
 
     # How it is drawn, which is for the map to say
 
@@ -809,154 +863,61 @@ class SceneManager:
     def furniture(self, drawn):
         self.map.set_scene(furniture=drawn)
 
-    # What it looks like
+    # What it looks like, which is the map's too
 
-    def set_look(
-        self,
-        target,
-        color=None,
-        roughness=None,
-        metallic=None,
-        image=None,
-        normal_image=None,
-        roughness_image=None,
-        uv_scale=None,
-        metallic_image=None,
-        emission_image=None,
-        opacity_image=None,
-    ):
-        """What a surface looks like, in place of what was said of it before, and without
-        changing its shape. `target` is one of `roadgen.mesh_materials`, one of
-        `roadgen.semantic_classes`, the ID of an element — whose triangles alone it is
-        then for — or an asset's. The last of those that says something wins.
+    @property
+    def environment(self):
+        """The `Environment` the map is seen in: `Map.set_environment`."""
+        return self.map.environment()
 
-        `color` is linear RGB, and `image` a picture laid by the mesh's own UVs, which on
-        generated ground are in metres along and across; `uv_scale` lays it that many
-        times as large. The other pictures are of what they are called. Nothing given takes
-        the look away."""
-        look = {}
-        if color is not None:
-            look["color"] = [float(value) for value in color]
-        for name, value in (
-            ("roughness", roughness),
-            ("metallic", metallic),
-            ("uv_scale", uv_scale),
-        ):
-            if value is not None:
-                look[name] = float(value)
-        look.update(
-            _pictures(
-                image=image,
-                normal_image=normal_image,
-                roughness_image=roughness_image,
-                metallic_image=metallic_image,
-                emission_image=emission_image,
-                opacity_image=opacity_image,
-            )
-        )
-        self._target(target)
-        if look:
-            self.looks[target] = look
-        else:
-            self.looks.pop(target, None)
+    @environment.setter
+    def environment(self, environment):
+        self.map.set_environment(environment)
 
-    def _target(self, name):
-        from ._roadgen import mesh_materials, semantic_classes
+    @property
+    def looks(self):
+        """The map's looks by their targets, to read and to change: `Map.set_look`."""
+        return _Kept(self, "looks")
 
-        if name in mesh_materials():
-            return "material"
-        if name in semantic_classes():
-            return "class"
-        if name.startswith("asset/"):
-            return "asset"
-        if "/" in name:
-            return "element"
-        raise ValueError("%r is no material, no semantic class and no element's ID" % name)
+    @looks.setter
+    def looks(self, looks):
+        self.looks.become(looks)
 
-    def set_overlay(
-        self,
-        overlay_id,
-        image=None,
-        position=None,
-        size=None,
-        heading=0.0,
-        opacity=1.0,
-        roughness=None,
-        classes=None,
-        elements=None,
-        reach=2.0,
-        normal=None,
-        normal_image=None,
-        roughness_image=None,
-        metallic_image=None,
-        emission_image=None,
-        opacity_image=None,
-    ):
-        """Lays a picture on the ground, straight down: `position` is its middle on the
-        map, `(x, y)` or `(x, y, z)`; `size` its width and height in metres, the top of
-        the picture towards `heading`, radians anticlockwise from east, so that `pi / 2`
-        is north up. Its own transparency is kept, and `opacity` multiplies it.
-        `roughness` is what the ground is where the picture is: low for oil or water. The
-        other pictures are of what they are called, each with its own transparency; a
-        `normal_image` is of directions in the picture's frame, right, up and out of it.
+    @property
+    def overlays(self):
+        """The map's overlays by their IDs, to read and to change: `Map.set_overlay`."""
+        return _Kept(self, "overlays")
 
-        It is on what is of `classes` — whatever is walked or driven on, unless said — or
-        draws one of `elements`, and with a `z`, on what is within `reach` of it: the
-        road on the bridge and not the one below. With a `normal` it is laid on what faces
-        that way instead, a wall, with its top up. The same `overlay_id` again is the same
-        overlay, changed. No mesh is, and of what the map is exported to only this manager's
-        `export_carla` has it.
-        """
-        from ._roadgen import semantic_classes
+    @overlays.setter
+    def overlays(self, overlays):
+        self.overlays.become(overlays)
 
-        position = [float(value) for value in position or ()]
-        size = [float(value) for value in size or ()]
-        if len(position) not in (2, 3) or len(size) != 2 or min(size) <= 0.0:
-            raise ValueError("an overlay has a position and a width and a height")
-        pictures = _pictures(
-            image=image,
-            normal_image=normal_image,
-            roughness_image=roughness_image,
-            metallic_image=metallic_image,
-            emission_image=emission_image,
-            opacity_image=opacity_image,
-        )
-        if not pictures:
-            raise ValueError("an overlay has a picture")
-        turned = {}
-        if normal is not None:
-            turned["normal"] = [float(value) for value in normal]
-            if len(position) != 3 or len(turned["normal"]) != 3 or not any(turned["normal"]):
-                raise ValueError("an overlay with a normal has a position (x, y, z)")
-        unknown = set(classes or ()) - set(semantic_classes())
-        if unknown:
-            raise ValueError("no semantic classes %s" % sorted(unknown))
-        self.overlays[str(overlay_id)] = {
-            **pictures,
-            **turned,
-            "position": position,
-            "size": size,
-            "heading": float(heading),
-            "opacity": float(opacity),
-            "roughness": None if roughness is None else float(roughness),
-            "classes": sorted(classes) if classes is not None else None,
-            "elements": sorted(elements) if elements is not None else None,
-            "reach": float(reach),
-        }
+    def set_look(self, target, *args, **settings):
+        """What a surface looks like, without changing its shape: `Map.set_look`."""
+        self.map.set_look(target, *args, **settings)
+
+    def set_overlay(self, overlay_id, *args, **settings):
+        """Lays a picture on what is there: `Map.set_overlay`."""
+        self.map.set_overlay(overlay_id, *args, **settings)
 
     def remove_overlay(self, overlay_id):
-        del self.overlays[overlay_id]
+        self.map.remove_overlay(overlay_id)
 
     # Into CARLA
 
-    def export_carla(self, directory, sky=None, **settings):
+    def export_carla(self, directory, **settings):
         """Writes the CARLA package of the map as `Map.export_carla` does, whose `settings`
-        it takes, with what the scene has and the map does not: the looks, the overlays and
-        the environment: with `sky`, or if it is another than "clear". What it returns has
-        the `notices` too, of all that is not carried."""
-        from .dressing import export
-
-        return export(self, directory, sky=sky, **settings)
+        it takes. The `notices` say too when what is open in Blender is of before."""
+        settings.setdefault("textures", self.textures)
+        report = self.map.export_carla(os.fspath(directory), **settings)
+        if self.behind():
+            text = (
+                "the map was changed after the scene was last updated: the package has the map "
+                "as it is, and what is open in Blender does not until `update()`"
+            )
+            said = {"code": "scene-is-older", "severity": "warning", "about": None}
+            report["notices"].append({**said, "message": text})
+        return report
 
     # Looking again
 
@@ -967,7 +928,7 @@ class SceneManager:
         those of the last time; `whole` has all of the scene in spite of it.
 
         Another map is drawn as it says itself (`Map.scene`), whatever the one before
-        said."""
+        said: `other.set_scene(like=road_map)` has it say the same."""
         if road_map is not None and road_map is not self.map:
             self.map = road_map
             self._joined = {}
@@ -979,7 +940,7 @@ class SceneManager:
         patch = ScenePatch.between(self.state, state)
         self._count += 1
         patch.order = self._name, self._count
-        self.state = state
+        self.state, self._at = state, (id(self.map), self.map.revision)
         return patch
 
     def look(self, cameras=None):
@@ -1016,9 +977,8 @@ class SceneManager:
         return state
 
     def behind(self):
-        """Whether the map is another than the one last looked at."""
-        seen = self._seen[0]
-        return seen is not None and seen[:2] != (id(self.map), self.map.revision)
+        """Whether the map is another than the `state` is of."""
+        return self._at is not None and self._at != (id(self.map), self.map.revision)
 
     def _look(self, last):
         """The scene as a `SceneState`, with what is as it was in the `last`."""
@@ -1030,8 +990,9 @@ class SceneManager:
         known = mesh_materials()
         base = {}
         materials = {}
-        looked = self._sorted_looks()
-        overlays = [self._overlay(name, held) for name, held in self.overlays.items()]
+        said = road_map.looks()
+        looked = _sorted_looks(said, known, classes)
+        overlays = [self._overlay(name, held) for name, held in road_map.overlays().items()]
 
         def wear(name, looks, laid):
             """The key of a material so changed, which is among `materials` from now."""
@@ -1045,13 +1006,13 @@ class SceneManager:
                     base[name] = self._material(known[name])
                 look = {**base[name], "overlays": laid}
                 for target in looks:
-                    look = self._dressed(look, self.looks[target])
+                    look = self._dressed(look, said[target])
                 materials[key] = look
             return key
 
         worn = {
             target: self._dressed({"images": {}, "overlays": []}, change)
-            for target, change in self.looks.items()
+            for target, change in said.items()
         }
         told = _digest([worn, overlays, evidence, self.textures, self._textures()])
         by, seen, before = self._given
@@ -1077,8 +1038,7 @@ class SceneManager:
                 "tile": None if mesh.tile is None else list(mesh.tile),
                 "elements": elements,
                 "materials": [
-                    wear(name, ([name] if name in self.looks else []) + whole, laid)
-                    for name in slots
+                    wear(name, ([name] if name in said else []) + whole, laid) for name in slots
                 ],
                 "mesh": mesh.digest,
                 "bounds": [list(corner) for corner in mesh.bounds],
@@ -1087,7 +1047,7 @@ class SceneManager:
             }
             own = {
                 element: [
-                    wear(name, ([name] if name in self.looks else []) + whole + [element], laid)
+                    wear(name, ([name] if name in said else []) + whole + [element], laid)
                     for name in slots
                 ]
                 for element in elements
@@ -1109,7 +1069,7 @@ class SceneManager:
         meshes = {entry["mesh"]: mesh for entry, _, mesh in given.values()}
         for _, worn, _ in given.values():
             materials.update(worn)
-        self._assets(objects, materials, meshes, classes, evidence)
+        self._assets(objects, materials, meshes, classes, evidence, said)
         latitude, longitude, altitude = road_map.origin
         document = {
             "format": FORMAT,
@@ -1141,12 +1101,6 @@ class SceneManager:
             for held in os.scandir(self.textures)
             if held.is_file()
         )
-
-    def _sorted_looks(self):
-        out = {"material": set(), "class": set(), "element": set(), "asset": set()}
-        for target in self.looks:
-            out[self._target(target)].add(target)
-        return out
 
     def _material(self, material):
         look = {
@@ -1200,7 +1154,7 @@ class SceneManager:
             self._files[file] = held
         return held[1]
 
-    def _assets(self, objects, materials, meshes, classes, evidence):
+    def _assets(self, objects, materials, meshes, classes, evidence, looks):
         states = self.map.asset_states(self.region)
         # The meshes made for the assets are asked for only where they are not the ones
         # that were made last time.
@@ -1275,8 +1229,8 @@ class SceneManager:
             hung = [ground for ground in held["grounds"] if ground.startswith("asset/")]
             if hung:
                 entry["grounds"] = hung
-            if name in self.looks:
-                entry["look"] = self._dressed({"images": {}, "overlays": []}, self.looks[name])
+            if name in looks:
+                entry["look"] = self._dressed({"images": {}, "overlays": []}, looks[name])
             if own is not None:
                 self._made(entry, own, materials, meshes)
             objects[name] = entry
@@ -1449,18 +1403,6 @@ def _encoded(light):
     return numpy.where(light <= 0.0031308, light * 12.92, 1.055 * light ** (1 / 2.4) - 0.055)
 
 
-def _existing(file):
-    file = os.path.abspath(os.fspath(file))
-    if not os.path.isfile(file):
-        raise FileNotFoundError(file)
-    return file
-
-
-def _pictures(**files):
-    """Those of a look's pictures that are given, by their keyword."""
-    return {name: _existing(file) for name, file in files.items() if file is not None}
-
-
 def _touches(bounds, region):
     low, high = bounds
     west, south, east, north = region
@@ -1522,7 +1464,7 @@ def _worn_by(overlay, kind, elements):
     """Whether an overlay is for what is of that class and those elements, anywhere."""
     if overlay["elements"] is not None:
         return bool(set(overlay["elements"]).intersection(elements))
-    return kind in (overlay["classes"] or _GROUND)
+    return kind in (_GROUND if overlay["classes"] is None else overlay["classes"])
 
 
 def _under(overlay, kind, elements, bounds):

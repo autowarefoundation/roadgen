@@ -805,7 +805,7 @@ impl Palette {
 
     /// `under` with a look, as a paint of that name; which it is. What FBX can say of it is
     /// its colour.
-    pub fn look(
+    pub(crate) fn look(
         &mut self,
         name: &str,
         look: &Look,

@@ -153,7 +153,7 @@ fn the_surface_covers_the_road_network_it_was_built_from() {
     assert!(surface.min.x >= network.min.x - reach);
     assert!(surface.max.x <= network.max.x + reach);
     // Without it, the verge is the only thing beyond the road.
-    let mut scene = map.scene;
+    let mut scene = map.scene.clone();
     scene.surface.ground_extent = 0.0;
     map.draw(scene).expect("a map with no land past its verges");
     let surface = redraw(&map, &config).bounds().expect("a surface");
@@ -194,7 +194,7 @@ fn the_land_goes_out_as_far_as_a_lidar_does() {
 #[test]
 fn a_map_with_no_verge_stops_where_the_road_stops() {
     let mut map = scenarios::straight_road();
-    let mut scene = map.scene;
+    let mut scene = map.scene.clone();
     (scene.surface.verge_width, scene.surface.ground_extent) = (0.0, 0.0);
     map.draw(scene).expect("a map with no land");
     let config = PackageConfig::for_map(&map);

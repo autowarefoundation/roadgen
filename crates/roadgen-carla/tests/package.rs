@@ -1026,7 +1026,7 @@ fn a_package_without_furniture_leaves_the_signals_where_the_ir_put_them() {
     let mut map = signalised("Town01");
     map.draw(SceneSettings {
         furniture: false,
-        ..map.scene
+        ..map.scene.clone()
     })
     .expect("nothing wrong with that");
     let directory = tempfile::tempdir().expect("a temporary directory");

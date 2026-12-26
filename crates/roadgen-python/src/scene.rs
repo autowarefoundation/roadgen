@@ -25,7 +25,7 @@ use roadgen_core::geometry::Point3;
 use roadgen_core::scene::{SceneSettings, SurfaceConfig};
 use roadgen_core::semantics::SemanticClass;
 
-use crate::{value_error, PyMap};
+use crate::{next_revision, value_error, PyMap};
 
 /// One mesh of the map's scene, in the map's own frame: metres, right-handed, `x`
 /// east, `y` north, `z` up, faces anticlockwise seen from outside.
@@ -474,15 +474,18 @@ impl PyMap {
 
 impl PyMap {
     /// Has the map drawn that way.
-    fn draw(&mut self, drawing: SceneSettings) {
+    pub(crate) fn draw(&mut self, drawing: SceneSettings) {
         if drawing == self.drawing {
             return;
         }
         let moved = drawing.surface.ground_fixed != self.drawing.surface.ground_fixed;
-        self.drawing = drawing;
+        let same = drawing.has_the_shape_of(&self.drawing);
+        self.drawing = drawing.clone();
         // The land goes by where its points are, and nothing else of the map by any of it.
         let built = self.built.as_mut().filter(|_| !moved);
         match built.map(|built| Arc::make_mut(built).draw(drawing)) {
+            // What is generated has the same shape in any look.
+            _ if same => self.revision = next_revision(),
             Some(Ok(())) => {
                 self.fingerprint = None;
                 self.redraw();
@@ -678,29 +681,44 @@ impl PyMap {
         }
         self.draw(SceneSettings {
             surface: config,
-            ..self.drawing
+            ..self.drawing.clone()
         });
         Ok(())
     }
 
     /// Whether the generated `buildings` are drawn, and the traffic lights and signs, the
     /// `furniture`: in every scene of the map and everything it is exported to. What is not
-    /// given stays.
-    #[pyo3(signature = (buildings = None, furniture = None))]
-    fn set_scene(&mut self, buildings: Option<bool>, furniture: Option<bool>) {
+    /// given stays, or is as it is of another map, the one it is to be drawn `like`: that
+    /// one's surface, its looks, its overlays and its sky too. So has a map that was made
+    /// anew what was said of the one before.
+    #[pyo3(signature = (buildings = None, furniture = None, like = None))]
+    fn set_scene(
+        &mut self,
+        buildings: Option<bool>,
+        furniture: Option<bool>,
+        like: Option<PyRef<'_, PyMap>>,
+    ) -> PyResult<()> {
+        if let Some(like) = like {
+            let mut drawing = like.drawing.clone();
+            self.rename(&mut drawing, &like.asset_root, &self.asset_root)?;
+            self.draw(drawing);
+        }
         self.draw(SceneSettings {
             buildings: buildings.unwrap_or(self.drawing.buildings),
             furniture: furniture.unwrap_or(self.drawing.furniture),
-            ..self.drawing
+            ..self.drawing.clone()
         });
+        Ok(())
     }
 
-    /// How the map is drawn: `surface`, which is `surface()`, `buildings` and `furniture`.
+    /// How the map is drawn: `surface`, which is `surface()`, `buildings` and `furniture`;
+    /// and what it looks like: `looks`, `overlays` and `environment`, which are too.
     fn scene<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let out = PyDict::new(py);
         out.set_item("surface", self.surface(py)?)?;
         out.set_item("buildings", self.drawing.buildings)?;
         out.set_item("furniture", self.drawing.furniture)?;
+        self.put_looks(&out)?;
         Ok(out)
     }
 

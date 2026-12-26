@@ -4,11 +4,14 @@ and held against the scene that Blender is given, corner by corner."""
 import json
 import pathlib
 import re
+import struct
+import zlib
 
 import numpy
 import pytest
 
 import roadgen
+from roadgen.environment import Environment
 from roadgen.modeling import Model, attach
 from roadgen.scene import SceneManager
 
@@ -266,6 +269,163 @@ def test_what_a_scene_is_told_of_its_map_is_told_the_map(town):
     # As one that was written down before has them.
     SceneManager.from_settings(town, {"buildings": "in_map", "furniture": None})
     assert town.scene()["buildings"] is town.scene()["furniture"] is True
+
+
+def picture(path, shade=9):
+    """A picture four texels wide, which is all that is asked of it."""
+    raw = b"".join(b"\0" + bytes((shade, shade, shade)) * 4 for _ in range(4))
+
+    def chunk(kind, data):
+        length, check = struct.pack(">I", len(data)), struct.pack(">I", zlib.crc32(kind + data))
+        return length + kind + data + check
+
+    head = struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0)
+    parts = chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + parts)
+    return path
+
+
+def dressed(m, folder):
+    """The town with a look of every kind, both kinds of overlay and a sky of its own."""
+    attach(m, "kiosk", box(), position=(-60, -20, 0))
+    m.set_look("road", image=picture(folder / "road.png"), roughness=0.9, uv_scale=2.0)
+    m.set_look("asset/kiosk", color=(1, 0, 0))
+    m.set_look(SIGN, metallic=0.4)
+    m.set_overlay("stain", picture(folder / "stain.png", 3), (-50, 0), (4, 2), heading=0.4)
+    m.set_overlay(
+        "poster", picture(folder / "stain.png", 3), (-60, -21, 1), (1, 1), normal=(0, -1, 0),
+        classes=["other"], elements=["asset/kiosk"], roughness=0.1,
+    )  # fmt: skip
+    (folder / "sky.hdr").write_bytes(b"#?RADIANCE\n")
+    sky = {"skybox": folder / "sky.hdr", "sun": True, "sun_temperature_k": 3100.0}
+    m.set_environment(Environment(**sky, fog="volume", fog_density=0.013, hdri_rotation_deg=7))
+
+
+def files_of(folder):
+    held = (path for path in pathlib.Path(folder).rglob("*") if path.is_file())
+    return {str(path.relative_to(folder)): path.read_bytes() for path in held}
+
+
+def test_what_a_map_looks_like_is_in_it_too(town, tmp_path):
+    dressed(town, tmp_path)
+    manager = SceneManager(town)
+    scene = manager.whole().revision
+    package = manager.export_carla(str(tmp_path / "a"))
+    # The map by itself is all that an export needs.
+    alone = town.export_carla(str(tmp_path / "b"))
+    assert files_of(tmp_path / "a") == files_of(tmp_path / "b")
+    assert town.carla_notices() == package["notices"] == alone["notices"]
+    codes = [notice["code"] for notice in alone["notices"]]
+    assert "sky-not-the-weathers" in codes and alone["sky"]
+    told = json.loads(pathlib.Path(alone["sky"]).read_text())
+    assert told["skybox"] == "Textures/sky.hdr"
+    assert told["sun_color"] == pytest.approx(town.environment().sun_light(), abs=1e-12)
+
+    town.export_proto(str(tmp_path / "town.pb"))
+    for other in (
+        roadgen.read_proto(str(tmp_path / "town.pb")),
+        roadgen.read_construction(town.construction()),
+    ):
+        other.asset_root = tmp_path
+        assert other.scene() == town.scene()
+        assert list(other.overlays()) == ["stain", "poster"]
+        assert SceneManager(other).whole().revision == scene
+    # A folder that is somewhere else is the same: nothing in it is named by where it was.
+    assert str(tmp_path) not in town.construction()
+
+
+def test_a_look_makes_no_mesh_again_and_a_wrong_one_changes_nothing(town, tmp_path):
+    town.meshes()
+    surface, revision = town.surface_revision, town.revision
+    town.set_look("road", roughness=0.5)
+    assert town.surface_revision == surface and town.revision != revision
+    was = town.scene()
+    for wrong in (
+        lambda: town.set_look("tarmac", roughness=0.5),
+        lambda: town.set_look("road", roughness=float("nan")),
+        lambda: town.set_look("road", image=tmp_path / "none.png"),
+        lambda: town.set_overlay("o", None, (0, 0), (1, 1)),
+        lambda: town.set_overlay("o", picture(tmp_path / "o.png"), (0, 0), (1, 0)),
+        lambda: town.set_overlay("o", tmp_path / "o.png", (0, 0), (1, 1), normal=(0, 1, 0)),
+        lambda: town.set_overlay("o", tmp_path / "o.png", (0, 0), (1, 1), classes=["tarmac"]),
+        lambda: town.set_environment("noon"),
+        lambda: town.remove_overlay("o"),
+    ):
+        with pytest.raises((ValueError, KeyError, FileNotFoundError)):
+            wrong()
+    assert town.scene() == was
+
+
+def test_a_picture_that_is_gone_takes_no_look_with_it(town, tmp_path):
+    from roadgen.project import Project
+
+    dressed(town, tmp_path)
+    manager = SceneManager(town)
+    held = town.scene()
+    (tmp_path / "road.png").unlink()
+    with pytest.raises(FileNotFoundError):
+        Project(tmp_path / "place", manager, []).save()
+    assert town.scene() == held
+    # Said when it is looked at, and not when it is only told again.
+    settings = {"looks": held["looks"], "overlays": held["overlays"]}
+    town.set_scene(like=roadgen.Map())
+    manager = SceneManager.from_settings(town, settings)
+    assert town.looks() == held["looks"] and town.overlays() == held["overlays"]
+    with pytest.raises(FileNotFoundError):
+        manager.whole()
+    manager.looks = {"road": {"roughness": 0.5}}
+    with pytest.raises(ValueError):
+        manager.looks = {"road": {"roughness": 0.1}, "tarmac": {"roughness": 0.5}}
+    assert town.looks()["road"]["roughness"] == 0.5 and len(town.looks()) == 1
+
+
+def test_an_overlay_is_in_the_package_on_a_sign_too(town, tmp_path):
+    (sign,) = [mesh for mesh in town.meshes() if SIGN in mesh.elements]
+    low, high = numpy.array(sign.bounds)
+    middle = tuple((low + high) / 2)
+    town.set_overlay(
+        "sticker", picture(tmp_path / "s.png"), middle, (9, 9), normal=(1, 0, 0),
+        classes=[sign.semantic_class], reach=9,
+    )  # fmt: skip
+    town.set_overlay("odd", picture(tmp_path / "s.webp"), (-50, 0), (2, 2), classes=[])
+    before = town.export_carla(str(tmp_path / "a"))
+    said = [notice for notice in before["notices"] if notice["code"] == "picture-format"]
+    assert len(said) == 1 and "overlay odd" in said[0]["message"]
+    # No classes are the ground, as if none had been said.
+    assert town.overlays()["odd"]["classes"] is None
+    laid = pathlib.Path(before["furniture"]).read_text()
+    assert f"town_Overlay_0_{sign.semantic_class}" in laid and "town_Overlay_1_road" in laid
+
+
+def test_a_map_made_anew_is_drawn_as_the_one_before(town, tmp_path):
+    dressed(town, tmp_path)
+    town.set_scene(furniture=False)
+    town.set_surface(kerb_height=0.3)
+    other = roadgen.Map(name="town")
+    other.asset_root = tmp_path / "elsewhere"
+    other.set_scene(like=town)
+    assert other.scene() == town.scene()
+
+
+def test_looks_that_a_manager_was_told_before_they_were_the_maps_are_the_maps(town, tmp_path):
+    dressed(town, tmp_path)
+    held = town.scene()
+    old = {
+        "tile_size": 50.0,
+        "looks": held["looks"],
+        "overlays": held["overlays"],
+        "environment": held["environment"].to_dict(),
+    }
+    town.set_scene(like=roadgen.Map())
+    assert not town.looks() and not town.overlays() and town.environment() == Environment()
+    manager = SceneManager.from_settings(town, old)
+    assert town.scene() == held
+    # They can be changed as the dictionaries they were.
+    manager.looks.pop("road")
+    manager.overlays.clear()
+    assert set(town.looks()) == {"asset/kiosk", SIGN} and not town.overlays()
+    with pytest.raises(KeyError):
+        del manager.looks["road"]
 
 
 def test_what_blender_has_open_is_what_carla_is_given(town, tmp_path):

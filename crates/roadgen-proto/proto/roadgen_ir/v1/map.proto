@@ -217,6 +217,125 @@ message SceneSettings {
   // Whether the generated buildings are drawn, and the traffic lights and signs.
   bool buildings = 2;
   bool furniture = 3;
+  // The surfaces that are to look otherwise than they would. Nothing of them, or of what
+  // is after them, changes a triangle.
+  repeated Look looks = 4;
+  // The pictures laid over them, each over those before it.
+  repeated Overlay overlays = 5;
+  // The sky, the light and the air. A document without it has a clear day.
+  Environment environment = 6;
+}
+
+// The pictures a surface is made of. Each is a file, named as an asset's `uri` is: from the
+// folder the assets are kept in, or by a path of its own.
+message Pictures {
+  optional string color = 1;
+  optional string normal = 2;
+  optional string roughness = 3;
+  optional string metallic = 4;
+  optional string emission = 5;
+  optional string opacity = 6;
+}
+
+// Linear RGB.
+message Color {
+  double red = 1;
+  double green = 2;
+  double blue = 3;
+}
+
+// What a surface looks like. What is not said is as it would be without it.
+message Look {
+  // A material's name, a semantic class's, or the ID of an element or an asset. Where
+  // several are of one surface the later of those kinds wins.
+  string target = 1;
+  // Instead of any picture of the same.
+  Color color = 2;
+  optional double roughness = 3;
+  optional double metallic = 4;
+  // How many times as large its pictures are laid as they would be.
+  optional double uv_scale = 5;
+  Pictures pictures = 6;
+}
+
+// A picture laid on the ground from above, or on a wall from in front. Lengths are metres.
+message Overlay {
+  string id = 1;
+  Pictures pictures = 2;
+  // Its middle. Without a height it is on whatever is there, at any.
+  double x = 3;
+  double y = 4;
+  optional double z = 5;
+  double width = 6;
+  double height = 7;
+  // Where the top of one that is laid down points, radians anticlockwise from east.
+  double heading = 8;
+  // Which way what it is on faces, for one that is not laid down.
+  Vector3 normal = 9;
+  double opacity = 10;
+  optional double roughness = 11;
+  // What it is on, by class, or else by the IDs of elements. Neither:
+  // whatever is walked or driven on. None in the list is as none said.
+  SemanticClasses classes = 12;
+  Names elements = 13;
+  // How far over and under its middle it reaches, when that has a height.
+  double reach = 14;
+}
+
+message SemanticClasses {
+  repeated SemanticClass classes = 1;
+}
+
+message Names {
+  repeated string names = 1;
+}
+
+// The sky, the light and the air. Angles are degrees, and an azimuth is a compass's:
+// clockwise from north.
+message Environment {
+  // The picture that is seen: one in the equirectangular projection or a Blender world's
+  // file, or the six faces of a cube, +x, -x, +y, -y, +z and -z of the map. Empty for a
+  // drawn sky.
+  repeated string skybox = 1;
+  // Turns the sky clockwise seen from above.
+  double rotation_deg = 2;
+  // The drawn sky's colours, and how much of it is cloud, from 0 to 1.
+  Color zenith = 3;
+  Color horizon = 4;
+  Color ground = 5;
+  double cloudiness = 6;
+  // Another picture that lights the scene and is not seen, turned as the sky is unless it
+  // says otherwise.
+  repeated string hdri = 7;
+  optional double hdri_rotation_deg = 8;
+  // How bright the sky is to a camera, and how strongly it lights the scene.
+  double background_strength = 9;
+  double ambient_strength = 10;
+  // Whether there is a sun; where, its strength in W/m2, its colour, and how wide it is
+  // seen to be.
+  bool sun = 11;
+  double sun_azimuth_deg = 12;
+  double sun_elevation_deg = 13;
+  double sun_strength = 14;
+  Color sun_color = 15;
+  double sun_angle_deg = 16;
+  // The kelvins of a glowing body whose colour it has besides.
+  optional double sun_temperature_k = 17;
+  // Stops.
+  double exposure = 18;
+  // How light becomes the numbers of a picture: Blender's name of the view, the gamma
+  // after it, and the kelvins of the light that is to look white.
+  string view_transform = 19;
+  double gamma = 20;
+  double white_balance_k = 21;
+  // The share of the light lost in a metre, and what is seen instead.
+  double fog_density = 22;
+  Color fog_color = 23;
+  // Whether that is drawn as air that throws light on, and not over the finished picture by
+  // its depth: up to a height over the lowest ground, thrown on ahead from -1 to 1.
+  bool fog_volume = 24;
+  double fog_height = 25;
+  double fog_anisotropy = 26;
 }
 
 // How a road network is turned into a surface. Every distance is in metres.

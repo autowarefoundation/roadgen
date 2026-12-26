@@ -27,6 +27,7 @@ use roadgen_core::id::{
     TinBreaklineId, TinSurfaceId,
 };
 use roadgen_core::land_cover::LandCover;
+use roadgen_core::look::{Environment, Fog, Look, Looks, Overlay, Pictures, Skybox};
 use roadgen_core::map::{
     CrossSection, Lane, Map, MapMetadata, Projection, Road, TrafficHandedness,
 };
@@ -128,6 +129,114 @@ fn scene(message: &v1::SceneSettings) -> Result<SceneSettings> {
         surface: field(&message.surface, "surface", surface_config)?,
         buildings: message.buildings,
         furniture: message.furniture,
+        looks: looks(&message.looks)?,
+        overlays: each(&message.overlays, "overlays", overlay)?,
+        environment: match &message.environment {
+            Some(message) => environment(message).within("environment")?,
+            None => Environment::default(),
+        },
+    })
+}
+
+fn looks(messages: &[v1::Look]) -> Result<Looks> {
+    let mut looks = Looks::new();
+    for (index, message) in messages.iter().enumerate() {
+        let held = Look {
+            color: message.color.as_ref().map(rgb),
+            roughness: message.roughness,
+            metallic: message.metallic,
+            uv_scale: message.uv_scale,
+            pictures: pictures(&message.pictures),
+        };
+        if looks.insert(message.target.clone(), held).is_some() {
+            let said = format!("{} has two looks", message.target);
+            return Err(invalid(said)).within(Indexed("looks", index));
+        }
+    }
+    Ok(looks)
+}
+
+fn rgb(message: &v1::Color) -> [f64; 3] {
+    [message.red, message.green, message.blue]
+}
+
+fn pictures(message: &Option<v1::Pictures>) -> Pictures {
+    let held = message.clone().unwrap_or_default();
+    Pictures {
+        color: held.color,
+        normal: held.normal,
+        roughness: held.roughness,
+        metallic: held.metallic,
+        emission: held.emission,
+        opacity: held.opacity,
+    }
+}
+
+fn overlay(message: &v1::Overlay) -> Result<Overlay> {
+    let said = message.classes.as_ref();
+    let classes = said.filter(|held| !held.classes.is_empty()).map(|held| {
+        let classes = held.classes.iter().map(|&raw| semantic_class(raw));
+        classes.collect::<Result<_>>()
+    });
+    Ok(Overlay {
+        id: message.id.clone(),
+        pictures: pictures(&message.pictures),
+        position: [message.x, message.y],
+        height: message.z,
+        size: [message.width, message.height],
+        heading: message.heading,
+        normal: message.normal.as_ref().map(|v| [v.x, v.y, v.z]),
+        opacity: message.opacity,
+        roughness: message.roughness,
+        classes: classes.transpose().within("classes")?,
+        elements: message.elements.as_ref().map(|held| held.names.clone()),
+        reach: message.reach,
+    })
+}
+
+fn environment(message: &v1::Environment) -> Result<Environment> {
+    let sky = |files: &[String], name: &str| match files {
+        [] => Ok(None),
+        [file] => Ok(Some(Skybox::Round(file.clone()))),
+        files => match <[String; 6]>::try_from(files.to_vec()) {
+            Ok(faces) => Ok(Some(Skybox::Cube(faces))),
+            Err(_) => Err(invalid(
+                "a sky is one picture, or the six of a cube".to_owned(),
+            ))
+            .within(name),
+        },
+    };
+    let color = |value: &Option<v1::Color>, name| field(value, name, |held| Ok(rgb(held)));
+    Ok(Environment {
+        skybox: sky(&message.skybox, "skybox")?,
+        rotation_deg: message.rotation_deg,
+        zenith: color(&message.zenith, "zenith")?,
+        horizon: color(&message.horizon, "horizon")?,
+        ground: color(&message.ground, "ground")?,
+        cloudiness: message.cloudiness,
+        hdri: sky(&message.hdri, "hdri")?,
+        hdri_rotation_deg: message.hdri_rotation_deg,
+        background_strength: message.background_strength,
+        ambient_strength: message.ambient_strength,
+        sun: message.sun,
+        sun_azimuth_deg: message.sun_azimuth_deg,
+        sun_elevation_deg: message.sun_elevation_deg,
+        sun_strength: message.sun_strength,
+        sun_color: color(&message.sun_color, "sun_color")?,
+        sun_angle_deg: message.sun_angle_deg,
+        sun_temperature_k: message.sun_temperature_k,
+        exposure: message.exposure,
+        view_transform: message.view_transform.clone(),
+        gamma: message.gamma,
+        white_balance_k: message.white_balance_k,
+        fog_density: message.fog_density,
+        fog_color: color(&message.fog_color, "fog_color")?,
+        fog: match message.fog_volume {
+            true => Fog::Volume,
+            false => Fog::Depth,
+        },
+        fog_height: message.fog_height,
+        fog_anisotropy: message.fog_anisotropy,
     })
 }
 

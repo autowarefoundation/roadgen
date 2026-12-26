@@ -1,8 +1,8 @@
 """The sky, the light and the air of a scene: everything a camera sees that is no part
 of the map.
 
-An `Environment` is kept beside the map and never in it: a road is where it is by day and
-by night. It says what is behind everything (`sky`), what that sky casts on the scene,
+An `Environment` is one of the things a map says of how it is drawn (`Map.set_environment`),
+and nothing of its roads: a road is where it is by day and by night. It says what is behind everything (`sky`), what that sky casts on the scene,
 the sun, the exposure and the fog, and each is its own number: a background can be made
 brighter without lighting the road any more, and a photograph's sky can be behind a scene
 the sun of another day lights.
@@ -306,6 +306,14 @@ class Environment:
     @classmethod
     def from_dict(cls, data):
         return cls(**data)
+
+    @classmethod
+    def _known(cls, data):
+        """One that was an environment before, whose pictures need not be there now."""
+        held = {name: tuple(v) if isinstance(v, list) else v for name, v in data.items()}
+        made = cls.__new__(cls)
+        object.__setattr__(made, "_settings", {**_DEFAULTS, **held})
+        return made
 
     def save(self, path):
         """Writes `environment.json`; the pictures' paths in it are from its folder."""

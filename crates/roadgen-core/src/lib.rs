@@ -65,6 +65,7 @@ pub mod geometry;
 pub mod id;
 pub mod land_cover;
 pub mod layout;
+pub mod look;
 pub mod map;
 pub mod scene;
 pub mod semantics;

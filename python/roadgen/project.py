@@ -2,8 +2,8 @@
 
     map.roadgen.pb        the map: roads, rules, assets, and how it is all drawn
     construction.json     what it was asked to be, to go on editing it
-    project.json          how its scene is made of it: tiles, looks, overlays
-    environment.json      the sky, the sun and the air
+    project.json          how its scene is made of it: tiles, detail
+    environment.json      the sky, the sun and the air, as the scene has them from the map
     sensors.json          the cameras
     assets/               the models and pictures from outside
     scripts/              the Python that made it, if it was given
@@ -208,7 +208,6 @@ class Project:
     def _save(self, state, copied, note, blend):
         before = self._saved_state()
         kept = self._settings()
-        del kept["environment"]
         self.map.export_proto(self.path(MAP))
         digest, construction = self._digest(MAP), None
         if self.map.editable:
@@ -225,7 +224,7 @@ class Project:
             self.path(SETTINGS),
             {
                 "format": "roadgen-project",
-                "version": 2,
+                "version": 3,
                 "revision": state.revision,
                 "construction": construction,
                 "scene": kept,
@@ -267,14 +266,17 @@ class Project:
         directory = os.path.abspath(os.fspath(directory))
         at = lambda name: os.path.join(directory, name)  # noqa: E731
         held = _read_json(at(SETTINGS))
-        if held.get("format") != "roadgen-project" or held.get("version") not in (1, 2):
+        if held.get("format") != "roadgen-project" or held.get("version") not in (1, 2, 3):
             raise ValueError("%s is no project this version of roadgen reads" % directory)
         project = cls(directory, None)
         road_map = project._constructed(held.get("construction"))
         if road_map is None:
             road_map = _read_map(at(MAP), held.get("surface"))
         road_map.asset_root = directory
-        settings = {**held["scene"], "environment": _read_json(at("environment.json"))}
+        settings = held["scene"]
+        if held["version"] < 3:
+            # From before the sky was the map's, which the file is only a copy of now.
+            settings = {**settings, "environment": _read_json(at("environment.json"))}
         project.manager = SceneManager.from_settings(
             road_map, _with_files(settings, project._absolute)
         )
@@ -516,9 +518,10 @@ class Project:
         manager = self.manager
         manager.cache = self.path("cache")
         manager.textures = self._bring_textures(manager.textures)
-        manager.looks = _with_files(manager.looks, self._bring)
-        manager.overlays = _with_files(manager.overlays, self._bring)
-        sky = _with_files(manager.environment.to_dict(), self._bring)
+        manager.looks = _with_files(self.map.looks(), self._bring)
+        manager.overlays = _with_files(self.map.overlays(), self._bring)
+        environment = manager.environment.to_dict()
+        sky = _with_files(environment, self._bring)
         manager.environment = Environment.from_dict(sky)
         state = manager.whole()
         manager.numbers.save()
@@ -543,7 +546,7 @@ class Project:
             if held["there"]
         }
         files.update(saved_files(self.path("appearance")))
-        told = [self.manager.looks, self.manager.overlays, state.document]
+        told = [self.map.looks(), self.map.overlays(), state.document]
         _with_files(told, lambda file: files.add(os.path.abspath(file)) or file)
         return files
 
@@ -679,7 +682,7 @@ class Project:
                 change["file"] = change.pop("uri")
             if change:
                 moved.append((asset["id"], change))
-        self.map.asset_root = self.directory
+        self.map._move_pictures(self.directory)
         for asset, change in moved:
             self.map.update_asset(asset, **change)
 
