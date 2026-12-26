@@ -4,6 +4,7 @@ members = [
     "crates/roadgen-core",
     "crates/roadgen-buildings",
     "crates/roadgen-carla",
+    "crates/roadgen-matsynth",
     "crates/roadgen-opendrive",
     "crates/roadgen-lanelet2",
     "crates/roadgen-clipgt",
@@ -32,6 +33,7 @@ homepage = "https://github.com/hakuturu583/hdmap_generator"
 roadgen-core = { path = "crates/roadgen-core" }
 roadgen-buildings = { path = "crates/roadgen-buildings" }
 roadgen-carla = { path = "crates/roadgen-carla" }
+roadgen-matsynth = { path = "crates/roadgen-matsynth" }
 roadgen-opendrive = { path = "crates/roadgen-opendrive" }
 roadgen-lanelet2 = { path = "crates/roadgen-lanelet2" }
 roadgen-clipgt = { path = "crates/roadgen-clipgt" }
@@ -60,6 +62,13 @@ ll2-io = { git = "https://github.com/hakuturu583/simple_lanelet2", rev = "024f14
 ll2-projection = { git = "https://github.com/hakuturu583/simple_lanelet2", rev = "024f149195d25a600f8559d7e1ae3035041cc484" }
 ll2-routing = { git = "https://github.com/hakuturu583/simple_lanelet2", rev = "024f149195d25a600f8559d7e1ae3035041cc484" }
 ll2-traffic-rules = { git = "https://github.com/hakuturu583/simple_lanelet2", rev = "024f149195d25a600f8559d7e1ae3035041cc484" }
+
+# Matsynth, which grows PBR materials by simulating how a surface forms. MPL-2.0: used
+# unmodified and as a library, which leaves this project's own files under Apache-2.0;
+# what a binary holding it has to say is in NOTICE. Pinned by revision, as it is not
+# published to crates.io. `image` writes what it grows, at the version it already uses.
+matsynth = { git = "https://github.com/xirtus/Matsynth", rev = "43de6b6ff9ce85756360b4a750c2d28e41ec39f0" }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 
 # spade, a constrained Delaunay triangulation, for the CARLA terrain: one continuous
 # mesh that meets every road edge exactly, which a grid cannot. MIT/Apache-2.0.

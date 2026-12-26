@@ -1,0 +1,15 @@
+[package]
+name = "roadgen-matsynth"
+version.workspace = true
+edition.workspace = true
+# Matsynth's own, which is above the workspace's.
+rust-version = "1.95"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Grows the textures a roadgen CARLA package asks for with Matsynth, instead of downloading them"
+
+[dependencies]
+roadgen-carla.workspace = true
+matsynth.workspace = true
+image.workspace = true

@@ -41,6 +41,8 @@ mod frames;
 mod highway;
 mod looks;
 mod scene;
+#[cfg(not(target_os = "emscripten"))]
+mod textures;
 mod trace;
 
 fn value_error<E: std::fmt::Display>(error: E) -> PyErr {
@@ -4071,6 +4073,8 @@ fn _roadgen(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<scene::PyMesh>()?;
     module.add_class::<scene::PySeen>()?;
     module.add_class::<assets::PyAttachment>()?;
+    #[cfg(not(target_os = "emscripten"))]
+    module.add_function(wrap_pyfunction!(textures::_grow_texture, module)?)?;
     module.add_function(wrap_pyfunction!(scene::mesh_materials, module)?)?;
     module.add_function(wrap_pyfunction!(scene::measure, module)?)?;
     module.add_function(wrap_pyfunction!(scene::seen, module)?)?;

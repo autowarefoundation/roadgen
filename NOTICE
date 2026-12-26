@@ -11,8 +11,8 @@ Third-party dependencies
 --------------------------------------------------------------------------------
 
 This project links against the following third-party components. Their licenses
-are permissive and compatible with redistribution under Apache-2.0; each remains
-under its own terms.
+are compatible with redistribution under Apache-2.0, and permissive but for
+Matsynth's; each remains under its own terms.
 
 * opendrive (https://github.com/itdesigners/opendrive-rs)
   OpenDRIVE 1.7 data model, parser and writer. MIT License.
@@ -28,6 +28,15 @@ under its own terms.
 * symbios-shape (https://github.com/TheJanusStream/symbios-shape)
   A derivation engine for CGA shape grammars, used by `roadgen-buildings` to turn a
   lot into the buildings standing on it. MIT License.
+
+* Matsynth (https://github.com/xirtus/Matsynth)
+  Grows PBR materials, used by `roadgen-matsynth` for the textures of a CARLA package.
+  Mozilla Public License 2.0 (https://mozilla.org/MPL/2.0/). It is used unmodified; its
+  source, at the revision `Cargo.toml` pins, is
+  https://github.com/xirtus/Matsynth/tree/43de6b6ff9ce85756360b4a750c2d28e41ec39f0
+
+* image (https://github.com/image-rs/image)
+  PNG and JPEG, for writing those textures. MIT and/or Apache-2.0.
 
 * PyO3 (https://github.com/PyO3/pyo3)
   Rust bindings for Python. Apache-2.0.
