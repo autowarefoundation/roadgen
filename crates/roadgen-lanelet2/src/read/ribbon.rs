@@ -427,18 +427,44 @@ fn thinned(
 }
 
 /// The direction the line runs at each vertex: the cuts' at the ends, and between
-/// them the direction of the circle through the vertex and its two neighbours.
+/// them the direction of the circle through the vertex and its two neighbours, no
+/// steeper than [`monotone_climb`] lets it be.
 fn tangents(vertices: &[Point3], cuts: [&Cut; 2]) -> Result<Vec<UnitVector3>, GeometryError> {
     let mut tangents = vec![cuts[0].tangent];
     for triple in vertices.windows(3) {
         let (before, after) = (triple[1] - triple[0], triple[2] - triple[1]);
         let (a, b) = (before.horizontal_norm(), after.horizontal_norm());
         // Each chord weighted by the other's length, each a unit of plan long.
-        let direction = before * (b / a) + after * (a / b);
-        tangents.push(direction.normalize()?);
+        let direction = (before * (b / a) + after * (a / b)).normalize()?.get();
+        let climb = monotone_climb(direction.z, before, after);
+        let plan = direction.horizontal_norm();
+        let level = (1.0 - climb * climb).sqrt() / plan;
+        tangents.push(Vector3::new(direction.x * level, direction.y * level, climb).normalize()?);
     }
     tangents.push(cuts[1].tangent);
     Ok(tangents)
+}
+
+/// The climb (the vertical part of a unit tangent) a vertex between the chords
+/// `before` and `after` may have, so that neither piece of the line it joins rises
+/// above or dips below the vertices at its two ends.
+///
+/// A piece is a cubic drawn with handles a third of its chord long, so its height
+/// along the piece is the cubic Hermite interpolant with end slopes `climb · chord`
+/// over a rise of `Δz`. Fritsch and Carlson (1980) showed that interpolant monotone
+/// when both end slopes are of the rise's sign and at most three times it: a climb of
+/// at most three times the chord's own (`Δz / chord`). Where the two chords climb
+/// opposite ways, or one is level, the vertex is the top, the bottom or the end of a
+/// level run, and is crossed level. A Lanelet2 map is drawn by hand and measured
+/// node by node, and a step between two nodes is not to be followed by a dip or a
+/// hump that no node says is there.
+fn monotone_climb(climb: f64, before: Vector3, after: Vector3) -> f64 {
+    let (rise, fall) = (before.z / before.norm(), after.z / after.norm());
+    if rise * fall <= 0.0 {
+        return 0.0;
+    }
+    let most = 3.0 * rise.abs().min(fall.abs());
+    climb.clamp(-most, most).copysign(rise)
 }
 
 /// Where the line square to a road at `point` crosses an edge: how far to the left,
@@ -447,9 +473,17 @@ fn tangents(vertices: &[Point3], cuts: [&Cut; 2]) -> Result<Vec<UnitVector3>, Ge
 /// An edge can be crossed more than once where the road bends; the crossing nearest
 /// the last one is the same edge going on. Where the edge starts later than the road
 /// or ends sooner, it is taken to go on from there as the road does.
+///
+/// Where the edge turns tighter than the road, as the inside of a U-turn does, the
+/// square can slip past the corner and not cross the edge at all, though the edge
+/// goes on both before and after it. Taking an end of the edge then, as for an edge
+/// that has stopped, made the lane many metres wide at that one station; the edge
+/// is taken to stand off where it did at the last station, and only its height is
+/// read, at its point nearest to `point`.
 fn crossing(line: &[Point3], point: Point3, left: Vector3, expected: f64) -> (f64, f64) {
     let ahead = |p: Point3| (p.x - point.x) * left.y - (p.y - point.y) * left.x;
     let aside = |p: Point3| (p.x - point.x) * left.x + (p.y - point.y) * left.y;
+    let at = nearest(line, point);
     let mut best: Option<(f64, f64)> = None;
     for pair in line.windows(2) {
         let (a, b) = (ahead(pair[0]), ahead(pair[1]));
@@ -462,8 +496,11 @@ fn crossing(line: &[Point3], point: Point3, left: Vector3, expected: f64) -> (f6
             best = Some((offset, at.z));
         }
     }
+    let (first, last) = (line[0], line[line.len() - 1]);
+    if best.is_none() && at != first && at != last {
+        return (expected, at.z);
+    }
     best.unwrap_or_else(|| {
-        let (first, last) = (line[0], line[line.len() - 1]);
         let end = if ahead(first).abs() < ahead(last).abs() {
             first
         } else {
@@ -471,6 +508,32 @@ fn crossing(line: &[Point3], point: Point3, left: Vector3, expected: f64) -> (f6
         };
         (aside(end), end.z)
     })
+}
+
+/// The point of `line` nearest to `point` in plan.
+fn nearest(line: &[Point3], point: Point3) -> Point3 {
+    let mut best = (f64::INFINITY, line[0]);
+    for pair in line.windows(2) {
+        let (dx, dy) = (pair[1].x - pair[0].x, pair[1].y - pair[0].y);
+        let squared = dx * dx + dy * dy;
+        let share = if squared > 0.0 {
+            (((point.x - pair[0].x) * dx + (point.y - pair[0].y) * dy) / squared).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let at = if share <= 0.0 {
+            pair[0]
+        } else if share >= 1.0 {
+            pair[1]
+        } else {
+            pair[0].lerp(pair[1], share)
+        };
+        let distance = at.horizontal_distance_to(point);
+        if distance < best.0 {
+            best = (distance, at);
+        }
+    }
+    best.1
 }
 
 impl Ribbon {
@@ -538,4 +601,101 @@ fn simplified(stations: &[f64], values: &[f64], tolerance: f64) -> Vec<(f64, f64
         .filter(|&index| keep[index])
         .map(|index| (stations[index], values[index]))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A straight strip one lane wide along +x, its two edges with the heights `z`
+    /// gives at each metre.
+    fn strip(z: impl Fn(f64) -> f64) -> Vec<Vec<Point3>> {
+        [3.5, 0.0]
+            .iter()
+            .map(|&y| {
+                (0..=40)
+                    .map(|x| x as f64)
+                    .map(|x| Point3::new(x, y, z(x)))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Laid out between cuts square to +x that climb at `grade`.
+    fn laid_out(edges: &[Vec<Point3>], grade: f64) -> Ribbon {
+        let east = Vector3::new(1.0, 0.0, 0.0);
+        let ends = [0, edges[0].len() - 1]
+            .map(|at| Cut::through(&[edges[0][at], edges[1][at]], east, grade).expect("a cut"));
+        let config = SamplingConfig::new(0.25).unwrap();
+        lay_out(edges, 1, [&ends[0], &ends[1]], [false, false], config).expect("laid out")
+    }
+
+    #[test]
+    fn a_step_between_two_nodes_has_no_dip_before_it_or_hump_after_it() {
+        // 0.3 m up between the nodes at 18 m and 19 m, level before and after: the
+        // step the Lanelet2 map of Odaiba has at a junction's mouth.
+        let edges = strip(|x| if x <= 18.0 { 0.0 } else { 0.3 });
+        let ribbon = laid_out(&edges, 0.0);
+        let config = SamplingConfig::new(0.05).unwrap();
+        for sample in ribbon.reference.samples(config).unwrap() {
+            let z = sample.point.z;
+            assert!(
+                (-1e-9..=0.3 + 1e-9).contains(&z),
+                "{z} at {}",
+                sample.station
+            );
+            if sample.station < 18.0 - 1e-6 {
+                assert!(z.abs() < 1e-9, "dips to {z} at {}", sample.station);
+            }
+            if sample.station > 19.0 + 1e-6 {
+                assert!((z - 0.3).abs() < 1e-9, "humps to {z} at {}", sample.station);
+            }
+        }
+    }
+
+    #[test]
+    fn a_steady_climb_keeps_its_grade() {
+        let edges = strip(|x| 0.05 * x);
+        let ribbon = laid_out(&edges, 0.05);
+        let config = SamplingConfig::new(0.5).unwrap();
+        for sample in ribbon.reference.samples(config).unwrap() {
+            let z = sample.point.z;
+            assert!(
+                (z - 0.05 * sample.point.x).abs() < 1e-6,
+                "{z} at {}",
+                sample.point.x
+            );
+        }
+    }
+
+    #[test]
+    fn a_square_that_slips_past_a_corner_keeps_the_width_it_had() {
+        // The inside of a turn: the edge runs east to (0, 3) and turns north there.
+        // A square up from just east of the corner misses both of its pieces.
+        let edge = [
+            Point3::new(-5.0, 3.0, 0.0),
+            Point3::new(0.0, 3.0, 0.0),
+            Point3::new(0.0, 10.0, 0.0),
+        ];
+        let point = Point3::new(1e-3, 0.0, 0.0);
+        let left = Vector3::new(0.0, 1.0, 0.0);
+        let (offset, _) = crossing(&edge, point, left, 3.0);
+        assert_eq!(offset, 3.0);
+        // An edge that has stopped is still taken to go on from its end.
+        let stopped = [Point3::new(-5.0, 3.0, 0.0), Point3::new(-1.0, 3.0, 0.0)];
+        let (offset, _) = crossing(&stopped, point, left, 2.0);
+        assert!((offset - 3.0).abs() < 1e-12, "{offset}");
+    }
+
+    #[test]
+    fn a_climb_is_level_at_a_top_and_no_steeper_than_three_times_its_chords() {
+        let up = Vector3::new(1.0, 0.0, 0.1);
+        let down = Vector3::new(1.0, 0.0, -0.1);
+        assert_eq!(monotone_climb(0.05, up, down), 0.0);
+        assert_eq!(monotone_climb(0.05, up, Vector3::new(1.0, 0.0, 0.0)), 0.0);
+        let gentle = Vector3::new(1.0, 0.0, 0.01);
+        let most = 3.0 * gentle.z / gentle.norm();
+        assert!((monotone_climb(0.09, up, gentle) - most).abs() < 1e-12);
+        assert_eq!(monotone_climb(0.02, up, gentle), 0.02);
+    }
 }
