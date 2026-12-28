@@ -126,3 +126,11 @@ jobs:
         run: |
           python examples/blender_session.py /tmp/session
           python examples/blender_session.py /tmp/worker --worker
+
+  # The Pyodide wheel a release publishes, built and loaded the way the release does.
+  pyodide:
+    name: wheel (Pyodide)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/pyodide-wheel

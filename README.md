@@ -200,7 +200,10 @@ pip install roadgen
 
 Wheels are published for Linux, x86_64 and aarch64, on the stable ABI, so one wheel
 serves Python 3.9 through 3.13; anywhere else `pip` builds from the sdist, which
-needs a Rust toolchain, 1.95 or later. From a checkout:
+needs a Rust toolchain, 1.95 or later. There is a wheel for
+[Pyodide](https://pyodide.org/) too, of the `pyemscripten_2026_0` ABI (Pyodide 314),
+which `micropip.install("roadgen")` finds; it is the whole package but for
+`textures.grow_textures`, and `tools/pyodide/build.sh` builds it. From a checkout:
 
 ```bash
 pip install maturin

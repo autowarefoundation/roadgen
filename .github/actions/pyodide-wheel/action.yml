@@ -1,0 +1,28 @@
+# Builds the Pyodide wheel into dist/ and converts a map with it in Pyodide. CI runs it
+# on every pull request, so that a release is not where a broken build is found.
+name: the Pyodide wheel
+description: Build roadgen's wheel for Pyodide into dist/ and load it in Pyodide
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@v6
+    - uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+        cache: npm
+        cache-dependency-path: tools/pyodide/package-lock.json
+    # The tools and what cargo compiled. A release stamps its version into Cargo.lock
+    # first, so it misses the exact key and starts from the newest cache of the prefix.
+    - uses: actions/cache@v4
+      with:
+        path: target/pyodide
+        key: pyodide-${{ hashFiles('tools/pyodide/build.sh', 'tools/pyodide/package.json') }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: |
+          pyodide-${{ hashFiles('tools/pyodide/build.sh', 'tools/pyodide/package.json') }}-
+    - shell: bash
+      run: tools/pyodide/build.sh dist
+    - shell: bash
+      working-directory: tools/pyodide
+      run: |
+        npm ci
+        node smoke.mjs ../../dist/roadgen-*-pyemscripten_*_wasm32.whl
