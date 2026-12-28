@@ -1,0 +1,13 @@
+{
+  "name": "roadgen-pyodide-smoke",
+  "private": true,
+  "description": "Loads roadgen's Pyodide wheel under Node and converts a map with it",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "smoke": "node smoke.mjs"
+  },
+  "dependencies": {
+    "pyodide": "314.0.8"
+  }
+}

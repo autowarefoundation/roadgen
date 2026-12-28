@@ -288,7 +288,8 @@ jobs:
   # Built once per architecture rather than once per Python version: abi3-py39 tags
   # the wheel for the stable ABI, so one wheel serves 3.9 through 3.13. The feature
   # is passed here rather than set in pyproject.toml because the demo page's Pyodide
-  # wheel is built from the same manifest and Pyodide does not load abi3 wheels.
+  # wheel is built from the same manifest and the Pyodide it ships (0.28) does not load
+  # abi3 wheels.
   #
   # Alongside `verify` rather than after it: the wheels owe the tests nothing until
   # `publish`, which waits for both, and building them in parallel takes the longer
@@ -362,8 +363,28 @@ jobs:
         env:
           ROADGEN_REQUIRE_SUMO: "1"
 
-  # Only Linux wheels are built, because Linux is where the exports have been
-  # verified against their consumers. The sdist is what lets anyone else build it --
+  # The wheel a browser installs: roadgen for Pyodide, built and then loaded in it
+  # (tools/pyodide). Named wheel-* so that `publish` uploads it with the others.
+  pyodide-wheel:
+    name: wheel (Pyodide)
+    needs: [resolve]
+    if: ${{ !cancelled() && needs.resolve.outputs.proceed == 'true' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.ref }}
+      - uses: ./.github/actions/stamp-version
+        with:
+          version: ${{ needs.resolve.outputs.version }}
+      - uses: ./.github/actions/pyodide-wheel
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-pyodide
+          path: dist
+
+  # The only native wheels built are Linux ones, because Linux is where the exports
+  # have been verified against their consumers. The sdist is what lets anyone else build it --
   # it needs a Rust toolchain, which maturin bootstraps.
   sdist:
     name: sdist
@@ -390,8 +411,8 @@ jobs:
   # were built from.
   publish:
     name: publish to PyPI
-    needs: [resolve, verify, wheels, wheel-test, sdist]
-    if: ${{ !cancelled() && needs.resolve.outputs.publish == 'true' && needs.verify.result == 'success' && needs.wheels.result == 'success' && needs.wheel-test.result == 'success' && needs.sdist.result == 'success' }}
+    needs: [resolve, verify, wheels, wheel-test, pyodide-wheel, sdist]
+    if: ${{ !cancelled() && needs.resolve.outputs.publish == 'true' && needs.verify.result == 'success' && needs.wheels.result == 'success' && needs.wheel-test.result == 'success' && needs.pyodide-wheel.result == 'success' && needs.sdist.result == 'success' }}
     runs-on: ubuntu-latest
     environment:
       name: pypi
