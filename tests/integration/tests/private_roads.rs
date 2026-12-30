@@ -3,8 +3,9 @@
 
 use std::collections::BTreeMap;
 
+use ll2_core::map::as_lanelet;
 use roadgen_core::prelude::*;
-use roadgen_integration_tests::scenarios;
+use roadgen_integration_tests::{reload_lanelet2, scenarios};
 
 /// A driveway meeting a public street, joined both ways through a junction.
 fn driveway(private: bool) -> ValidatedMap {
@@ -33,37 +34,20 @@ fn driveway(private: bool) -> ValidatedMap {
         )
         .unwrap();
     let junction = builder.add_junction(Some("mouth"));
-    builder
-        .connect_lanes(
-            &LaneRef::new(drive.clone(), 0),
-            &LaneRef::new(street.clone(), 0),
-            Some(&junction),
-        )
-        .unwrap();
-    builder
-        .connect_lanes(
-            &LaneRef::new(street, 1),
-            &LaneRef::new(drive, 1),
-            Some(&junction),
-        )
-        .unwrap();
+    builder.connect_via(&junction, &drive, &street).unwrap();
     builder.finish().unwrap().validate().unwrap()
 }
 
 /// How many lanelets there are of each `location`, those through a junction apart.
-fn locations(xml: &str) -> BTreeMap<(String, bool), usize> {
+fn locations(map: &ValidatedMap) -> BTreeMap<(String, bool), usize> {
+    let loaded = reload_lanelet2(map);
     let mut found = BTreeMap::new();
-    for relation in xml.split("<relation").skip(1) {
-        let value = |key: &str| {
-            let (_, rest) = relation.split_once(&format!("k=\"{key}\" v=\""))?;
-            Some(rest.split('"').next().unwrap().to_owned())
-        };
-        if value("type").as_deref() == Some("lanelet") {
-            let through = value("turn_direction").is_some();
-            *found
-                .entry((value("location").unwrap(), through))
-                .or_default() += 1;
-        }
+    for lanelet in loaded.lanelets.all().iter().filter_map(as_lanelet) {
+        let attributes = lanelet.attributes().read();
+        let through = attributes.get("turn_direction").is_some();
+        *found
+            .entry((attributes["location"].value().to_owned(), through))
+            .or_default() += 1;
     }
     found
 }
@@ -88,7 +72,7 @@ fn expected() -> BTreeMap<(String, bool), usize> {
 
 #[test]
 fn a_private_roads_lanelets_and_the_way_out_of_it_are_private() {
-    assert_eq!(locations(&lanelet2(&driveway(true))), expected());
+    assert_eq!(locations(&driveway(true)), expected());
 }
 
 #[test]
@@ -118,7 +102,7 @@ fn it_survives_lanelet2() {
     )
     .unwrap();
     let again = read.map.validate().unwrap();
-    assert_eq!(locations(&lanelet2(&again)), expected());
+    assert_eq!(locations(&again), expected());
 }
 
 #[test]
@@ -127,7 +111,7 @@ fn it_survives_opendrive() {
     assert_eq!(xml.matches("code=\"private\"").count(), 2);
     let read = roadgen_opendrive::read::from_xml(&xml).unwrap();
     let again = read.map.validate().unwrap();
-    assert_eq!(locations(&lanelet2(&again)), expected());
+    assert_eq!(locations(&again), expected());
 }
 
 #[test]

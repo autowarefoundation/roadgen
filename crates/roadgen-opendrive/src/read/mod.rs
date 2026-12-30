@@ -443,10 +443,7 @@ impl<'a> Reader<'a> {
             superelevation,
             pavement,
             form: roadgen_core::semantics::FormOfWay::Unspecified,
-            private: road.additional_data.user_data.iter().any(|entry| {
-                entry.code == crate::PRIVATE_CODE
-                    && entry.value.as_deref().map(str::trim) == Some("true")
-            }),
+            private: crate::user_value(&road.additional_data, crate::PRIVATE_CODE) == Some("true"),
             structure: roadgen_core::structure::StructureProfile::at_grade(),
         };
         self.map

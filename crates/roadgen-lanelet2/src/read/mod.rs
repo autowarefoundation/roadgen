@@ -331,6 +331,7 @@ impl<'a> Reader<'a> {
 
         let mut stubs: HashMap<End, Stub> = HashMap::new();
         let mut unreadable = Vec::new();
+        let mut divided = 0;
         for (strip, &sound) in laid_out.iter().enumerate() {
             let wanted = ENDS.map(|end| plan.stubs.contains(&(strip, end)));
             match self.ribbon(strip, &cuts, wanted) {
@@ -344,6 +345,9 @@ impl<'a> Reader<'a> {
                         }
                     }
                     self.road_of(strip, &ribbon)?;
+                    if !self.is_private(strip) && self.private_lanes(strip).any(|private| private) {
+                        divided += 1;
+                    }
                 }
                 _ => unreadable.extend(self.strips[strip].lanes.iter().map(|lane| lane.lanelet)),
             }
@@ -359,15 +363,6 @@ impl<'a> Reader<'a> {
                 ids.join(", ")
             ));
         }
-        let divided = (0..self.strips.len())
-            .filter(|&strip| {
-                !self.is_private(strip)
-                    && self.strips[strip]
-                        .lanes
-                        .iter()
-                        .any(|lane| self.source.lanelets[lane.lanelet].private)
-            })
-            .count();
         if divided > 0 {
             self.notes.note(format!(
                 "{divided} roads have lanelets with location=private beside others without \
@@ -800,13 +795,18 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// Whether a strip is on private land, which a road is as a whole: every lanelet
-    /// of it has to say so.
-    fn is_private(&self, strip: usize) -> bool {
+    /// Whether each lanelet of a strip says it is on private land.
+    fn private_lanes(&self, strip: usize) -> impl Iterator<Item = bool> + '_ {
         self.strips[strip]
             .lanes
             .iter()
-            .all(|lane| self.source.lanelets[lane.lanelet].private)
+            .map(|lane| self.source.lanelets[lane.lanelet].private)
+    }
+
+    /// Whether a strip is on private land, which a road is as a whole: every lanelet
+    /// of it has to say so.
+    fn is_private(&self, strip: usize) -> bool {
+        self.private_lanes(strip).all(|private| private)
     }
 
     fn road_id(&self, strip: usize) -> RoadId {
