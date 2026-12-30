@@ -3091,6 +3091,9 @@ Python, one line per thing the map now says less exactly than the file did:
   (the one across most of them first), and otherwise `object/stopline/<road>/<end>`,
   a line the reader draws across the lanes where they enter the junction, from the
   driver's left to the right — one per mouth however many controllers stop there.
+  Where the document's lines cross only some of a mouth's lanes, the line is drawn
+  over the others; a rule whose only line is the document's stops every lane at it
+  and gains none.
   Lanes that enter no junction stop at a document line across them, or at none.
   A map roadgen wrote with a traffic-light rule that has no stop line gains one
   the same way when it is read back, so that map comes back with one object more.
@@ -3099,8 +3102,7 @@ Every lane of a traffic-light rule gets one `traffic_light` regulatory element i
 the Lanelet2 export. A rule with no stop line or one is a single element over all
 its lanes, with that line as the `ref_line` whichever lanes the line itself names.
 A rule with several is one element per line, on the rule's lanes that line names
-and referring to the lights over them; a lane no line names — a mouth whose
-document line crosses only some of its lanes — gets an element of its own without
+and referring to the lights over them; a lane no line names gets an element of its own without
 a `ref_line`. The SUMO export stops lanes at a line by the same rule
 (`Map::traffic_light_stops`), and no element is written that no lanelet holds.
 The element hangs on the lanelets *through* the junction that a rule's lane feeds

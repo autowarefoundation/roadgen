@@ -628,9 +628,9 @@ fn a_stop_line_across_one_lane_of_a_rule_stops_all_of_its_lanes() {
     );
 }
 
-/// A document's line across one lane of one mouth is that mouth's line — the
-/// reader draws none beside it — and the mouth's other lane, which no line of a
-/// rule with several names, still gets the rule's element, without a `ref_line`.
+/// A document's line across one lane of one mouth is that lane's line, and the
+/// mouth's other lane, which it does not name, gets one the reader draws over that
+/// lane alone: every lane's element has its `ref_line`.
 #[test]
 fn a_document_line_across_part_of_a_mouth_is_kept_and_no_lane_goes_bare() {
     let line = r#"<objects><object type="roadMark" subtype="stopLine" name="stopLine" id="900" s="98.0" t="-1.75" zOffset="0.0" hdg="0.0" orientation="+" width="3.5" length="0.3"><validity fromLane="-1" toLane="-1"/></object></objects>
@@ -646,9 +646,23 @@ fn a_document_line_across_part_of_a_mouth_is_kept_and_no_lane_goes_bare() {
     assert_eq!(rules.len(), 1, "{:#?}", map.rules);
     assert_eq!(
         rules[0].1,
-        &vec![ObjectId::new("900"), ObjectId::new("stopline/3/end")]
+        &vec![
+            ObjectId::new("900"),
+            ObjectId::new("stopline/1/end"),
+            ObjectId::new("stopline/3/end")
+        ]
     );
-    assert!(map.objects.get(&ObjectId::new("stopline/1/end")).is_none());
+    let line = map.objects.get(&ObjectId::new("stopline/1/end")).unwrap();
+    assert_eq!(line.lanes, vec![lane_of(&map, "1", 2)]);
+    let ObjectGeometry::Line(curve) = &line.geometry else {
+        panic!("a stop line is a line");
+    };
+    for (point, y) in [(curve.start_point(), -3.5), (curve.end_point(), -7.0)] {
+        assert!(
+            point.distance_to(Point3::new(100.0, y, 0.0)) < 1e-6,
+            "{point:?}"
+        );
+    }
     assert_eq!(
         reach_lanelet2(&map),
         Reached {
@@ -656,12 +670,41 @@ fn a_document_line_across_part_of_a_mouth_is_kept_and_no_lane_goes_bare() {
             elements: 3,
             lanes: 3,
             lanes_carrying: 3,
-            with_ref_line: 2,
+            with_ref_line: 3,
             narrowed: 0,
             orphans: 0,
             approaches_carrying: 0,
         }
     );
+}
+
+/// A rule of one mouth whose one line is the document's stops all its lanes there,
+/// whichever that line names, so the reader draws none beside it.
+#[test]
+fn a_document_line_that_is_the_only_one_of_its_rule_stays_the_only_one() {
+    let line = r#"<objects><object type="roadMark" subtype="stopLine" name="stopLine" id="900" s="98.0" t="-1.75" zOffset="0.0" hdg="0.0" orientation="+" width="3.5" length="0.3"><validity fromLane="-1" toLane="-1"/></object></objects>
+  </road>
+  <road name="east""#;
+    let document = CARLA_SHAPED.replacen("</road>\n  <road name=\"east\"", line, 1);
+    // The light is referred to from road 1's connecting road only.
+    let last = document.rfind("<signalReference").unwrap();
+    let end = last + document[last..].find("</signalReference>").unwrap();
+    let document = format!(
+        "{}{}",
+        &document[..last],
+        &document[end + "</signalReference>".len()..]
+    );
+    let map = from_xml(&document)
+        .expect("the document reads")
+        .map
+        .validate()
+        .unwrap_or_else(|error| panic!("{error}"));
+    let rules = light_rules(&map);
+    assert_eq!(rules.len(), 1, "{:#?}", map.rules);
+    assert_eq!(rules[0].1, &vec![ObjectId::new("900")]);
+    assert_eq!(rules[0].2.len(), 2);
+    let reached = reach_lanelet2(&map);
+    assert_eq!((reached.lanes, reached.with_ref_line), (2, 2));
 }
 
 /// CARLA's painted lines: a `StopLine` object of no type with a zero width,
