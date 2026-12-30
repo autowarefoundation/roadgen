@@ -42,7 +42,10 @@ pub struct ValidationConfig {
     /// structure steeper than [`crate::structure::STEEPEST`] rather than it being
     /// refused — and two roads linked end to end meet where any two lanes a
     /// connection joins across the link do, for a document whose lanes on one
-    /// road start a lane further out than on the other.
+    /// road start a lane further out than on the other. A road may also be linked to
+    /// one that does not link back, if the two meet there: where a road splits
+    /// inside a junction its end names one of the roads that carry it on, and every
+    /// one of those names it.
     pub imported: bool,
 }
 
@@ -1039,13 +1042,13 @@ fn check_road_links(map: &Map, config: ValidationConfig, issues: &mut Vec<Valida
                         continue;
                     };
                     // Reciprocity: the neighbour has to point back at this road,
-                    // either directly or through the junction they share.
-                    let points_back = match neighbour.link.at(other.end) {
-                        Some(RoadLinkTarget::Road(back)) => back.road == road.id && back.end == end,
-                        Some(RoadLinkTarget::Junction(_)) => road.is_connector(),
-                        None => false,
-                    };
-                    if !points_back {
+                    // or, in a map read from a file, at least be there.
+                    let stands = links_back(road, end, neighbour, other.end)
+                        || (config.imported
+                            && gaps
+                                .between(road, end)
+                                .is_some_and(|gap| gap <= config.position_tolerance));
+                    if !stands {
                         issues.push(ValidationIssue::RoadEndpointGap {
                             detail: format!(
                                 "road {} links its {} end to the {} end of road {}, which does \
@@ -1076,6 +1079,16 @@ fn check_road_links(map: &Map, config: ValidationConfig, issues: &mut Vec<Valida
                 }
             }
         }
+    }
+}
+
+/// Whether `neighbour`, which `road` links to at its own `end`, points back at it from
+/// `there`, either directly or through the junction they share.
+pub fn links_back(road: &Road, end: RoadEnd, neighbour: &Road, there: RoadEnd) -> bool {
+    match neighbour.link.at(there) {
+        Some(RoadLinkTarget::Road(back)) => back.road == road.id && back.end == end,
+        Some(RoadLinkTarget::Junction(_)) => road.is_connector(),
+        None => false,
     }
 }
 
@@ -1131,6 +1144,16 @@ impl<'a> RoadLinkGaps<'a> {
         if road.is_connector() || neighbour.is_connector() {
             return None;
         }
+        self.between(road, end)
+    }
+
+    /// The same distance whatever the roads are: a junction's connecting road is
+    /// measured like any other.
+    pub fn between(&self, road: &Road, end: RoadEnd) -> Option<f64> {
+        let Some(RoadLinkTarget::Road(other)) = road.link.at(end) else {
+            return None;
+        };
+        let neighbour = self.map.roads.get(&other.road)?;
         let sampling = self.map.metadata.sampling;
         let centre = |road: &Road, end: RoadEnd| {
             let station = road.station_at_end(end).ok()?;
