@@ -12,7 +12,7 @@ mod common;
 
 use common::says;
 use roadgen_core::prelude::*;
-use roadgen_core::{RoadLink, ValidationConfig};
+use roadgen_core::{RoadEndpoint, RoadLink, RoadLinkTarget, ValidationConfig};
 use roadgen_opendrive::{from_xml, Imported};
 
 /// A straight road along x at height 0 and `y`, `length` long, with the given
@@ -449,5 +449,169 @@ fn a_merge_with_no_taper_ends_the_lane_that_does_not_narrow() {
     assert_eq!(
         map.successors(&lane_id(&map, "1", 0, -1)),
         vec![lane_id(&map, "1", 1, -1)]
+    );
+}
+
+/// Road 1 runs into road 2, which starts `gap` metres past road 1's end. Only road 1
+/// says so.
+fn one_sided(gap: f64) -> String {
+    let lanes = || section(0.0, &[lane(-1, "driving", LANE, "")]);
+    document(&[
+        road(
+            "1",
+            0.0,
+            0.0,
+            50.0,
+            0.0,
+            r#"<successor elementType="road" elementId="2" contactPoint="start"/>"#,
+            &section(0.0, &[lane(-1, "driving", LANE, r#"<successor id="-1"/>"#)]),
+        ),
+        road("2", 50.0 + gap, 0.0, 50.0, 0.0, "", &lanes()),
+    ])
+}
+
+#[test]
+fn a_road_link_one_side_states_is_read_from_both() {
+    let (map, notes) = read(&one_sided(0.0));
+    assert!(
+        says(&notes, &["1 road ends", "running both ways"]),
+        "{notes:#?}"
+    );
+    // The builder's own checks have nothing against it either.
+    map.clone()
+        .validate_with(ValidationConfig::default())
+        .unwrap_or_else(|error| panic!("{error}"));
+    let map = validated(map);
+    assert_eq!(
+        road_link(&map, "2").at(RoadEnd::Start),
+        Some(&RoadLinkTarget::Road(RoadEndpoint::new(
+            RoadId::new("1"),
+            RoadEnd::End
+        )))
+    );
+    assert_eq!(map.connections.len(), 1);
+}
+
+#[test]
+fn a_road_link_one_side_states_to_a_road_elsewhere_is_dropped() {
+    let (map, notes) = read(&one_sided(3.0));
+    assert!(says(&notes, &["3.000 m apart", "dropped"]), "{notes:#?}");
+    let map = validated(map);
+    assert_eq!(road_link(&map, "1").at(RoadEnd::End), None);
+    assert_eq!(road_link(&map, "2").at(RoadEnd::Start), None);
+}
+
+/// Inside junction 10, road 2 goes on into both road 3 and road 4, `aside` metres to
+/// the side of it: they each name road 2, and it can name only road 3.
+fn chained(aside: f64) -> String {
+    let after = r#"<predecessor elementType="road" elementId="2" contactPoint="end"/>"#;
+    let lanes = |link: &str| section(0.0, &[lane(-1, "driving", LANE, link)]);
+    let connecting = |road: String| road.replace(r#"junction="-1""#, r#"junction="10""#);
+    document(&[
+        road(
+            "1",
+            0.0,
+            0.0,
+            50.0,
+            0.0,
+            r#"<successor elementType="junction" elementId="10"/>"#,
+            &lanes(""),
+        ),
+        connecting(road(
+            "2",
+            50.0,
+            0.0,
+            10.0,
+            0.0,
+            r#"<predecessor elementType="road" elementId="1" contactPoint="end"/>
+               <successor elementType="road" elementId="3" contactPoint="start"/>"#,
+            &lanes(r#"<predecessor id="-1"/><successor id="-1"/>"#),
+        )),
+        connecting(road(
+            "3",
+            60.0,
+            0.0,
+            10.0,
+            0.0,
+            after,
+            &lanes(r#"<predecessor id="-1"/>"#),
+        )),
+        connecting(road(
+            "4",
+            60.0,
+            aside,
+            20.0,
+            0.0,
+            after,
+            &lanes(r#"<predecessor id="-1"/>"#),
+        )),
+    ])
+    .replace(
+        "</OpenDRIVE>",
+        r#"<junction id="10" name=""><connection id="0" incomingRoad="1" connectingRoad="2" contactPoint="start"><laneLink from="-1" to="-1"/></connection></junction></OpenDRIVE>"#,
+    )
+}
+
+#[test]
+fn a_road_that_splits_inside_a_junction_is_linked_to_by_each_that_carries_it_on() {
+    let (map, notes) = read(&chained(0.0));
+    assert!(
+        says(&notes, &["1 roads are linked", "kept, one way"]),
+        "{notes:#?}"
+    );
+    assert!(strict_error(&map).contains("does not link back"));
+
+    let map = validated(map);
+    let end_of_2 = RoadLinkTarget::Road(RoadEndpoint::new(RoadId::new("2"), RoadEnd::End));
+    for road in ["3", "4"] {
+        assert_eq!(
+            road_link(&map, road).at(RoadEnd::Start),
+            Some(&end_of_2),
+            "road {road}"
+        );
+        let from = lane_id(&map, "2", 0, -1);
+        let to = lane_id(&map, road, 0, -1);
+        assert!(
+            map.connections
+                .iter()
+                .any(|connection| connection.from.lane == from && connection.to.lane == to),
+            "road 2's lane goes on into road {road}'s"
+        );
+    }
+
+    // And out again: the same links, read the same way.
+    let xml = roadgen_opendrive::to_xml(&map).unwrap();
+    let again = validated(read(&xml).0);
+    assert_eq!(again.connections.len(), map.connections.len());
+}
+
+#[test]
+fn a_one_way_link_dropped_leaves_the_neighbours_own() {
+    let (map, notes) = read(&chained(5.0));
+    assert!(says(&notes, &["5.000 m apart", "dropped"]), "{notes:#?}");
+    let map = validated(map);
+    assert_eq!(road_link(&map, "4").at(RoadEnd::Start), None);
+    assert_eq!(
+        road_link(&map, "2").at(RoadEnd::End),
+        Some(&RoadLinkTarget::Road(RoadEndpoint::new(
+            RoadId::new("3"),
+            RoadEnd::Start
+        )))
+    );
+}
+
+#[test]
+fn a_silent_road_a_connecting_road_leaves_runs_into_the_junction() {
+    let xml = chained(0.0).replacen(
+        r#"<successor elementType="junction" elementId="10"/>"#,
+        "",
+        1,
+    );
+    let (map, notes) = read(&xml);
+    assert!(says(&notes, &["running both ways"]), "{notes:#?}");
+    let map = validated(map);
+    assert_eq!(
+        road_link(&map, "1").at(RoadEnd::End),
+        Some(&RoadLinkTarget::Junction(JunctionId::new("10")))
     );
 }

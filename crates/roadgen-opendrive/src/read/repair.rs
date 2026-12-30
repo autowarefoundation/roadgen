@@ -5,7 +5,9 @@
 //! good road network the parser refuses over one attribute. CARLA's exported maps
 //! (RoadRunner-authored, OpenDRIVE 1.4) are the case in point: a `<userData>` with
 //! elements inside and no `code`, a `<roadMark>` with no `color`, an outline
-//! `<cornerLocal>` with no `height`, and an `<object>` whose `type` is `-1`.
+//! `<cornerLocal>` or `<cornerRoad>` with no `height`, a `<parkingSpace>` with no
+//! `access`, a `<signal>` whose `country` is empty, and an `<object>` whose `type`
+//! is `-1`.
 //!
 //! Each of these has an obvious reading — the standard's own default, or "no
 //! type" — so rather than fail, the document is rewritten with it before the
@@ -84,11 +86,23 @@ fn repaired(
             );
             Some(with(element, "color", "standard"))
         }
-        b"cornerLocal" if attribute(b"height").is_none() => {
-            approximations.count(
-                "{n} outline `<cornerLocal>`s give no `height` and are read as flat on the road",
-            );
+        name @ (b"cornerLocal" | b"cornerRoad") if attribute(b"height").is_none() => {
+            approximations.count(format!(
+                "{{n}} outline `<{}>`s give no `height` and are read as flat on the road",
+                String::from_utf8_lossy(name)
+            ));
             Some(with(element, "height", "0"))
+        }
+        b"parkingSpace" if attribute(b"access").is_none() => {
+            approximations.count(
+                "{n} `<parkingSpace>`s give no `access` and are read as `all`, open to every \
+                 vehicle",
+            );
+            Some(with(element, "access", "all"))
+        }
+        // The attribute is optional, and an empty one says what none does.
+        b"signal" if attribute(b"country").is_some_and(|country| country.is_empty()) => {
+            Some(without(element, "country"))
         }
         // A road's `<CRG>` in any mode the schema allows — the parser knows the
         // junction surface's `global` only — and with the road CRG's orientation,
@@ -133,6 +147,18 @@ fn repaired(
 fn with(element: &BytesStart<'_>, name: &str, value: &str) -> BytesStart<'static> {
     let mut fixed = element.to_owned();
     fixed.push_attribute((name, value));
+    fixed
+}
+
+/// The element with one attribute less.
+fn without(element: &BytesStart<'_>, name: &str) -> BytesStart<'static> {
+    let mut fixed = BytesStart::new(String::from_utf8_lossy(element.name().as_ref()).into_owned());
+    fixed.extend_attributes(
+        element
+            .attributes()
+            .flatten()
+            .filter(|attribute| attribute.key.as_ref() != name.as_bytes()),
+    );
     fixed
 }
 

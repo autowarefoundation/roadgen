@@ -285,3 +285,36 @@ fn more_than_a_hairline_is_not_closed() {
             > 0.19
     );
 }
+
+#[test]
+fn a_parking_space_a_road_corner_and_an_empty_country_are_read() {
+    let objects = r#"<object id="6" type="parkingSpace" s="10.0" t="-6.0" zOffset="0.0" hdg="0.0" orientation="none" length="5.0" width="2.5">
+        <outline>
+          <cornerRoad s="8.0" t="-5.0" dz="0.0"/>
+          <cornerRoad s="13.0" t="-5.0" dz="0.0"/>
+          <cornerRoad s="13.0" t="-7.0" dz="0.0"/>
+        </outline>
+        <parkingSpace restrictions=""/>
+      </object>
+    </objects>
+    <signals>
+      <signal id="7" name="" s="20.0" t="-4.0" zOffset="2.0" country="" type="274" subtype="-1" dynamic="no" orientation="+" value="50"/>
+    </signals>"#;
+    let xml = CARLA.replacen("</objects>", objects, 1);
+    let imported = from_xml(&xml).unwrap_or_else(|error| panic!("{error}"));
+    let notes = &imported.approximations;
+    assert!(
+        says(notes, &["1 `<parkingSpace>`s give no `access`", "`all`"]),
+        "{notes:#?}"
+    );
+    assert!(
+        says(notes, &["3 outline `<cornerRoad>`s give no `height`"]),
+        "{notes:#?}"
+    );
+    // Nothing is lost by it, so nothing is said.
+    assert!(!says(notes, &["country"]), "{notes:#?}");
+    imported
+        .map
+        .validate()
+        .unwrap_or_else(|error| panic!("{error}"));
+}

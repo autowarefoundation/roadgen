@@ -36,6 +36,10 @@
 //! lines nor their lanes: each is dropped, and noted with the road, the lane and the
 //! gap, so the lane ends where the document draws it ending.
 //!
+//! A road link only one of the two roads states is kept where they meet. An end that
+//! says nothing is taken to link back; one that names another road, as where a road
+//! splits inside a junction, keeps its own and the link stays one-way.
+//!
 //! The map is marked as read from a file ([`MapMetadata::imported`]), so what is
 //! left is validated against
 //! [`ValidationConfig::imported`](roadgen_core::validation::ValidationConfig::imported),
@@ -291,6 +295,7 @@ impl<'a> Reader<'a> {
                 .unwrap_or(Vector3::ZERO);
             self.read_road(road, shift)?;
         }
+        gaps::complete_links(&mut self.map, &mut self.approximations);
         links::connect(&mut self)?;
         gaps::close_lane_gaps(&mut self.map, &mut self.approximations);
         gaps::drop_unmet(&mut self.map, &self.lanes, &mut self.approximations);

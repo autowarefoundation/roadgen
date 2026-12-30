@@ -3063,9 +3063,13 @@ Python, one line per thing the map now says less exactly than the file did:
 - a building's roof is flat, because an outline has one height per corner;
 - what an older writer leaves out is filled in before the document is parsed —
   CARLA 0.10's maps (RoadRunner, OpenDRIVE 1.4) give a `<roadMark>` no `color`
-  (read as `standard`), an outline `<cornerLocal>` no `height` (read as 0), an
-  `<object>` the `type` `-1` (read as `none`), and a `<userData>` elements but no
-  `code` (passed over, as ancillary data is, and not reported);
+  (read as `standard`), an outline `<cornerLocal>` or `<cornerRoad>` no `height`
+  (read as 0), a `<parkingSpace>` no `access` (read as `all`), an `<object>` the
+  `type` `-1` (read as `none`), and — passed over and not reported, since they say
+  nothing — a `<signal>` an empty `country` and a `<userData>` elements but no `code`;
+- a road linked to one that does not link back, where the two meet, keeps its link:
+  an end that names nothing is taken to link back, and one that names another road,
+  as where a road splits inside a junction, stays as it is and the link is one-way;
 - a road that ends up to 10 cm from the road it is linked to is moved, whole, onto
   it, when its other end is linked to no road; and a lane that ends up to 10 cm
   from the lane it continues has its end moved onto that lane's — the lane of a

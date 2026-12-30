@@ -29,8 +29,8 @@ use opendrive::core::OpenDrive;
 
 use roadgen_core::geometry::{Curve3, Point3, Polyline3, SamplingConfig, Vector3};
 use roadgen_core::id::{LaneId, RoadId};
-use roadgen_core::map::{Lane, Map};
-use roadgen_core::topology::{Direction, LaneEnd, RoadEnd, RoadLink, RoadLinkTarget};
+use roadgen_core::map::{Lane, Map, Road};
+use roadgen_core::topology::{Direction, LaneEnd, RoadEnd, RoadEndpoint, RoadLink, RoadLinkTarget};
 use roadgen_core::validation::{self, RoadLinkGaps, ValidationConfig};
 
 use super::geometry::{self, SNAP_TOLERANCE};
@@ -255,6 +255,62 @@ fn nudge(curve: &mut Curve3, end: LaneEnd, delta: Vector3, config: SamplingConfi
     }
 }
 
+/// Writes the other half of every road link the document states from one side only,
+/// where the neighbour's end says nothing and the two roads meet.
+///
+/// A neighbour whose end already names something else has no room for it: that link
+/// stays one-way, and [`drop_unmet`] looks at it.
+pub fn complete_links(map: &mut Map, approximations: &mut Approximations) {
+    let config = ValidationConfig::imported();
+    let gaps = RoadLinkGaps::new(map, config);
+    let mut missing: Vec<(RoadEndpoint, RoadLinkTarget)> = Vec::new();
+    for (road, end, neighbour, there) in road_links(map) {
+        let meets = || {
+            gaps.between(road, end)
+                .is_some_and(|gap| gap <= config.position_tolerance)
+        };
+        if neighbour.link.at(there).is_some() || !meets() {
+            continue;
+        }
+        // A road that runs into a junction's connecting road runs into the junction.
+        let back = match &road.junction {
+            Some(junction) if !neighbour.is_connector() => {
+                RoadLinkTarget::Junction(junction.clone())
+            }
+            _ => RoadLinkTarget::Road(RoadEndpoint::new(road.id.clone(), end)),
+        };
+        missing.push((RoadEndpoint::new(neighbour.id.clone(), there), back));
+    }
+    for (at, back) in missing {
+        let Some(road) = map.roads.get_mut(&at.road) else {
+            continue;
+        };
+        // Several roads can name the same silent end; it can name one of them.
+        if road.link.at(at.end).is_none() {
+            road.link.set(at.end, back);
+            approximations.count(
+                "{n} road ends are linked to by a road that meets them and do not link back; \
+                 the link is read as running both ways",
+            );
+        }
+    }
+}
+
+/// Every link from a road to a road there is: the road, its end, the neighbour and the
+/// neighbour's end.
+fn road_links(map: &Map) -> impl Iterator<Item = (&Road, RoadEnd, &Road, RoadEnd)> {
+    map.roads.iter().flat_map(move |road| {
+        [RoadEnd::Start, RoadEnd::End]
+            .into_iter()
+            .filter_map(move |end| match road.link.at(end) {
+                Some(RoadLinkTarget::Road(other)) => {
+                    Some((road, end, map.roads.get(&other.road)?, other.end))
+                }
+                _ => None,
+            })
+    })
+}
+
 /// Drops every movement whose lane ends still do not meet, and every road link
 /// whose roads do not, once the hairline gaps are closed: what is left is a map
 /// [`ValidationConfig::imported`] accepts, measured as validation measures it.
@@ -342,31 +398,42 @@ pub fn drop_unmet(
     let gaps = RoadLinkGaps::new(map, config);
     let mut seen = HashSet::new();
     let mut unlinked = Vec::new();
-    for road in map.roads.iter() {
-        for end in [RoadEnd::Start, RoadEnd::End] {
-            let Some(RoadLinkTarget::Road(other)) = road.link.at(end) else {
-                continue;
-            };
-            if seen.contains(&(&other.road, other.end, &road.id, end)) {
-                continue;
+    for (road, end, neighbour, there) in road_links(map) {
+        if seen.contains(&(&neighbour.id, there, &road.id, end)) {
+            continue;
+        }
+        seen.insert((&road.id, end, &neighbour.id, there));
+        let mutual = validation::links_back(road, end, neighbour, there);
+        // Nothing but where the roads are speaks for a link only one of them makes,
+        // so there a connecting road is held to it too.
+        let gap = if mutual {
+            gaps.gap(road, end)
+        } else {
+            gaps.between(road, end)
+        };
+        let Some(gap) = gap else {
+            continue;
+        };
+        if gap <= tolerance {
+            if !mutual {
+                approximations.count(
+                    "{n} roads are linked to a road end that meets them and names another; \
+                     each link is kept, one way",
+                );
             }
-            seen.insert((&road.id, end, &other.road, other.end));
-            let Some(gap) = gaps.gap(road, end) else {
-                continue;
-            };
-            if gap <= tolerance {
-                continue;
-            }
-            approximations.note(format!(
-                "the {} of road {} is linked to the {} of road {}, but neither their reference \
-                 lines nor their lanes meet there: {gap:.3} m apart, so the link is dropped",
-                end.as_str(),
-                road.id.local_name(),
-                other.end.as_str(),
-                other.road.local_name()
-            ));
-            unlinked.push((road.id.clone(), end));
-            unlinked.push((other.road.clone(), other.end));
+            continue;
+        }
+        approximations.note(format!(
+            "the {} of road {} is linked to the {} of road {}, but neither their reference \
+             lines nor their lanes meet there: {gap:.3} m apart, so the link is dropped",
+            end.as_str(),
+            road.id.local_name(),
+            there.as_str(),
+            neighbour.id.local_name()
+        ));
+        unlinked.push((road.id.clone(), end));
+        if mutual {
+            unlinked.push((neighbour.id.clone(), there));
         }
     }
     for (road, end) in unlinked {
