@@ -977,6 +977,13 @@ is in. A motorway or a slip road **crosses nothing on the level**: one that cros
 another road away from a junction, with nothing carrying one over the other, fails
 validation. Two ordinary streets crossing without a junction are still a map.
 
+`private=True` puts a road on private land: a driveway, the way into a car park, a
+road on a site. Its lanelets are written `location=private`, which Autoware reads to
+stop before it merges onto a public road, and OpenDRIVE, which has no private road
+type, carries it as a `<userData code="private">` of the road; both are read back.
+Through a junction a connecting lane goes with the road it leaves, so the way out of
+private land is private up to the public road, and the way in is public.
+
 ### A corridor plans the roads
 
 Drawing two carriageways, the slip roads, the speed-change lanes and the junctions
@@ -1041,6 +1048,7 @@ stands under a deck or on a corridor's slopes.
 | `Road.structure` | which stretches of the road are on, or in, which structure |
 | `GradeSeparation` | "this road passes over that one (or over water) by way of this structure" |
 | `Road.form` | the road's form of way |
+| `Road.private` | whether the road is on private land |
 | `Interchange` | the junctions, slip roads and structures of one interchange, as one feature |
 
 Every format gets what it can hold. OpenDRIVE writes `<bridge>` and `<tunnel>` and

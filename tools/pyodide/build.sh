@@ -31,7 +31,9 @@ WORK=$(cd "${WORK}" && pwd)
 export PYODIDE_XBUILDENV_PATH=${WORK}/xbuildenv-${PYODIDE_VERSION}
 
 pyodide=${WORK}/venv-${PYODIDE_BUILD}/bin/pyodide
-if [ ! -x "${pyodide}" ]; then
+# Asked to run rather than looked for: the Python uv fetched for it is outside $WORK, so
+# a $WORK brought back from a cache can hold a `pyodide` with no interpreter.
+if ! "${pyodide}" --version >/dev/null 2>&1; then
   uv venv --quiet --clear --python 3.14 "${WORK}/venv-${PYODIDE_BUILD}"
   uv pip install --quiet --python "${WORK}/venv-${PYODIDE_BUILD}" "pyodide-build==${PYODIDE_BUILD}"
 fi

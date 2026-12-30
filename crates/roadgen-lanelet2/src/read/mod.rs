@@ -331,6 +331,7 @@ impl<'a> Reader<'a> {
 
         let mut stubs: HashMap<End, Stub> = HashMap::new();
         let mut unreadable = Vec::new();
+        let mut divided = 0;
         for (strip, &sound) in laid_out.iter().enumerate() {
             let wanted = ENDS.map(|end| plan.stubs.contains(&(strip, end)));
             match self.ribbon(strip, &cuts, wanted) {
@@ -344,6 +345,9 @@ impl<'a> Reader<'a> {
                         }
                     }
                     self.road_of(strip, &ribbon)?;
+                    if !self.is_private(strip) && self.private_lanes(strip).any(|private| private) {
+                        divided += 1;
+                    }
                 }
                 _ => unreadable.extend(self.strips[strip].lanes.iter().map(|lane| lane.lanelet)),
             }
@@ -357,6 +361,12 @@ impl<'a> Reader<'a> {
                 "{} lanelets have no shape a road can be laid out along and are left out: {}",
                 ids.len(),
                 ids.join(", ")
+            ));
+        }
+        if divided > 0 {
+            self.notes.note(format!(
+                "{divided} roads have lanelets with location=private beside others without \
+                 it, and are read as public"
             ));
         }
         self.join(&plan, &stubs)?;
@@ -766,13 +776,14 @@ impl<'a> Reader<'a> {
         }
         let id = self.road_id(index);
         let lanes = self.lay_road(
-            id,
+            id.clone(),
             ribbon.reference.clone(),
             ribbon.length,
             Poly3Profile::default(),
             ribbon.superelevation()?,
             &specs,
         )?;
+        self.road_mut(&id).private = self.is_private(index);
         for (lanelet, lane) in order.into_iter().zip(lanes) {
             self.trace.link(
                 lane.clone(),
@@ -782,6 +793,20 @@ impl<'a> Reader<'a> {
             self.lanes.insert(lanelet, lane);
         }
         Ok(())
+    }
+
+    /// Whether each lanelet of a strip says it is on private land.
+    fn private_lanes(&self, strip: usize) -> impl Iterator<Item = bool> + '_ {
+        self.strips[strip]
+            .lanes
+            .iter()
+            .map(|lane| self.source.lanelets[lane.lanelet].private)
+    }
+
+    /// Whether a strip is on private land, which a road is as a whole: every lanelet
+    /// of it has to say so.
+    fn is_private(&self, strip: usize) -> bool {
+        self.private_lanes(strip).all(|private| private)
     }
 
     fn road_id(&self, strip: usize) -> RoadId {
@@ -827,6 +852,7 @@ impl<'a> Reader<'a> {
             superelevation,
             pavement: PavementProfile::unknown(),
             form: FormOfWay::Unspecified,
+            private: false,
             structure: StructureProfile::at_grade(),
         };
         self.map
@@ -1073,6 +1099,8 @@ impl<'a> Reader<'a> {
             format!("lanelet:{}", self.source.lanelets[lanelet].id),
             Relation::Part,
         );
+        // It is the last metre of the road it is cut from, and on the same land.
+        self.road_mut(&id).private = self.is_private(end.0);
         self.enrol(&id, junction);
         for (own, there) in [
             (RoadEnd::Start, movement.leaves),

@@ -963,6 +963,7 @@ fn road(message: &v1::Road) -> Result<Road> {
             v1::FormOfWay::ServiceRoad => FormOfWay::ServiceRoad,
             v1::FormOfWay::Roundabout => FormOfWay::Roundabout,
         },
+        private: message.private,
         structure,
     })
 }

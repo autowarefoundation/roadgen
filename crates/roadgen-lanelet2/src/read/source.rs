@@ -54,6 +54,8 @@ pub struct SourceLanelet {
     /// Whether the map says the lanelet is a movement through an intersection,
     /// which in Autoware's vocabulary is what a `turn_direction` is.
     pub in_intersection: bool,
+    /// Whether the map says the lanelet is on private land: `location=private`.
+    pub private: bool,
 }
 
 impl SourceLanelet {
@@ -145,6 +147,10 @@ pub fn read(document: &Document, notes: &mut Notes) -> Result<Source, ImportErro
                 .get("speed_limit")
                 .and_then(|text| speed(text)),
             in_intersection: relation.tags.contains_key("turn_direction"),
+            private: relation
+                .tags
+                .get("location")
+                .is_some_and(|location| location == "private"),
         });
     }
     for (subtype, count) in skipped {

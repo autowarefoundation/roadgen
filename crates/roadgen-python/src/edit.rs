@@ -148,6 +148,7 @@ impl PyMap {
         superelevation = None,
         cross_sections = None,
         pavement = None,
+        private = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn update_road(
@@ -165,6 +166,7 @@ impl PyMap {
         superelevation: Option<Vec<(f64, f64)>>,
         cross_sections: Option<Vec<(f64, Vec<PyLane>)>>,
         pavement: Option<Vec<(f64, String)>>,
+        private: Option<bool>,
     ) -> PyResult<()> {
         let line = reference_line(start, end, points, alignment)?;
         let heights = elevation
@@ -202,6 +204,9 @@ impl PyMap {
                 }
                 if let Some(surface) = surface {
                     spec.pavement = surface;
+                }
+                if let Some(private) = private {
+                    spec.private = private;
                 }
                 Ok(())
             })

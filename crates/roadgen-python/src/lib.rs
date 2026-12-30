@@ -778,6 +778,7 @@ impl PyMap {
         form = None,
         corridor = None,
         structures = None,
+        private = false,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn add_road(
@@ -797,6 +798,7 @@ impl PyMap {
         form: Option<&str>,
         corridor: Option<String>,
         structures: Option<&str>,
+        private: bool,
     ) -> PyResult<PyRoad> {
         // Whether the road's structures are chosen from the land, as a corridor's
         // are: a corridor's road has its corridor's say.
@@ -823,7 +825,8 @@ impl PyMap {
         .with_type(
             RoadType::parse(type_)
                 .ok_or_else(|| PyValueError::new_err(format!("unknown road type {type_:?}")))?,
-        );
+        )
+        .with_private(private);
         if let Some(name) = name {
             spec = spec.with_name(name);
         }

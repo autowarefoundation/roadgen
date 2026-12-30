@@ -144,6 +144,13 @@ pub struct RoadSpec {
     pub pavement: PavementProfile,
     /// What part the road plays in the network.
     pub form: FormOfWay,
+    /// Whether the road is on private land: a driveway, the way into a car park, a
+    /// road on a site.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub private: bool,
 }
 
 impl RoadSpec {
@@ -160,6 +167,7 @@ impl RoadSpec {
             superelevation: Poly3Profile::default(),
             pavement: PavementProfile::unknown(),
             form: FormOfWay::Unspecified,
+            private: false,
         }
     }
 
@@ -201,6 +209,12 @@ impl RoadSpec {
     /// slip road.
     pub fn with_form(mut self, form: FormOfWay) -> Self {
         self.form = form;
+        self
+    }
+
+    /// Says whether the road is on private land.
+    pub fn with_private(mut self, private: bool) -> Self {
+        self.private = private;
         self
     }
 
@@ -2050,6 +2064,7 @@ impl Generator {
                 superelevation: spec.superelevation.clone(),
                 pavement: spec.pavement.clone(),
                 form: spec.form,
+                private: spec.private,
                 structure: StructureProfile::at_grade(),
             },
             lanes,
@@ -2438,6 +2453,10 @@ impl Generator {
             LateralSide::Left => half_width.scaled(-1.0),
         };
 
+        // A movement through a junction is of the kind the road it leaves is there: its
+        // type, its surface, its part in the network (a movement off a slip road is a
+        // slip road) and whose land it is on.
+        let leaves = self.map.road(&from_lane.road);
         let spec = RoadSpec {
             name: None,
             reference_line: reference_line.clone(),
@@ -2460,17 +2479,10 @@ impl Generator {
                     ),
                 }],
             }],
-            road_type: self
-                .map
-                .road(&from_lane.road)
-                .map(|road| road.road_type)
-                .unwrap_or(RoadType::Town),
+            road_type: leaves.map_or(RoadType::Town, |road| road.road_type),
             speed_limit: from_lane.speed_limit,
             superelevation: Poly3Profile::default(),
-            // A movement through a junction is surfaced like the road it leaves.
-            pavement: self
-                .map
-                .road(&from_lane.road)
+            pavement: leaves
                 .and_then(|road| {
                     let station = match from_end {
                         RoadEnd::Start => 0.0,
@@ -2480,13 +2492,11 @@ impl Generator {
                 })
                 .map(PavementProfile::constant)
                 .unwrap_or_default(),
-            // And plays the part the road it leaves plays: a movement off a slip road
-            // is a slip road.
-            form: self
-                .map
-                .road(&from_lane.road)
-                .map(|road| road.form)
-                .unwrap_or_default(),
+            form: leaves.map(|road| road.form).unwrap_or_default(),
+            // Autoware's merge-from-private looks for a private lane that meets a
+            // public one, so the way out of private land is private up to the public
+            // road, and the way into it is public.
+            private: leaves.is_some_and(|road| road.private),
         };
         let (road, lanes) = self.build_road(
             &road_id,

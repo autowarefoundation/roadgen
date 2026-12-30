@@ -29,11 +29,7 @@ pub(crate) fn to_user_data(bulbs: &[LightBulb]) -> Vec<UserData> {
             }
             let p = bulb.position;
             let _ = write!(value, ";x={:.6};y={:.6};z={:.6}", p.x, p.y, p.z);
-            UserData {
-                code: BULB_CODE.to_owned(),
-                value: Some(value),
-                elements: Vec::new(),
-            }
+            crate::user_data(BULB_CODE, value)
         })
         .collect()
 }

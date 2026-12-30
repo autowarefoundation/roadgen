@@ -246,6 +246,9 @@ pub struct Road {
     pub pavement: PavementProfile,
     /// What part the road plays in the network.
     pub form: FormOfWay,
+    /// Whether the road is on private land. A junction's connector is where the road
+    /// it leaves is.
+    pub private: bool,
     /// Which stretches of it are on a bridge or in a tunnel; at grade elsewhere.
     pub structure: StructureProfile,
 }
@@ -1042,6 +1045,7 @@ mod tests {
             superelevation: Poly3Profile::default(),
             pavement: PavementProfile::unknown(),
             form: FormOfWay::Unspecified,
+            private: false,
             structure: StructureProfile::at_grade(),
         };
         assert_eq!(road.section_at(0.0), Some(0));

@@ -25,7 +25,6 @@
 //! Once every structure is placed the map's grade separations are derived from
 //! them, as the builder derives them.
 
-use opendrive::core::additional_data::AdditionalData;
 use opendrive::object::bridge_type::BridgeType;
 use opendrive::object::tunnel_type::TunnelType;
 use uom::si::length::meter;
@@ -38,7 +37,7 @@ use roadgen_core::structure::{
 
 use super::Reader;
 use crate::error::ImportError;
-use crate::STRUCTURE_FORM_CODE;
+use crate::{user_value, STRUCTURE_FORM_CODE};
 
 /// One structure to place: the stretches it carries and what it is.
 struct Pending {
@@ -54,14 +53,6 @@ impl Pending {
     fn is_bridge(&self) -> bool {
         matches!(self.spec, StructureSpec::Bridge(_))
     }
-}
-
-/// The form a `<userData>` names, if one does.
-fn form_of(data: &AdditionalData) -> Option<&str> {
-    data.user_data
-        .iter()
-        .find(|entry| entry.code == STRUCTURE_FORM_CODE)
-        .and_then(|entry| entry.value.as_deref())
 }
 
 /// The name an element carries, when it carries one worth keeping.
@@ -87,7 +78,7 @@ pub fn read(reader: &mut Reader<'_>) -> Result<(), ImportError> {
         let id = RoadId::new(&road.id);
         let span = |s: f64, length: f64| RoadSpan::new(id.clone(), s, s + length);
         for bridge in &objects.bridge {
-            let form = form_of(&bridge.additional_data);
+            let form = user_value(&bridge.additional_data, STRUCTURE_FORM_CODE);
             let form = form
                 .and_then(BridgeForm::parse)
                 .unwrap_or(BridgeForm::Bridge);
@@ -112,7 +103,8 @@ pub fn read(reader: &mut Reader<'_>) -> Result<(), ImportError> {
             );
         }
         for tunnel in &objects.tunnel {
-            let form = form_of(&tunnel.additional_data).and_then(TunnelForm::parse);
+            let form = user_value(&tunnel.additional_data, STRUCTURE_FORM_CODE)
+                .and_then(TunnelForm::parse);
             if form.is_none() && tunnel.r#type == TunnelType::Standard {
                 bare_tunnels += 1;
             }
