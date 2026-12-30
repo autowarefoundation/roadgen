@@ -144,6 +144,13 @@ pub struct RoadSpec {
     pub pavement: PavementProfile,
     /// What part the road plays in the network.
     pub form: FormOfWay,
+    /// Whether the road is on private land: a driveway, the way into a car park, a
+    /// road on a site.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub private: bool,
 }
 
 impl RoadSpec {
@@ -160,6 +167,7 @@ impl RoadSpec {
             superelevation: Poly3Profile::default(),
             pavement: PavementProfile::unknown(),
             form: FormOfWay::Unspecified,
+            private: false,
         }
     }
 
@@ -201,6 +209,12 @@ impl RoadSpec {
     /// slip road.
     pub fn with_form(mut self, form: FormOfWay) -> Self {
         self.form = form;
+        self
+    }
+
+    /// Says whether the road is on private land.
+    pub fn with_private(mut self, private: bool) -> Self {
+        self.private = private;
         self
     }
 
@@ -2050,6 +2064,7 @@ impl Generator {
                 superelevation: spec.superelevation.clone(),
                 pavement: spec.pavement.clone(),
                 form: spec.form,
+                private: spec.private,
                 structure: StructureProfile::at_grade(),
             },
             lanes,
@@ -2487,6 +2502,13 @@ impl Generator {
                 .road(&from_lane.road)
                 .map(|road| road.form)
                 .unwrap_or_default(),
+            // And is on the land of the road it leaves: a movement out of private
+            // land is private up to the public road, which is what Autoware's
+            // merge-from-private looks for, and one into it is public.
+            private: self
+                .map
+                .road(&from_lane.road)
+                .is_some_and(|road| road.private),
         };
         let (road, lanes) = self.build_road(
             &road_id,

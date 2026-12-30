@@ -196,6 +196,7 @@ class Map:
         form: Optional[str] = None,
         corridor: Optional[str] = None,
         structures: Optional[str] = None,
+        private: bool = False,
     ) -> Road:
         """`form` is the road's form of way: `motorway`, `slip_road`,
         `multiple_carriageway`, `single_carriageway`, `parallel_road`,
@@ -205,7 +206,9 @@ class Map:
         its structures are chosen from the land. `structures="auto"` has an
         ordinary road's structures chosen from the land the same way: a stretch
         far above it or over water goes on a bridge, one far below it through a
-        bored tunnel, and the rest is cut and filled to meet it."""
+        bored tunnel, and the rest is cut and filled to meet it. `private` is a road
+        on private land, whose lanelets are written `location=private`; the lanes a
+        junction connects are private when the road they leave is."""
         ...
     def add_junction(self, name: Optional[str] = None) -> Junction: ...
     def connect(
@@ -465,6 +468,7 @@ class Map:
         superelevation: Optional[Sequence[tuple[float, float]]] = None,
         cross_sections: Optional[Sequence[tuple[float, Sequence[Lane]]]] = None,
         pavement: Optional[Sequence[tuple[float, str]]] = None,
+        private: Optional[bool] = None,
     ) -> None:
         """Changes a road where it is; what is not given stays, and so do the IDs."""
     def update_lane(

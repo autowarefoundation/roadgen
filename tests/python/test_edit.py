@@ -174,3 +174,22 @@ def test_paint_and_evidence_leave_the_roads_as_they_were(town):
     m.set_marking_style("lane/a/0", "left", width=0.4)
     assert before != {mesh.id: mesh.digest for mesh in m.meshes(classes=["road_marking"])}
     assert m.lane_road("lane/a/0") == a
+
+
+def test_a_road_is_put_on_private_land_and_taken_off_it(town):
+    assert 'v="private"' not in town.to_lanelet2_osm()
+    touched = changed(town, lambda: town.update_road("road/far", private=True))
+    assert touched == {"road/far"}
+    # Its two driving lanes and its pavement, and nothing of the other roads'.
+    assert town.to_lanelet2_osm().count('k="location" v="private"') == 3
+    town.update_road("road/far", speed_limit_kph=20)
+    kept = roadgen.read_construction(town.construction())
+    assert kept.to_lanelet2_osm().count('k="location" v="private"') == 3
+    town.update_road("road/far", private=False)
+    assert 'v="private"' not in town.to_lanelet2_osm()
+
+
+def test_a_road_is_added_on_private_land():
+    m = roadgen.Map(name="t")
+    m.add_road(start=(0, 0, 0), end=(100, 0, 0), lanes=[roadgen.Lane(width=3.5)], private=True)
+    assert 'k="location" v="private"' in m.to_lanelet2_osm()

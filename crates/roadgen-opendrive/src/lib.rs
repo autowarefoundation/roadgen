@@ -226,6 +226,10 @@ const STOP_LINE_SUBTYPE: &str = "stopLine";
 /// the material or `standard`.
 pub const STRUCTURE_FORM_CODE: &str = "structureForm";
 
+/// The `<userData>` code a `<road>` on private land says so under, with the value
+/// `true`; OpenDRIVE's road types have no private one. A public road has none.
+pub const PRIVATE_CODE: &str = "private";
+
 /// The number OpenDRIVE gives a lane: positive to the left of the reference line,
 /// negative to the right, counting outwards from 1, with 0 reserved for the centre.
 pub fn lane_number(side: LateralSide, ordinal: usize) -> i64 {
@@ -986,7 +990,18 @@ impl<'a> Exporter<'a> {
             signals: self.signals(road)?,
             surface: self.surface(road),
             railroad: None,
-            additional_data: AdditionalData::default(),
+            additional_data: AdditionalData {
+                user_data: road
+                    .private
+                    .then(|| UserData {
+                        code: PRIVATE_CODE.to_owned(),
+                        value: Some("true".to_owned()),
+                        elements: Vec::new(),
+                    })
+                    .into_iter()
+                    .collect(),
+                ..AdditionalData::default()
+            },
         })
     }
 

@@ -819,12 +819,15 @@ impl<'a> Exporter<'a> {
     }
 
     fn location_of(&self, lane: &Lane) -> &'static str {
-        // A motorway or a slip road is out of town by what it is, whatever the
-        // road type says about where it runs.
+        // Private land is private in town or out of it. A motorway or a slip road
+        // is out of town by what it is, whatever the road type says about where it
+        // runs.
         self.map
             .road(&lane.road)
             .map(|road| {
-                if road.form.is_controlled_access() {
+                if road.private {
+                    "private"
+                } else if road.form.is_controlled_access() {
                     "nonurban"
                 } else {
                     road.road_type.lanelet2_location()

@@ -170,6 +170,9 @@ pub struct RoadEntry {
     /// The road's form of way, when one was stated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form: Option<String>,
+    /// Whether the road is on private land.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
     /// The stretches of it on a bridge or in a tunnel.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub structures: Vec<StructureSpanEntry>,
@@ -424,6 +427,7 @@ impl IrCatalog {
                         .collect(),
                     form: (road.form != roadgen_core::semantics::FormOfWay::Unspecified)
                         .then(|| road.form.as_str().to_owned()),
+                    private: road.private,
                     structures: road
                         .structure
                         .spans()

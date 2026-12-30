@@ -752,6 +752,7 @@ impl Writer {
                 })
                 .collect(),
             form: form(road.form),
+            private: road.private,
             structure: road
                 .structure
                 .spans()

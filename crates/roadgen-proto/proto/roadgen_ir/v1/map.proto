@@ -135,6 +135,8 @@ message Road {
   // Which stretches are on a bridge or in a tunnel, ascending and never
   // overlapping; at grade elsewhere.
   repeated StructureSpan structure = 14;
+  // On private land: a driveway, the way into a car park, a road on a site.
+  bool private = 15;
 }
 
 // One lane of one road.
