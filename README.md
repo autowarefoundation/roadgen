@@ -1519,6 +1519,19 @@ id; once the built network is loaded, the crosswalk also reaches the lane of the
 crossing netconvert built for it (`:j_x_c0_0`, role `crossing`), matched by the
 `crossingEdges` netconvert records on it.
 
+**Run cars and pedestrians together at half-second steps or finer**, on SUMO 1.21 or
+later:
+
+```bash
+sumo -n network/demo_town.net.xml -r cars.rou.xml,walks.rou.xml --step-length 0.5
+```
+
+At SUMO's default of one second a turning car that has let a pedestrian go by moves
+several metres in one step, and SUMO can report its body touching the pedestrian in
+the last centimetres of the crossing. The right of way is not at fault: netconvert
+works out the same one with the export's connection shapes as without. Before 1.21
+SUMO's pedestrians also walk into passing cars at finer steps, whatever the shapes.
+
 ### Bicycles on sidewalks
 
 By default a sidewalk is the pedestrians' (`allow="pedestrian"`), and bicycles keep to

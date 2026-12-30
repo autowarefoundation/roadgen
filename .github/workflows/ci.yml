@@ -49,6 +49,18 @@ jobs:
         run: cargo test --workspace
         env:
           ROADGEN_REQUIRE_SUMO: "1"
+      # The runner's SUMO is 1.18, whose pedestrians walk into passing cars whatever
+      # network they are given, so the test with both in one run needs a newer one.
+      - name: Test cars and pedestrians together on a newer SUMO
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/sumo"
+          "$RUNNER_TEMP/sumo/bin/pip" install --quiet eclipse-sumo==1.26.0
+          SUMO_HOME=$("$RUNNER_TEMP/sumo/bin/python" -c "import sumo; print(sumo.SUMO_HOME)")
+          export SUMO_HOME
+          cargo test -p roadgen-integration-tests --test sumo_tls
+        env:
+          ROADGEN_REQUIRE_SUMO: "1"
 
   python:
     strategy:

@@ -279,23 +279,73 @@ fn compare_vehicle_links(written: &Lights, built: &Lights) {
     }
 }
 
+/// Every movement the lights control, from edge and to edge.
+fn controlled_movements(lights: &Lights) -> BTreeSet<(&str, &str)> {
+    lights
+        .links
+        .keys()
+        .map(|(from, _, to, _)| (from.as_str(), to.as_str()))
+        .collect()
+}
+
+/// A vehicle every `period` seconds along each movement, until `end`: `m<index>`.
+fn flows(movements: &BTreeSet<(&str, &str)>, period: u32, end: u32) -> String {
+    movements
+        .iter()
+        .enumerate()
+        .map(|(index, (from, to))| {
+            format!(
+                "    <flow id=\"m{index}\" begin=\"0\" end=\"{end}\" period=\"{period}\" \
+                 from=\"{from}\" to=\"{to}\"/>\n"
+            )
+        })
+        .collect()
+}
+
+/// Pedestrians crossing every arm of a crosswalk crossroads at the junction, both
+/// ways, setting off at `depart`: from a metre short of the junction on one pavement
+/// to a metre short of it on the other, a walk of a few metres. Person `p<index>`
+/// makes the walk of that index, from edge and to edge.
+fn walks_across(network: &sumo_build::SumoNetwork, depart: f64) -> (String, Vec<(String, String)>) {
+    let near_junction = |edge: &str| {
+        let edge = network.edge(edge);
+        let pavement = edge
+            .lanes
+            .iter()
+            .find(|lane| lane.allow.as_deref() == Some("pedestrian"))
+            .unwrap_or_else(|| panic!("{} has no pavement", edge.id));
+        if edge.to.as_deref() == Some("j_x") {
+            pavement.length - 1.0
+        } else {
+            1.0
+        }
+    };
+    let mut walks = Vec::new();
+    let mut persons = String::new();
+    for arm in ["west", "east", "north", "south"] {
+        let (fwd, bwd) = (format!("{arm}.fwd"), format!("{arm}.bwd"));
+        for (from, to) in [(&fwd, &bwd), (&bwd, &fwd)] {
+            persons.push_str(&format!(
+                "    <person id=\"p{}\" depart=\"{depart}\" departPos=\"{:.2}\">\n        \
+                 <walk from=\"{from}\" to=\"{to}\" arrivalPos=\"{:.2}\"/>\n    \
+                 </person>\n",
+                walks.len(),
+                near_junction(from),
+                near_junction(to),
+            ));
+            walks.push((from.clone(), to.clone()));
+        }
+    }
+    (persons, walks)
+}
+
 /// Runs the network in the simulator for [`STEPS`] seconds with a steady flow of
 /// vehicles along every controlled movement, and checks that SUMO said nothing and
 /// that every movement got vehicles through.
 fn drive(directory: &Path, prefix: &str, lights: &Lights) {
-    let movements: BTreeSet<(&str, &str)> = lights
-        .links
-        .keys()
-        .map(|(from, _, to, _)| (from.as_str(), to.as_str()))
-        .collect();
+    let movements = controlled_movements(lights);
     let mut routes = String::from("<routes>\n");
-    for (index, (from, to)) in movements.iter().enumerate() {
-        routes.push_str(&format!(
-            "    <flow id=\"m{index}\" begin=\"0\" end=\"{}\" period=\"9\" from=\"{from}\" \
-             to=\"{to}\"/>\n",
-            STEPS / 2
-        ));
-    }
+    routes.push_str(&flows(&movements, 9, STEPS / 2));
     routes.push_str("</routes>\n");
     std::fs::write(directory.join("demand.rou.xml"), routes).unwrap();
 
@@ -795,33 +845,7 @@ fn a_signalised_crossroads_with_crossings_keeps_the_vehicle_links() {
         // And a pedestrian crosses every arm at the junction, both ways, on the
         // crossing and under the light: from a metre short of the junction on one
         // pavement to a metre short of it on the other, a walk of a few metres.
-        let near_junction = |edge: &str| {
-            let edge = network.edge(edge);
-            let pavement = edge
-                .lanes
-                .iter()
-                .find(|lane| lane.allow.as_deref() == Some("pedestrian"))
-                .unwrap_or_else(|| panic!("{} has no pavement", edge.id));
-            let arriving = edge.to.as_deref() == Some("j_x");
-            let position = if arriving { pavement.length - 1.0 } else { 1.0 };
-            (edge.id.clone(), position)
-        };
-        let mut walks = Vec::new();
-        let mut persons = String::new();
-        for arm in ["west", "east", "north", "south"] {
-            let (fwd, bwd) = (format!("{arm}.fwd"), format!("{arm}.bwd"));
-            for (from, to) in [(&fwd, &bwd), (&bwd, &fwd)] {
-                let (from_edge, depart) = near_junction(from);
-                let (to_edge, arrive) = near_junction(to);
-                persons.push_str(&format!(
-                    "    <person id=\"p{}\" depart=\"0\" departPos=\"{depart:.2}\">\n        \
-                     <walk from=\"{from_edge}\" to=\"{to_edge}\" arrivalPos=\"{arrive:.2}\"/>\n    \
-                     </person>\n",
-                    walks.len()
-                ));
-                walks.push((from.clone(), to.clone()));
-            }
-        }
+        let (persons, walks) = walks_across(&network, 0.0);
         std::fs::write(
             directory.path().join("walks.rou.xml"),
             format!("<routes>\n{persons}</routes>\n"),
@@ -839,6 +863,139 @@ fn a_signalised_crossroads_with_crossings_keeps_the_vehicle_links() {
                 *length < 25.0,
                 "{handedness:?}: {from} to {to} took {length} m, so it did not use the \
                  crossing"
+            );
+        }
+    }
+}
+
+/// Who gives way to whom at the junction `j_x` of a built network, as netconvert
+/// worked it out: each link's `response` and `foes`, in link order.
+fn right_of_way(net: &Path) -> Vec<(String, String)> {
+    let xml = std::fs::read_to_string(net).unwrap();
+    let mut reader = Reader::from_str(&xml);
+    let mut requests = Vec::new();
+    let mut inside = false;
+    loop {
+        match reader.read_event().unwrap() {
+            Event::Eof => break,
+            Event::Start(element) if element.name().as_ref() == b"junction" => {
+                inside = attributes(&element)["id"] == "j_x";
+            }
+            Event::End(element) if element.name().as_ref() == b"junction" => inside = false,
+            Event::Start(element) | Event::Empty(element)
+                if inside && element.name().as_ref() == b"request" =>
+            {
+                let request = attributes(&element);
+                requests.push((request["response"].clone(), request["foes"].clone()));
+            }
+            _ => {}
+        }
+    }
+    requests
+}
+
+/// The IR's paths across a junction, written as the connections' shapes, leave the
+/// right of way at its crossings as netconvert has it without them: every vehicle
+/// gives way to the pedestrians on the crossing it comes over and the one it leaves
+/// by (#97).
+#[test]
+fn the_connection_shapes_change_no_right_of_way_at_a_crossing() {
+    if !sumo_build::sumo_available() {
+        return;
+    }
+    for handedness in [TrafficHandedness::RightHand, TrafficHandedness::LeftHand] {
+        let (map, _) = scenarios::signalised_crosswalk_crossroads(handedness);
+        let (directory, prefix, _) = build_and_compare(&map);
+        let shaped = right_of_way(&directory.path().join(format!("{prefix}.net.xml")));
+
+        let connections = directory.path().join(format!("{prefix}.con.xml"));
+        let written = std::fs::read_to_string(&connections).unwrap();
+        let mut pieces = written.split(" shape=\"");
+        let mut bare = pieces.next().unwrap().to_owned();
+        for piece in pieces {
+            bare.push_str(piece.split_once('"').unwrap().1);
+        }
+        assert_ne!(bare, written, "{handedness:?}: no connection has a shape");
+        std::fs::write(&connections, bare).unwrap();
+        let unshaped = right_of_way(&sumo_build::netconvert(directory.path(), &prefix));
+        assert_eq!(shaped, unshaped, "{handedness:?}");
+
+        // Twelve movements and then four crossings; a response is read from the
+        // right, so its first four signs are the crossings.
+        assert_eq!(shaped.len(), 16, "{handedness:?}: {shaped:?}");
+        for (link, (response, _)) in shaped.iter().take(12).enumerate() {
+            assert_eq!(
+                response[..4].matches('1').count(),
+                2,
+                "{handedness:?}: link {link} gives way to {response}"
+            );
+        }
+    }
+}
+
+/// Cars on every movement and pedestrians on every crossing, in one run, never meet.
+///
+/// Run at half-second steps: at SUMO's default of one, a car that let a pedestrian
+/// go by is moved on by several metres at once, and its turning body can touch the
+/// pedestrian in the last centimetres of the crossing (#97). SUMO before 1.21 has
+/// pedestrians walk into passing cars at any step, with the export's connection
+/// shapes or without, so there this checks nothing.
+#[test]
+fn cars_and_pedestrians_share_a_signalised_crossroads() {
+    if !sumo_build::sumo_available() {
+        return;
+    }
+    let version = sumo_build::sumo_version();
+    if version < (1, 21) {
+        eprintln!(
+            "skipped: SUMO {}.{} is older than 1.21",
+            version.0, version.1
+        );
+        return;
+    }
+    for handedness in [TrafficHandedness::RightHand, TrafficHandedness::LeftHand] {
+        let (map, _) = scenarios::signalised_crosswalk_crossroads(handedness);
+        let (directory, prefix, lights) = build_and_compare(&map);
+        let network =
+            sumo_build::SumoNetwork::read(&directory.path().join(format!("{prefix}.net.xml")));
+        let vehicles = flows(&controlled_movements(&lights), 9, STEPS / 2);
+        // Over a whole cycle, and at the times the default step has them collide.
+        for depart in (0..80).step_by(8).map(f64::from).chain([27.5, 28.0]) {
+            let (persons, walks) = walks_across(&network, depart);
+            for (file, demand) in [("cars.rou.xml", &vehicles), ("walks.rou.xml", &persons)] {
+                std::fs::write(
+                    directory.path().join(file),
+                    format!("<routes>\n{demand}</routes>\n"),
+                )
+                .unwrap();
+            }
+            let output = Command::new(sumo_build::tool("sumo").expect("sumo"))
+                .args(["-n", &format!("{prefix}.net.xml")])
+                .args(["-r", "cars.rou.xml,walks.rou.xml"])
+                .args(["--end", "300"])
+                .args(["--step-length", "0.5"])
+                .args(["--no-step-log", "true"])
+                .args(["--collision.check-junctions", "true"])
+                .args(["--collision-output", "collisions.xml"])
+                .args(["--tripinfo-output", "trips.xml"])
+                .current_dir(directory.path())
+                .output()
+                .expect("sumo should run");
+            assert!(
+                output.status.success(),
+                "sumo could not run the network:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let read = |file: &str| std::fs::read_to_string(directory.path().join(file)).unwrap();
+            let collisions = read("collisions.xml");
+            assert!(
+                !collisions.contains("<collision "),
+                "{handedness:?}, pedestrians from {depart} s:\n{collisions}"
+            );
+            assert_eq!(
+                read("trips.xml").matches("<personinfo ").count(),
+                walks.len(),
+                "{handedness:?}, pedestrians from {depart} s: not everyone arrived"
             );
         }
     }

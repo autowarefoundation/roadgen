@@ -62,6 +62,29 @@ pub fn sumo_available() -> bool {
     false
 }
 
+/// The major and minor version of the simulator, which must be there.
+pub fn sumo_version() -> (u32, u32) {
+    let output = Command::new(tool("sumo").expect("sumo"))
+        .arg("--version")
+        .output()
+        .expect("sumo should run");
+    let text = String::from_utf8_lossy(&output.stdout);
+    // "Eclipse SUMO sumo Version 1.18.0", "Eclipse SUMO sumo 1.26.0", or "v1_26_0+..."
+    // for a build from source.
+    let version = text
+        .split_whitespace()
+        .map(|word| word.trim_start_matches('v'))
+        .find(|word| word.starts_with(|first: char| first.is_ascii_digit()))
+        .unwrap_or_else(|| panic!("no version in {text}"));
+    let mut numbers = version
+        .split(['.', '_', '+'])
+        .map_while(|number| number.parse().ok());
+    match (numbers.next(), numbers.next()) {
+        (Some(major), Some(minor)) => (major, minor),
+        _ => panic!("no version in {text}"),
+    }
+}
+
 /// Whether a line SUMO printed is about something other than the file it was given.
 ///
 /// Two kinds are not the export's business. One is about the machine: SUMO says so
