@@ -1529,7 +1529,9 @@ sumo -n network/demo_town.net.xml -r cars.rou.xml,walks.rou.xml --step-length 0.
 At SUMO's default of one second a turning car that has let a pedestrian go by moves
 several metres in one step, and SUMO can report its body touching the pedestrian in
 the last centimetres of the crossing. The right of way is not at fault: netconvert
-works out the same one with the export's connection shapes as without. Before 1.21
+works out the same one with the export's connection shapes as without. A finer step
+makes such contacts rare rather than impossible: at 0.05 s one run in a few hundred
+still had one, with the shapes or without. Before 1.21
 SUMO's pedestrians also walk into passing cars at finer steps, whatever the shapes.
 
 ### Bicycles on sidewalks
