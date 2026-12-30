@@ -198,8 +198,8 @@ pub fn read<'a>(reader: &mut Reader<'a>) -> Result<(), ImportError> {
 enum StopAt {
     /// At a stop line the document draws.
     Drawn(ObjectId),
-    /// At a junction mouth the document draws no line across, where the reader
-    /// draws one.
+    /// At a junction mouth the document draws no line across, or none across some
+    /// of its lanes, where the reader draws one.
     Mouth(RoadEndpoint),
 }
 
@@ -226,9 +226,10 @@ struct PendingRule {
 /// or — where it draws none — at one the reader draws across the mouth
 /// (`mouth_line`). CARLA's Town maps draw theirs as `StopLine` objects on the
 /// connecting roads, which `read_stop_line` reads as stopping the mouth they are
-/// painted across. A mouth lane no document line
-/// names stops at no line, as `Map::traffic_light_stops` reads a rule of
-/// several. A light stops traffic *somewhere*, and Lanelet2's `ref_line` is how
+/// painted across. Where the document's lines cross only some of a mouth's lanes,
+/// the reader draws one over the rest: `Map::traffic_light_stops` stops a lane no
+/// line of several names at none. A rule whose one line is the document's needs
+/// none beside it, since that line stops every lane of the rule. A light stops traffic *somewhere*, and Lanelet2's `ref_line` is how
 /// Autoware knows where; the place is not in doubt, since by now every
 /// lane a light governs is an approach (see `read_signal`), and it stops where it
 /// enters the junction. Lanes that run into no junction stop at a document's line
@@ -277,16 +278,23 @@ fn read_controllers(
             );
         }
         let mut stops: Vec<(StopAt, Vec<LaneId>)> = Vec::new();
-        for (mouth, lanes) in reader.mouths(&lanes) {
+        let mouths = reader.mouths(&lanes);
+        let one_mouth = mouths.len() == 1;
+        for (mouth, lanes) in mouths {
             let across = reader.stop_lines_across(stop_lines, &lanes);
-            if !across.is_empty() {
-                stops.extend(
-                    across
-                        .into_iter()
-                        .map(|line| (StopAt::Drawn(line), Vec::new())),
-                );
-            } else if let Some(mouth) = mouth {
-                stops.push((StopAt::Mouth(mouth), lanes));
+            // The only line of a rule stops all its lanes, whichever it names.
+            let bare = if one_mouth && across.len() == 1 {
+                Vec::new()
+            } else {
+                reader.not_crossed(&across, lanes)
+            };
+            stops.extend(
+                across
+                    .into_iter()
+                    .map(|line| (StopAt::Drawn(line), Vec::new())),
+            );
+            if let (Some(mouth), false) = (mouth, bare.is_empty()) {
+                stops.push((StopAt::Mouth(mouth), bare));
             }
         }
         pending.push(PendingRule {
@@ -319,8 +327,8 @@ fn read_controllers(
     for (mouth, lanes) in at_mouth {
         if let Some(line) = reader.mouth_line(&mouth, lanes)? {
             reader.approximations.count(
-                "{n} junction mouths have traffic lights and no stop line, and are read with \
-                 one drawn across the end of the lanes that stop there",
+                "{n} junction mouths have traffic lights and lanes with no stop line, and are \
+                 read with one drawn across the end of those lanes",
             );
             drawn.push((mouth, line));
         }
@@ -1194,6 +1202,14 @@ impl Reader<'_> {
             .collect();
         across.sort_by_key(|(crossed, _)| std::cmp::Reverse(*crossed));
         across.into_iter().map(|(_, id)| id.clone()).collect()
+    }
+
+    /// Those of `lanes` that none of `lines` names.
+    fn not_crossed(&self, lines: &[ObjectId], mut lanes: Vec<LaneId>) -> Vec<LaneId> {
+        for line in lines.iter().filter_map(|id| self.map.objects.get(id)) {
+            lanes.retain(|lane| !line.lanes.contains(lane));
+        }
+        lanes
     }
 
     /// The lanes that feed a connecting road from outside its junction.
