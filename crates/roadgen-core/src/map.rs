@@ -24,8 +24,8 @@ use crate::id::{
 use crate::land_cover::LandCover;
 use crate::scene::SceneSettings;
 use crate::semantics::{
-    BoundaryMarking, FormOfWay, LaneType, MapObject, PavementProfile, RoadMarking, RoadType,
-    TrafficRule,
+    BoundaryMarking, FormOfWay, LaneType, MapObject, ObjectGeometry, PavementProfile, RoadMarking,
+    RoadType, TrafficRule,
 };
 use crate::site::Site;
 use crate::structure::{GradeSeparation, Interchange, Structure, StructureProfile};
@@ -896,6 +896,44 @@ impl Map {
             groups.push((None, rest));
         }
         groups
+    }
+
+    /// Where a light applies: the middle of the stop line it stops traffic at, if
+    /// any — of the lines the rules that name it stop their lanes at
+    /// ([`Map::traffic_light_stops`]), the one a lane of the light's own stops at,
+    /// or the first of them where none does. CARLA builds a light's stop boxes
+    /// from its signal's `s`, so a light whose rule has a stop line stops traffic
+    /// there rather than under its own heads.
+    pub fn light_stop_line(&self, light: &ObjectId) -> Option<Point3> {
+        let governs = self
+            .objects
+            .get(light)
+            .map(|object| object.lanes.as_slice())
+            .unwrap_or_default();
+        let stops: Vec<(ObjectId, Vec<LaneId>)> = self
+            .rules
+            .iter()
+            .filter_map(|rule| match rule {
+                TrafficRule::TrafficLight {
+                    lights,
+                    stop_lines,
+                    lanes,
+                } if lights.contains(light) => Some(self.traffic_light_stops(stop_lines, lanes)),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|(line, lanes)| Some((line?, lanes)))
+            .collect();
+        let (stop_line, _) = stops
+            .iter()
+            .find(|(_, lanes)| lanes.iter().any(|lane| governs.contains(lane)))
+            .or(stops.first())?;
+        let object = self.objects.get(stop_line)?;
+        Some(match &object.geometry {
+            ObjectGeometry::Point(position) => *position,
+            ObjectGeometry::Line(curve) => curve.start_point().lerp(curve.end_point(), 0.5),
+            ObjectGeometry::Band { left, right } => left.start_point().lerp(right.end_point(), 0.5),
+        })
     }
 
     /// Lanes that reach `lane` in one step.
