@@ -3430,6 +3430,24 @@ impl PyMap {
             .ok_or_else(|| PyValueError::new_err(format!("no such lane: {lane}")))
     }
 
+    /// What a lane is for: `driving`, `shoulder`, `sidewalk`, ...
+    fn lane_type(&mut self, lane: &str) -> PyResult<String> {
+        self.ensure_built()?;
+        let map = self.built.as_ref().expect("just built");
+        map.lane(&LaneId::parse_printed(lane))
+            .map(|held| held.lane_type.as_str().to_owned())
+            .ok_or_else(|| PyValueError::new_err(format!("no such lane: {lane}")))
+    }
+
+    /// The ID of the junction a road is a way through, or `None` for any other road.
+    fn road_junction(&mut self, road: &str) -> PyResult<Option<String>> {
+        self.ensure_built()?;
+        let map = self.built.as_ref().expect("just built");
+        map.road(&RoadId::parse_printed(road))
+            .map(|held| held.junction.as_ref().map(ToString::to_string))
+            .ok_or_else(|| PyValueError::new_err(format!("no such road: {road}")))
+    }
+
     /// The vertices of a lane's two edges, `(left, right)`, in travel order.
     #[allow(clippy::type_complexity)]
     fn lane_boundaries(

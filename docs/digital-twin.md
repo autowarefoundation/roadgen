@@ -704,6 +704,7 @@ spread, and the observations it comes from. `METRICS` lists them:
 | --- | --- |
 | Scan | `point_to_surface`, `point_to_plane`, `point_to_point`, `chamfer`, `surface_normal`, `unexplained_points` |
 | Survey and detections | `elevation`, `lane_boundary`, `stop_line`, `crosswalk`, `object_position`, `object_angle`, `unmatched_observations` |
+| Where was driven | `wrong_way`, `off_lane`, `missing_connections` |
 | Pictures | `psnr`, `ssim`, `lpips`, `color_difference`, `depth`, `semantic_iou`, `instance_iou`, `marking_alignment`, `texture_coverage` |
 | The map by itself | `hd_map_problems`, `map_issues`, `cracks`, `ground_gap` |
 
@@ -712,6 +713,21 @@ A sign or a line that does not say what it is of is taken for the nearest of its
 What could not be compared is in `warnings`, and what is wrong in `errors`, each with a
 `code`: a photograph with no render, a render from another scene or from another place, a sign
 the map does not have.
+
+The poses by themselves say whether the map has lanes where the vehicle drove, that go its
+way and are joined. `wrong_way` is the share of what was driven that was against a lane,
+`off_lane` the share that was in none, and `missing_connections` how many pairs of lanes it
+went from one to the other of that the map does not join, in `missing`: `from`, `to`, the
+`position` and the `times`. At a junction a vehicle is over several lanes at once, so the
+drive is explained as a whole, and what is told is what no account of it could do without;
+`roadgen.driven` is that by itself. The way a vehicle faces is needed: what it did not drive
+forward is left out, with a warning. It says nothing of ways nobody took, and nor does a map
+that has fewer lanes come out better, for then more was driven in none. To turn a lane of a
+road that goes one way, give `update_road` its `lanes` with the other `direction` and its
+ends moved by the width, for traffic keeps to its side of the reference line.
+`connect_lanes` joins the two lanes that are `missing`. In a junction whose ways lie over
+each other one more may add to its `cracks`, so an edit of what is joined is judged by the
+`metrics` that it is about.
 
 `is_improved` is that something is better by a hundredth or more and nothing is worse, among
 all the numbers or the `metrics` that are given. A number that is gone counts as worse, and
