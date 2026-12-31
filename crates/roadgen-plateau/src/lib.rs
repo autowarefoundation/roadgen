@@ -39,6 +39,7 @@ mod models;
 mod network;
 mod raise;
 mod surface;
+mod surroundings;
 mod things;
 mod tunnel;
 
@@ -46,14 +47,17 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub use error::ImportError;
+use roadgen_core::asset::Note;
+use roadgen_core::builder::MapBuilder;
 use roadgen_core::geometry::SamplingConfig;
-use roadgen_core::map::{MapMetadata, Projection, TrafficHandedness};
+use roadgen_core::map::{Map, MapMetadata, Projection, TrafficHandedness};
 use roadgen_core::trace::Trace;
 use roadgen_core::units::GeoOrigin;
 use roadgen_core::validation::UnvalidatedMap;
 
 use frame::Frame;
 use network::Circle;
+pub use surroundings::Surroundings;
 
 /// The part of a city to read: everything within `radius` metres of a place.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -112,6 +116,10 @@ pub struct Imported {
     pub approximations: Vec<String>,
     /// Which feature each road, building and surface was read from, by `gml:id`.
     pub trace: Trace,
+    /// The roads and buildings as the map was asked to have them. Change them, and
+    /// `surroundings.make` is the map again.
+    pub builder: MapBuilder,
+    pub surroundings: Surroundings,
 }
 
 /// What the reading could not keep, collected as it goes.
@@ -374,7 +382,7 @@ fn assemble(mut held: gml::Document, options: &ReadOptions) -> Result<Imported, 
     let land = things::land(&held.triangles, &frame, &mut notes)?;
     held.triangles = Vec::new();
     let locator = land.as_ref().map(|tin| tin.locator());
-    let (builder, said) = network::lay_out(
+    let (mut builder, said) = network::lay_out(
         &held.roads,
         &frame,
         circle,
@@ -384,9 +392,9 @@ fn assemble(mut held: gml::Document, options: &ReadOptions) -> Result<Imported, 
         &mut notes,
         &mut trace,
     )?;
-    let mut map = builder.finish().map_err(ImportError::invalid)?;
+    let mut town = Map::new(builder.metadata().clone());
     things::put_buildings(
-        map.as_map_mut(),
+        &mut town,
         &held.buildings,
         &frame,
         circle,
@@ -398,13 +406,10 @@ fn assemble(mut held: gml::Document, options: &ReadOptions) -> Result<Imported, 
         &mut notes,
         &mut trace,
     )?;
-    let wanted = bridge::wanted(map.as_map(), locator.as_ref(), &said);
     drop(locator);
-    if let Some(tin) = land {
-        let tin = bed::bed(tin, map.as_map(), &wanted, &mut notes)?;
-        things::put_land(map.as_map_mut(), tin, "dem", &mut trace);
-    }
-    let map = bridge::bridges(map, wanted, &mut notes);
+    move_in(&mut builder, town)?;
+    let surroundings = Surroundings { land, said };
+    let map = surroundings.finish(builder.clone(), &mut notes, &mut trace)?;
     let it = map.as_map();
     if it.roads.is_empty() && it.buildings.is_empty() && it.tin_surfaces.is_empty() {
         return Err(nothing());
@@ -414,7 +419,26 @@ fn assemble(mut held: gml::Document, options: &ReadOptions) -> Result<Imported, 
         map,
         approximations: notes.0,
         trace,
+        builder,
+        surroundings,
     })
+}
+
+/// Has a builder put the buildings and models of a map on its own.
+fn move_in(builder: &mut MapBuilder, town: Map) -> Result<(), ImportError> {
+    for building in town.buildings.iter() {
+        let parts = (building.parts.iter())
+            .filter_map(|id| town.building_parts.get(id).cloned())
+            .collect();
+        (builder.add_building_of(building.clone(), parts)).map_err(ImportError::invalid)?;
+    }
+    for asset in town.assets.iter() {
+        builder.note(Note::Asset(Box::new(asset.clone())));
+    }
+    for evidence in town.evidence {
+        builder.note(Note::Evidence(evidence));
+    }
+    Ok(())
 }
 
 fn say_unread(unread: &BTreeMap<String, usize>, notes: &mut Notes) {

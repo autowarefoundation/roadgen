@@ -19,19 +19,22 @@ use roadgen_carla::environment;
 use roadgen_core::prelude::*;
 use roadgen_core::{SceneSettings, SurfaceConfig};
 
-use crate::{runtime_error, BuildingRules, PyMap, Source};
+use crate::{runtime_error, BuildingRules, City, PyMap, Source};
 
 const FORMAT: &str = "roadgen-construction";
 /// Raised with anything that is added or changed, so that a roadgen that does not know of it
 /// refuses the file and does not leave it out. What was written before is still read: a
 /// field that is added has a `serde(default)`, and one that is changed is brought up to
 /// date from the version that has it otherwise.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 /// Everything a map is generated from.
 #[derive(Serialize, Deserialize)]
 struct Construction<B> {
     builder: B,
+    /// What a map that was read from a city model has besides, since version 4.
+    #[serde(default)]
+    city: Option<roadgen_plateau::Surroundings>,
     buildings: Option<BuildingRules>,
     land: Option<(environment::GroundSpec, u64)>,
     places: environment::Places,
@@ -93,6 +96,7 @@ impl PyMap {
             version: VERSION,
             construction: Construction {
                 builder: self.builder()?,
+                city: (self.city.as_ref()).map(|city| city.surroundings.clone()),
                 buildings: self.buildings.clone(),
                 land: self.land.clone(),
                 places: self.places.clone(),
@@ -122,6 +126,13 @@ pub fn read_construction(text: &str) -> PyResult<PyMap> {
         return Err(wrong("it does not say how the map is drawn".to_owned()));
     }
     let mut map = PyMap::of(Source::Built(Arc::new(held.builder)));
+    map.city = held.city.map(|surroundings| {
+        Arc::new(City {
+            surroundings,
+            notes: Vec::new(),
+            trace: None,
+        })
+    });
     map.buildings = held.buildings;
     map.land = held.land;
     map.places = held.places;

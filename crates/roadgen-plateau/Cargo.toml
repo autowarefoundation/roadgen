@@ -8,12 +8,16 @@ repository.workspace = true
 homepage.workspace = true
 description = "Reads Project PLATEAU's CityGML city models into the roadgen canonical IR"
 
+[features]
+serde = ["dep:serde", "roadgen-core/serde"]
+
 [dependencies]
 roadgen-core.workspace = true
 ll2-projection.workspace = true
 quick-xml.workspace = true
 spade.workspace = true
 base64.workspace = true
+serde = { workspace = true, optional = true }
 serde_json.workspace = true
 # Older deliveries have their pictures in TIFF, which glTF does not.
 image = { workspace = true, features = ["tiff"] }

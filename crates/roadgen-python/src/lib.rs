@@ -568,6 +568,9 @@ impl PyAlignment {
 #[derive(Clone)]
 pub struct PyMap {
     source: Source,
+    /// The city model it was read from, if it was, without the roads and buildings that
+    /// `source` has.
+    city: Option<Arc<City>>,
     built: Option<Arc<ValidatedMap>>,
     /// The IR fingerprint of `built`, once a trace has needed it, and cleared with it.
     /// Every export records it in its trace, and it is a digest of the whole map, so
@@ -618,6 +621,15 @@ enum Source {
     },
 }
 
+/// What a map that was read from a city model has besides what it was asked to be.
+struct City {
+    surroundings: roadgen_plateau::Surroundings,
+    /// What the reading decided, and what each element was read from. A map that was
+    /// taken up again has neither.
+    notes: Vec<String>,
+    trace: Option<roadgen_core::trace::Trace>,
+}
+
 impl PyMap {
     /// A map read from a file rather than built here: it exports, and cannot be
     /// added to.
@@ -639,6 +651,7 @@ impl PyMap {
     fn of(source: Source) -> PyMap {
         PyMap {
             source,
+            city: None,
             built: None,
             fingerprint: None,
             buildings: None,
@@ -816,6 +829,9 @@ impl PyMap {
                 )))
             }
         };
+        if structured {
+            self.without_land()?;
+        }
         let reference_line = edit::reference_line(start, end, points, alignment)?
             .ok_or_else(|| PyValueError::new_err(edit::ONE_SHAPE))?;
         let mut spec = RoadSpec::new(
@@ -1115,6 +1131,7 @@ impl PyMap {
             ..environment::GroundSpec::default()
         };
         ground.check().map_err(PyValueError::new_err)?;
+        self.without_land()?;
         self.land = Some((ground, seed));
         Ok(())
     }
@@ -1258,7 +1275,9 @@ impl PyMap {
     fn read_warnings(&self) -> Vec<String> {
         match &self.source {
             Source::Read { notes, .. } => notes.clone(),
-            Source::Built(_) => Vec::new(),
+            Source::Built(_) => (self.city.as_ref())
+                .map(|city| city.notes.clone())
+                .unwrap_or_default(),
         }
     }
 
@@ -1286,9 +1305,11 @@ impl PyMap {
     /// ```
     #[pyo3(signature = (path = None))]
     fn write_read_trace(&mut self, path: Option<PathBuf>) -> PyResult<PathBuf> {
-        let trace = match &self.source {
-            Source::Read { trace, .. } => (**trace).clone(),
-            Source::Built(_) => {
+        let read = self.city.as_ref().and_then(|city| city.trace.as_ref());
+        let trace = match (&self.source, read) {
+            (Source::Read { trace, .. }, _) => (**trace).clone(),
+            (Source::Built(_), Some(trace)) => trace.clone(),
+            (Source::Built(_), None) => {
                 return Err(PyValueError::new_err(
                     "this map was built here, not read from a file, so nothing was read",
                 ))
@@ -2538,7 +2559,7 @@ impl PyMap {
         };
         spec.check().map_err(PyValueError::new_err)?;
         part_name(&spec.name)?;
-        self.builder_mut()?;
+        self.landscape_mut()?;
         self.places.pits.push(spec.clone());
         self.invalidate();
         Ok(PyPit { spec })
@@ -2572,7 +2593,7 @@ impl PyMap {
         };
         spec.check().map_err(PyValueError::new_err)?;
         part_name(&spec.name)?;
-        self.builder_mut()?;
+        self.landscape_mut()?;
         let id = land_cover_of(&spec.name);
         self.places.heaps.push(spec);
         self.invalidate();
@@ -2610,7 +2631,7 @@ impl PyMap {
         };
         spec.check().map_err(PyValueError::new_err)?;
         part_name(&spec.name)?;
-        self.builder_mut()?;
+        self.landscape_mut()?;
         let id = land_cover_of(&spec.name);
         self.places.pads.push(spec);
         self.invalidate();
@@ -2904,7 +2925,7 @@ impl PyMap {
             height,
         };
         spec.check().map_err(PyValueError::new_err)?;
-        self.builder_mut()?;
+        self.landscape_mut()?;
         self.places.hills.push(spec);
         self.invalidate();
         Ok(())
@@ -2933,7 +2954,7 @@ impl PyMap {
         };
         spec.check().map_err(PyValueError::new_err)?;
         part_name(&spec.name)?;
-        self.builder_mut()?;
+        self.landscape_mut()?;
         let id = land_cover_of(&spec.name);
         self.places.rivers.push(spec);
         self.invalidate();
@@ -3030,7 +3051,7 @@ impl PyMap {
             )));
         }
         let mut places = self.places.clone();
-        let builder = self.builder_mut()?;
+        let builder = self.landscape_mut()?;
         // Applied to copies, so a plan that fails half way leaves the map as it was.
         let mut trial = builder.clone();
         let ids = plan
@@ -3501,6 +3522,23 @@ impl PyMap {
         }
     }
 
+    /// Refuses to have land generated on a map that was read with the land there is.
+    fn without_land(&self) -> PyResult<()> {
+        if (self.city.as_ref()).is_some_and(|city| city.surroundings.has_land()) {
+            return Err(PyValueError::new_err(
+                "this map has the land of the city model it was read from, and a map states \
+                 its land once: read it with terrain=False to have the land generated",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The builder, for a method that shapes the land.
+    fn landscape_mut(&mut self) -> PyResult<&mut MapBuilder> {
+        self.without_land()?;
+        self.builder_mut()
+    }
+
     /// The builder, for a method that asks what the map was asked to be.
     fn builder(&self) -> PyResult<&MapBuilder> {
         match &self.source {
@@ -3545,12 +3583,19 @@ impl PyMap {
 
     /// The map built and generated, and what generating it came to.
     fn generate(&self) -> PyResult<(UnvalidatedMap, Vec<String>)> {
-        let mut map = match &self.source {
-            Source::Built(builder) => self
+        let mut notes = Vec::new();
+        let mut map = match (&self.source, &self.city) {
+            (Source::Built(builder), Some(city)) => {
+                let make = || city.surroundings.make((**builder).clone());
+                let (map, decided) = self.kept.time("roads", make).map_err(value_error)?;
+                notes = decided;
+                map
+            }
+            (Source::Built(builder), None) => self
                 .kept
                 .time("roads", || (**builder).clone().finish())
                 .map_err(value_error)?,
-            Source::Read { map, .. } => (**map).clone(),
+            (Source::Read { map, .. }, _) => (**map).clone(),
         };
         map.as_map_mut().scene = self.drawing.clone();
         // After the roads and before validation, which is the only moment buildings
@@ -3562,18 +3607,14 @@ impl PyMap {
             seed: self.land.as_ref().map_or(0, |&(_, seed)| seed),
             ..self.places.clone()
         };
-        let mut notes = Vec::new();
         if places != environment::Places::default() {
             let places = environment::Places {
                 fixed_ground: self.drawing.surface.ground_fixed,
                 ..places
             };
             let generate = || environment::generate_with(&mut map, &places, &self.kept);
-            notes = self
-                .kept
-                .time("places", generate)
-                .map_err(value_error)?
-                .notes;
+            let places = self.kept.time("places", generate).map_err(value_error)?;
+            notes.extend(places.notes);
         }
         Ok((map, notes))
     }
@@ -4004,7 +4045,12 @@ fn read_plateau(
     let imported = py
         .detach(|| roadgen_plateau::read(&paths, &options))
         .map_err(value_error)?;
-    let mut read = PyMap::from_read(imported.map, imported.approximations, imported.trace);
+    let mut read = PyMap::of(Source::Built(Arc::new(imported.builder)));
+    read.city = Some(Arc::new(City {
+        surroundings: imported.surroundings,
+        notes: imported.approximations,
+        trace: Some(imported.trace),
+    }));
     read.asset_root = options.models.unwrap_or_default();
     Ok(read)
 }

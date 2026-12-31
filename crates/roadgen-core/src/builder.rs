@@ -1157,6 +1157,23 @@ impl MapBuilder {
         Ok(id)
     }
 
+    /// Stands a building of any number of parts on the map, as it is.
+    pub fn add_building_of(
+        &mut self,
+        building: Building,
+        parts: Vec<BuildingPart>,
+    ) -> Result<(), BuildError> {
+        if self
+            .buildings
+            .iter()
+            .any(|(held, _)| held.id == building.id)
+        {
+            return Err(BuildError::DuplicateId(building.id.to_string()));
+        }
+        self.buildings.push((building, parts));
+        Ok(())
+    }
+
     /// Takes a note of an asset, of evidence or of a line's paint. What it names is
     /// checked when the map is validated, since a building may not have been generated
     /// yet.
