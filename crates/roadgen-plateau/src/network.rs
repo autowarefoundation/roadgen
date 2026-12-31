@@ -954,7 +954,7 @@ impl Counts {
         }
         if self.roads > 0 {
             notes.note(if detailed {
-                "lane lines, turning lanes and traffic lights are not read: a road has the \
+                "lane lines and turning lanes are not read: a road has the \
                  same lanes from end to end"
             } else {
                 "the roads are LOD1, which is their outline alone: lane lines, medians and \

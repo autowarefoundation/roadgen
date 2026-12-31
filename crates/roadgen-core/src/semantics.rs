@@ -4,8 +4,9 @@
 //! `RegulatoryElement` appears here; each exporter maps these onto its own format's
 //! vocabulary, and a format that cannot express one simply drops it.
 
-use crate::geometry::{Curve3, Point3, UnitVector3};
+use crate::geometry::{Curve3, Point3, UnitVector3, Vector3};
 use crate::id::{LaneId, ObjectId, StructureId};
+use crate::map::TrafficHandedness;
 use crate::units::SpeedLimit;
 
 /// What a lane is for.
@@ -531,6 +532,34 @@ impl LightHead {
         LightHead {
             height: Some(3.0 * lamp + Self::STANDARD_MARGIN),
             bulbs,
+        }
+    }
+
+    /// A head of three lamps in a housing `height` high whose bottom edge goes from
+    /// `left` to `right`, as those who look at it have them. They are along the longer of
+    /// its sides: one above the other, red at the top, or side by side, red at the end
+    /// that is over the middle of the road.
+    pub fn seen(left: Point3, right: Point3, height: f64, side: TrafficHandedness) -> LightHead {
+        let mut colors = [LightColor::Green, LightColor::Yellow, LightColor::Red];
+        let lies = left.distance_to(right) > height;
+        if lies && side == TrafficHandedness::RightHand {
+            colors.reverse();
+        }
+        let at = |share: f64| {
+            let (along, up) = if lies { (share, 0.5) } else { (0.5, share) };
+            left.lerp(right, along) + Vector3::new(0.0, 0.0, up * height)
+        };
+        let bulbs = colors
+            .into_iter()
+            .enumerate()
+            .map(|(place, color)| LightBulb {
+                position: at((2.0 * place as f64 + 1.0) / 6.0),
+                color,
+                arrow: None,
+            });
+        LightHead {
+            height: Some(height),
+            bulbs: bulbs.collect(),
         }
     }
 }

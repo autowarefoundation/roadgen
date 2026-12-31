@@ -7,6 +7,8 @@
 //! The file is streamed. A terrain tile is a couple of hundred megabytes of triangles,
 //! most of them outside what was asked for, so `keep` decides on each as it is read.
 
+use std::collections::HashMap;
+
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 
@@ -77,11 +79,15 @@ pub struct Face {
     pub side: Side,
     pub lod: u8,
     pub polygon: Polygon,
+    /// The polygon's own `gml:id`.
+    id: String,
     /// The `gml:id` of each of the polygon's rings, the outline's first.
     rings: Vec<String>,
     /// The picture on it, by its place in [`Document::pictures`], and where in the
     /// picture each corner of each ring is, from the lower left.
     pub picture: Option<(usize, Vec<Vec<[f64; 2]>>)>,
+    /// The plain colour the document gives what it is of, a thing beside the road: red, green and blue, as a screen has them.
+    pub colour: Option<[f32; 3]>,
 }
 
 /// One volume of a building.
@@ -103,13 +109,36 @@ pub struct Building {
     pub volumes: Vec<Volume>,
 }
 
+/// What a thing beside the road is, as far as the element it is in says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Growth {
+    /// A `frn:CityFurniture`, which does not grow.
+    None,
+    /// A `veg:SolitaryVegetationObject`.
+    Tree,
+    /// A `veg:PlantCover`.
+    Cover,
+}
+
+/// A piece of street furniture, or a plant.
+#[derive(Debug, Clone)]
+pub struct Thing {
+    pub id: String,
+    pub growth: Growth,
+    /// By the published code list, `CityFurniture_function.xml`.
+    pub function: Option<u32>,
+    /// Those of the finest level of detail it has.
+    pub faces: Vec<Face>,
+}
+
 /// What a document held.
 #[derive(Debug, Default)]
 pub struct Document {
     pub roads: Vec<Road>,
     pub buildings: Vec<Building>,
+    pub things: Vec<Thing>,
     pub triangles: Vec<[Position; 3]>,
-    /// The pictures the buildings' faces show, as the document names them.
+    /// The pictures the faces show, as the document names them.
     pub pictures: Vec<std::path::PathBuf>,
     /// The city objects that are none of those, by element name.
     pub unread: std::collections::BTreeMap<String, usize>,
@@ -120,9 +149,11 @@ pub struct Wanted<'a> {
     pub roads: bool,
     pub buildings: bool,
     pub terrain: bool,
-    /// Whether to read what is on the buildings' faces.
+    pub furniture: bool,
+    pub vegetation: bool,
+    /// Whether to read what is on the faces.
     pub pictures: bool,
-    /// Whether a triangle at this position is worth keeping.
+    /// Whether a triangle or a thing at this position is worth keeping.
     pub keep: &'a dyn Fn(Position) -> bool,
 }
 
@@ -186,15 +217,21 @@ fn side_of(name: &str) -> Option<Side> {
 }
 
 /// Which picture each ring shows, and where in it, by the ring's `gml:id`.
-type Shown = std::collections::HashMap<String, (usize, Vec<[f64; 2]>)>;
+type Shown = HashMap<String, (usize, Vec<[f64; 2]>)>;
+
+impl Document {
+    /// Every face there is, of the buildings and of the things beside the road.
+    pub fn faces_mut(&mut self) -> impl Iterator<Item = &mut Face> {
+        let buildings = (self.buildings.iter_mut())
+            .flat_map(|building| &mut building.volumes)
+            .flat_map(|volume| &mut volume.faces);
+        buildings.chain(self.things.iter_mut().flat_map(|thing| &mut thing.faces))
+    }
+}
 
 /// Puts the pictures on the faces, now that both have been read.
-fn dress(buildings: &mut [Building], shown: &Shown) {
-    let faces = buildings
-        .iter_mut()
-        .flat_map(|building| &mut building.volumes)
-        .flat_map(|volume| &mut volume.faces);
-    for face in faces {
+fn dress(document: &mut Document, shown: &Shown) {
+    for face in document.faces_mut() {
         let corners = std::iter::once(&face.polygon.exterior).chain(&face.polygon.interiors);
         let mut picture = None;
         let mut places = Vec::new();
@@ -222,6 +259,7 @@ pub fn read(xml: &str, path: &str, wanted: &Wanted<'_>) -> Result<Document, Impo
     let mut road: Option<Road> = None;
     let mut area: Option<Area> = None;
     let mut building: Option<Building> = None;
+    let mut thing: Option<Thing> = None;
     let mut polygon: Option<Polygon> = None;
     let mut ring: Vec<Position> = Vec::new();
     let mut text = String::new();
@@ -230,6 +268,10 @@ pub fn read(xml: &str, path: &str, wanted: &Wanted<'_>) -> Result<Document, Impo
     let mut shown = Shown::new();
     let mut picture: Option<usize> = None;
     let mut shown_by: Option<String> = None;
+    let mut named = String::new();
+    let mut colours: HashMap<String, [f32; 3]> = HashMap::new();
+    let mut colour: Option<[f32; 3]> = None;
+    let mut coloured: Vec<String> = Vec::new();
     loop {
         let event = reader
             .read_event()
@@ -271,6 +313,20 @@ pub fn read(xml: &str, path: &str, wanted: &Wanted<'_>) -> Result<Document, Impo
                             !wanted.buildings
                         }
                         "ReliefFeature" => !wanted.terrain,
+                        "CityFurniture" | "SolitaryVegetationObject" | "PlantCover" => {
+                            let (growth, asked) = match name.as_str() {
+                                "CityFurniture" => (Growth::None, wanted.furniture),
+                                "PlantCover" => (Growth::Cover, wanted.vegetation),
+                                _ => (Growth::Tree, wanted.vegetation),
+                            };
+                            thing = asked.then(|| Thing {
+                                id: id(),
+                                growth,
+                                function: None,
+                                faces: Vec::new(),
+                            });
+                            !asked
+                        }
                         _ => {
                             *out.unread.entry(name.clone()).or_default() += 1;
                             true
@@ -280,6 +336,8 @@ pub fn read(xml: &str, path: &str, wanted: &Wanted<'_>) -> Result<Document, Impo
                     match name.as_str() {
                         "appearanceMember" | "appearance" => !wanted.pictures,
                         "interiorRoom" | "address" | "genericAttributeSet" => true,
+                        // A shape in metres of its own, and not where it is.
+                        "ImplicitGeometry" => thing.is_some(),
                         _ => false,
                     }
                 };
@@ -303,6 +361,7 @@ pub fn read(xml: &str, path: &str, wanted: &Wanted<'_>) -> Result<Document, Impo
                     }
                     "Polygon" | "Triangle" => {
                         polygon = Some(Polygon::default());
+                        named = id();
                         ids.clear();
                     }
                     "LinearRing" => {
@@ -310,6 +369,10 @@ pub fn read(xml: &str, path: &str, wanted: &Wanted<'_>) -> Result<Document, Impo
                         ids.push(id());
                     }
                     "ParameterizedTexture" => picture = None,
+                    "X3DMaterial" => {
+                        colour = None;
+                        coloured.clear();
+                    }
                     "textureCoordinates" => {
                         shown_by = attribute(&start, "ring")
                             .map(|ring| ring.trim_start_matches('#').to_owned());
@@ -365,7 +428,23 @@ pub fn read(xml: &str, path: &str, wanted: &Wanted<'_>) -> Result<Document, Impo
                         if polygon.exterior.len() < 3 {
                             continue;
                         }
-                        if let Some(area) = &mut area {
+                        if let Some(thing) = &mut thing {
+                            let finest = thing.faces.first().map_or(0, |face| face.lod);
+                            if lod > finest {
+                                thing.faces.clear();
+                            }
+                            if lod >= finest {
+                                thing.faces.push(Face {
+                                    side: Side::Wall,
+                                    lod,
+                                    polygon,
+                                    id: std::mem::take(&mut named),
+                                    rings: std::mem::take(&mut ids),
+                                    picture: None,
+                                    colour: None,
+                                });
+                            }
+                        } else if let Some(area) = &mut area {
                             area.surfaces.push((lod, polygon));
                         } else if let Some(road) = &mut road {
                             // Above LOD1 a road's own surface is the sum of its areas'.
@@ -391,8 +470,10 @@ pub fn read(xml: &str, path: &str, wanted: &Wanted<'_>) -> Result<Document, Impo
                                         side: side.unwrap_or(Side::Wall),
                                         lod,
                                         polygon,
+                                        id: std::mem::take(&mut named),
                                         rings: std::mem::take(&mut ids),
                                         picture: None,
+                                        colour: None,
                                     });
                                 }
                             }
@@ -408,6 +489,11 @@ pub fn read(xml: &str, path: &str, wanted: &Wanted<'_>) -> Result<Document, Impo
                                     polygon,
                                 },
                             ));
+                        }
+                    }
+                    "function" if parent == "CityFurniture" => {
+                        if let Some(thing) = &mut thing {
+                            thing.function = thing.function.or(value.parse().ok());
                         }
                     }
                     "function" if !value.is_empty() => match (parent, &mut area, &mut road) {
@@ -454,6 +540,21 @@ pub fn read(xml: &str, path: &str, wanted: &Wanted<'_>) -> Result<Document, Impo
                             building.storeys = value.parse().ok().filter(|n| (1..=200).contains(n));
                         }
                     }
+                    "diffuseColor" => {
+                        let parts: Vec<f32> = value
+                            .split_ascii_whitespace()
+                            .filter_map(|text| text.parse().ok())
+                            .collect();
+                        colour = <[f32; 3]>::try_from(parts).ok();
+                    }
+                    "target" if parent == "X3DMaterial" => {
+                        coloured.push(value.trim_start_matches('#').to_owned());
+                    }
+                    "X3DMaterial" => {
+                        if let Some(colour) = colour {
+                            colours.extend(coloured.drain(..).map(|id| (id, colour)));
+                        }
+                    }
                     "imageURI" => {
                         let path = std::path::PathBuf::from(value);
                         let held = out.pictures.iter().position(|it| *it == path);
@@ -474,6 +575,13 @@ pub fn read(xml: &str, path: &str, wanted: &Wanted<'_>) -> Result<Document, Impo
                     }
                     "Road" => out.roads.extend(road.take()),
                     "Building" => out.buildings.extend(building.take()),
+                    "CityFurniture" | "SolitaryVegetationObject" | "PlantCover" => {
+                        out.things.extend(thing.take().filter(|thing| {
+                            let mut corners =
+                                (thing.faces.iter()).flat_map(|face| &face.polygon.exterior);
+                            thing.faces.is_empty() || corners.any(|&at| (wanted.keep)(at))
+                        }));
+                    }
                     _ => {}
                 }
                 text.clear();
@@ -487,6 +595,9 @@ pub fn read(xml: &str, path: &str, wanted: &Wanted<'_>) -> Result<Document, Impo
     if !stack.is_empty() {
         return Err(malformed("the document ends partway".to_owned()));
     }
-    dress(&mut out.buildings, &shown);
+    dress(&mut out, &shown);
+    for face in out.things.iter_mut().flat_map(|thing| &mut thing.faces) {
+        face.colour = colours.get(&face.id).copied();
+    }
     Ok(out)
 }

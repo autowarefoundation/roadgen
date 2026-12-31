@@ -123,9 +123,16 @@ fn bars(
     let station = (from + to) / 2.0;
 
     // The carriageway at that station: from the outer edge of the outermost driving
-    // lane on one side to the other. The cuts run left to right.
-    let layout = Layout::of(map, road, road.section_at(station)?, config)?;
-    let (outer_left, outer_right) = layout.carriageway(station)?;
+    // lane on one side to the other. The cuts run left to right. In a junction the road
+    // is one turn of many, and only the crossing itself says how far it goes.
+    let (outer_left, outer_right) = if road.is_connector() {
+        let ends = [left.start_point(), left.end_point()];
+        let [a, b] = ends.map(|end| road_coordinates::locate(map, road, end).map(|at| at.t));
+        (a?.max(b?), a?.min(b?))
+    } else {
+        let layout = Layout::of(map, road, road.section_at(station)?, config)?;
+        layout.carriageway(station)?
+    };
 
     let relief = Relief::of(map, &road.id);
     let mut mesh = Mesh::new(
