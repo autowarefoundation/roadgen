@@ -71,7 +71,7 @@ use std::f64::consts::{PI, TAU};
 use roadgen_core::geometry::{Point3, Vector3};
 use roadgen_core::id::{AssetId, LaneId, ObjectId, RoadId};
 use roadgen_core::map::{Map, Road};
-use roadgen_core::semantics::{LightColor, MapObject, MapObjectKind, ObjectGeometry, TrafficRule};
+use roadgen_core::semantics::{LightColor, MapObject, MapObjectKind, ObjectGeometry};
 use roadgen_core::topology::{Direction, LateralSide};
 use roadgen_opendrive::road_coordinates;
 use roadgen_opendrive::{SignalCatalogue, SignalPlacement};
@@ -741,7 +741,7 @@ fn light(
         arm_length,
         signal: SignalPlacement {
             position: stand.foot,
-            applies_at: stop_line_of(map, &object.id),
+            applies_at: map.light_stop_line(&object.id),
             heading: Some(stand.heading),
             catalogue: None,
         },
@@ -853,44 +853,6 @@ fn bulb_material(color: LightColor) -> usize {
         LightColor::Yellow => materials::LAMP_AMBER,
         LightColor::Green => materials::LAMP_GREEN,
     }
-}
-
-/// Where a light applies: the middle of the stop line it stops traffic at, if
-/// any — of the lines the rules that name it stop their lanes at
-/// ([`Map::traffic_light_stops`]), the one a lane of the light's own stops at, or
-/// the first of them where none does. CARLA builds a light's stop boxes from the
-/// signal's `s`, so a light whose rule has a stop line stops traffic there rather
-/// than under its own heads.
-fn stop_line_of(map: &Map, light: &ObjectId) -> Option<Point3> {
-    let governs = map
-        .objects
-        .get(light)
-        .map(|object| object.lanes.as_slice())
-        .unwrap_or_default();
-    let stops: Vec<(ObjectId, Vec<LaneId>)> = map
-        .rules
-        .iter()
-        .filter_map(|rule| match rule {
-            TrafficRule::TrafficLight {
-                lights,
-                stop_lines,
-                lanes,
-            } if lights.contains(light) => Some(map.traffic_light_stops(stop_lines, lanes)),
-            _ => None,
-        })
-        .flatten()
-        .filter_map(|(line, lanes)| Some((line?, lanes)))
-        .collect();
-    let (stop_line, _) = stops
-        .iter()
-        .find(|(_, lanes)| lanes.iter().any(|lane| governs.contains(lane)))
-        .or(stops.first())?;
-    let object = map.objects.get(stop_line)?;
-    Some(match &object.geometry {
-        ObjectGeometry::Point(position) => *position,
-        ObjectGeometry::Line(curve) => curve.start_point().lerp(curve.end_point(), 0.5),
-        ObjectGeometry::Band { left, right } => left.start_point().lerp(right.end_point(), 0.5),
-    })
 }
 
 /// The name of a light's lamps mesh: the post's name with `Lamps` for `Post`, so

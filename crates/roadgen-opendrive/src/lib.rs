@@ -1755,18 +1755,20 @@ impl<'a> Exporter<'a> {
                 None => self.out_of_reach(object, road, centre)?,
             };
             let placement = told.or(found.as_ref());
+            // Left to itself, a light applies where the CARLA package has it
+            // apply (`Map::light_stop_line`), and stands where it is.
             let applies_at = placement
                 .and_then(|placement| placement.applies_at)
+                .or_else(|| match told {
+                    Some(_) => None,
+                    None => self.map.light_stop_line(&object.id),
+                })
                 .unwrap_or(centre);
             let Some(applies) = road_coordinates::locate(self.map, road, applies_at) else {
                 continue;
             };
-            let stands = match placement {
-                Some(placement) => {
-                    road_coordinates::locate(self.map, road, placement.position).unwrap_or(applies)
-                }
-                None => applies,
-            };
+            let stands_at = placement.map_or(centre, |placement| placement.position);
+            let stands = road_coordinates::locate(self.map, road, stands_at).unwrap_or(applies);
             let mut country = None;
             let mut value = None;
             let mut unit = None;

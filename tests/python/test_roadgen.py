@@ -1615,6 +1615,33 @@ def test_a_lanelet2_light_is_followed_to_its_opendrive_signal(tmp_path):
     assert [str(way["ir"]) in signals for way in ways].count(True) == 1
 
 
+def test_a_lanelet2_light_applies_at_its_stop_line(tmp_path):
+    """A consumer stops traffic at a light's `<signal s>` (CARLA builds its stop
+    boxes from it), so a light whose housing is not over its rule's stop line
+    applies at the line. Its housing over the lane still says its `t` and
+    `zOffset`, and no `<positionInertial>`, which would keep CARLA from moving
+    the light it spawns there off the lane."""
+    m = roadgen.Map(origin=(35.6, 139.7, 0.0))
+    north = m.add_road(start=(0.0, 70.0, 0.0), end=(0.0, 14.0, 0.0), lanes=two_way())
+    south = m.add_road(start=(0.0, -14.0, 0.0), end=(0.0, -70.0, 0.0), lanes=two_way())
+    m.connect(north, south, junction=m.add_junction())
+    lane = north.lane(0)
+    light = m.add_traffic_light(lane, setback=8.0)
+    m.add_traffic_light_rule([light], [lane], stop_line=m.add_stop_line(lane))
+    m.export_lanelet2(tmp_path / "map.osm")
+    back = roadgen.read_lanelet2(str(tmp_path / "map.osm"), handedness="right")
+    back.export_opendrive(tmp_path / "map.xodr")
+    root = ET.parse(tmp_path / "map.xodr").getroot()
+
+    (signal,) = root.iter("signal")
+    road = next(road for road in root.iter("road") if signal in road.iter("signal"))
+    (line,) = (o for o in road.iter("object") if o.get("subtype") == "stopLine")
+    assert float(signal.get("s")) == pytest.approx(float(line.get("s")), abs=1e-6)
+    assert float(signal.get("t")) == pytest.approx(-1.75, abs=0.01)
+    assert float(signal.get("zOffset")) == pytest.approx(5.0, abs=0.01)
+    assert not list(signal.iter("positionInertial"))
+
+
 def test_a_map_read_from_a_file_cannot_be_added_to(joined, tmp_path):
     joined.export_opendrive(tmp_path / "map.xodr")
     back = roadgen.read_opendrive(str(tmp_path / "map.xodr"))
