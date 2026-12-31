@@ -41,6 +41,9 @@ use crate::validation::UnvalidatedMap;
 mod edit;
 pub use edit::ObjectEdit;
 
+/// How far above or below a crossing that was seen a lane it is over is at most, metres.
+const CROSSING_HEIGHT: f64 = 2.5;
+
 /// How far a crossing reaches onto the pavement each side of the carriageway, so
 /// that it meets the walkways rather than stopping short of them.
 pub const CROSSWALK_OVERLAP: f64 = 0.3;
@@ -361,6 +364,17 @@ enum ObjectSpec {
         width: f64,
         lanes: Vec<LaneRef>,
     },
+    /// Where it was seen, wherever that is from the lanes it is for: a light on the far
+    /// side of a junction.
+    Seen {
+        kind: MapObjectKind,
+        /// Its lower edge, from left to right as those who look at it have them.
+        bar: [Point3; 2],
+        lanes: Vec<LaneRef>,
+    },
+    /// A crossing where it was seen, on a road or in a junction: its two edges, each from
+    /// one kerb to the other, over whatever lanes turn out to be there.
+    CrossingSeen { edges: [[Point3; 2]; 2] },
 }
 
 #[derive(Debug, Clone)]
@@ -951,6 +965,44 @@ impl MapBuilder {
         )
     }
 
+    /// Hangs a traffic light where one was seen, for the traffic of `lanes`: a housing
+    /// whose bottom edge goes from `left` to `right`, as those who look at it have them,
+    /// and which is `height` high. `name` tells it from the others.
+    ///
+    /// It is no place along a lane, so it stays there whatever becomes of the road.
+    pub fn add_traffic_light_seen(
+        &mut self,
+        name: &str,
+        [left, right]: [Point3; 2],
+        height: f64,
+        lanes: Vec<LaneRef>,
+    ) -> Result<ObjectId, BuildError> {
+        for lane in &lanes {
+            self.lane_spec(lane)?;
+        }
+        let id = format!("trafficlight/{name}");
+        let wrong = |detail: &str| BuildError::Object {
+            id: ObjectId::new(id.clone()),
+            detail: detail.to_owned(),
+        };
+        if lanes.is_empty() {
+            return Err(wrong("is for the traffic of no lane"));
+        }
+        if !(height.is_finite() && height > 0.0) {
+            return Err(wrong("has a housing that is not so many metres high"));
+        }
+        Curve3::polyline([left, right])?;
+        let head = LightHead::seen(left, right, height, self.metadata.handedness);
+        self.push_object(
+            id,
+            ObjectSpec::Seen {
+                kind: MapObjectKind::TrafficLight { head },
+                bar: [left, right],
+                lanes,
+            },
+        )
+    }
+
     /// Adds a traffic sign beside `lane` at one of its ends.
     pub fn add_traffic_sign(
         &mut self,
@@ -1015,6 +1067,28 @@ impl MapBuilder {
                 station,
                 width,
                 lanes,
+            },
+        )
+    }
+
+    /// Marks a crossing where one was seen, wherever that is: in a junction, past the end
+    /// of the roads, most of all. `left` and `right` are its two edges, both from the same
+    /// kerb to the other. It is over the lanes and the turns that go across it, whichever
+    /// those are when the map is made, and stays there whatever becomes of the roads.
+    /// `name` tells it from the others.
+    pub fn add_crosswalk_seen(
+        &mut self,
+        name: &str,
+        left: [Point3; 2],
+        right: [Point3; 2],
+    ) -> Result<ObjectId, BuildError> {
+        for [from, to] in [left, right, [left[0], right[0]], [left[1], right[1]]] {
+            Curve3::polyline([from, to])?;
+        }
+        self.push_object(
+            format!("crosswalk/{name}"),
+            ObjectSpec::CrossingSeen {
+                edges: [left, right],
             },
         )
     }
@@ -2664,6 +2738,27 @@ impl Generator {
                         lanes: self.lane_ids(&lanes)?,
                     }
                 }
+                ObjectSpec::Seen { kind, bar, lanes } => MapObject {
+                    id: id.clone(),
+                    kind,
+                    geometry: ObjectGeometry::Line(Curve3::polyline(bar)?),
+                    lanes: self.lane_ids(&lanes)?,
+                },
+                ObjectSpec::CrossingSeen { edges } => {
+                    let [left, right] = edges;
+                    MapObject {
+                        id: id.clone(),
+                        kind: MapObjectKind::Crosswalk,
+                        geometry: ObjectGeometry::Band {
+                            left: Curve3::polyline(left)?,
+                            right: Curve3::polyline(right)?,
+                        },
+                        lanes: self.lanes_across([
+                            left[0].lerp(right[0], 0.5),
+                            left[1].lerp(right[1], 0.5),
+                        ])?,
+                    }
+                }
             };
             self.map
                 .objects
@@ -2671,6 +2766,35 @@ impl Generator {
                 .map_err(|duplicate| BuildError::DuplicateId(duplicate.0.to_string()))?;
         }
         Ok(())
+    }
+
+    /// The driving lanes that go across a line from one kerb to the other: those of roads
+    /// before those of junctions, and the most square to it first.
+    fn lanes_across(&self, [a, b]: [Point3; 2]) -> Result<Vec<LaneId>, BuildError> {
+        let config = self.config();
+        let plan = |at: Point3| [at.x, at.y];
+        let mut found: Vec<(bool, f64, LaneId)> = Vec::new();
+        for lane in (self.map.lanes.iter()).filter(|it| it.lane_type == LaneType::Driving) {
+            let line = lane.centerline.to_polyline(config)?;
+            let over = line.points().windows(2).find(|pair| {
+                let near = pair[0].lerp(pair[1], 0.5).z - a.lerp(b, 0.5).z;
+                near.abs() < CROSSING_HEIGHT
+                    && crate::geometry::plan::segments_cross(
+                        plan(pair[0]),
+                        plan(pair[1]),
+                        plan(a),
+                        plan(b),
+                    )
+            });
+            if let Some([from, to]) = over {
+                let (going, across) = (*to - *from, b - a);
+                let along = (going.x * across.x + going.y * across.y).abs()
+                    / (going.x.hypot(going.y) * across.x.hypot(across.y));
+                found.push((self.map.is_connector_lane(&lane.id), along, lane.id.clone()));
+            }
+        }
+        found.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        Ok(found.into_iter().map(|(.., lane)| lane).collect())
     }
 
     /// The lateral span a crossing at `station` covers: the carriageway (every

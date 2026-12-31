@@ -974,6 +974,47 @@ impl PyMap {
         Ok(id.to_string())
     }
 
+    /// Hangs a traffic light where one was seen, for the traffic of `lanes`: `left` and
+    /// `right` are the ends of its housing's lower edge as those who look at it have them,
+    /// and `height` is the housing's own. It stays there whatever becomes of the road;
+    /// `update_object(id, position=...)` moves it.
+    fn add_traffic_light_seen(
+        &mut self,
+        name: &str,
+        left: (f64, f64, f64),
+        right: (f64, f64, f64),
+        height: f64,
+        lanes: Vec<PyRef<'_, PyLaneRef>>,
+    ) -> PyResult<String> {
+        let bar = [left, right].map(|(x, y, z)| Point3::new(x, y, z));
+        let lanes = lanes.iter().map(|lane| lane.reference.clone()).collect();
+        let id = self
+            .builder_mut()?
+            .add_traffic_light_seen(name, bar, height, lanes)
+            .map_err(value_error)?;
+        self.invalidate();
+        Ok(id.to_string())
+    }
+
+    /// Marks a crossing where one was seen, in a junction as well as on a road: `left` and
+    /// `right` are its two edges, both from the same kerb to the other, each as two
+    /// points. It is over whatever lanes and turns go across it, and stays there whatever
+    /// becomes of the roads; `update_object(id, position=...)` moves it.
+    fn add_crosswalk_seen(
+        &mut self,
+        name: &str,
+        left: [(f64, f64, f64); 2],
+        right: [(f64, f64, f64); 2],
+    ) -> PyResult<String> {
+        let [left, right] = [left, right].map(|edge| edge.map(|(x, y, z)| Point3::new(x, y, z)));
+        let id = self
+            .builder_mut()?
+            .add_crosswalk_seen(name, left, right)
+            .map_err(value_error)?;
+        self.invalidate();
+        Ok(id.to_string())
+    }
+
     /// Adds a traffic sign beside a lane, `setback` metres back from the end named.
     /// `code` becomes the sign's subtype.
     #[pyo3(signature = (lane, code, end = "end", height = 2.5, setback = 0.0))]
@@ -4013,14 +4054,17 @@ enum Paths {
 ///
 /// The model has the ground that is road and no lanes, so the lanes, the junctions and
 /// the turns are worked out from the shape of it; `Map.read_warnings()` says what was
-/// decided. With `models`, a folder, the buildings' LOD2 faces and the pictures on
-/// them are written there as glTF files, which the map draws in place of its own
-/// blocks, and the map's `asset_root` is that folder.
+/// decided. Where a city has its street furniture in the model, the traffic lights, stop
+/// lines and crossings are put on the lanes they are for. With `models`, a folder, the
+/// buildings' LOD2 faces, the furniture and the plants, and the pictures on them, are
+/// written there as glTF files; a building's and a light's are drawn in place of the map's
+/// own, the rest stand beside it, and the map's `asset_root` is that folder.
 #[pyfunction]
 #[pyo3(name = "read_plateau")]
 #[pyo3(signature = (
     paths, area = None, sampling = 2.0, resolution = 0.5, origin = None,
     projection = "utm", roads = true, buildings = true, terrain = true, models = None,
+    furniture = true, vegetation = true,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn read_plateau(
@@ -4035,6 +4079,8 @@ fn read_plateau(
     buildings: bool,
     terrain: bool,
     models: Option<PathBuf>,
+    furniture: bool,
+    vegetation: bool,
 ) -> PyResult<PyMap> {
     let options = roadgen_plateau::ReadOptions {
         area: area.map(|(latitude, longitude, radius)| roadgen_plateau::Area {
@@ -4054,6 +4100,8 @@ fn read_plateau(
         roads,
         buildings,
         terrain,
+        furniture,
+        vegetation,
         models,
     };
     let paths = match paths {

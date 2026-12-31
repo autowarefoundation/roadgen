@@ -1,4 +1,5 @@
-//! The buildings' own faces, with the pictures on them, as models beside the map.
+//! What the city model has the faces of, with the pictures on them, as models beside the
+//! map: the buildings here, and what stands beside the road by way of [`crate::furniture`].
 //!
 //! The IR states a building as a block with a roof, which is what every format it is
 //! written to has a word for. The faces LOD2 has, and the photographs on them, are a
@@ -38,12 +39,29 @@ pub fn normal(ring: &[Point3]) -> [f64; 3] {
     sum.map(|value| value / 2.0)
 }
 
-/// What a face is made of: a picture, or the plain colour of its side.
+/// What a face is made of: a picture, or a plain colour, in thousandths of the light
+/// there is, with a name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Material {
+pub enum Material {
     Picture(usize),
-    Roof,
-    Wall,
+    Plain(&'static str, [u16; 3]),
+}
+
+const ROOF: Material = Material::Plain("roof", [360, 350, 340]);
+const WALL: Material = Material::Plain("wall", [600, 590, 560]);
+
+/// A colour as a document has it, for a screen, as light.
+fn painted(colour: [f32; 3]) -> Material {
+    let light = colour.map(|value| {
+        let value = value.clamp(0.0, 1.0);
+        let light = if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        };
+        (light * 1000.0).round() as u16
+    });
+    Material::Plain("painted", light)
 }
 
 /// The corners of one material's triangles, three by three.
@@ -54,10 +72,22 @@ struct Soup {
     places: Vec<[f32; 2]>,
 }
 
+/// What a model is of.
+pub struct Model<'a> {
+    pub id: &'a str,
+    /// What it is drawn in place of, if not beside everything.
+    pub element: Option<IrRef>,
+    pub class: SemanticClass,
+    pub method: String,
+    pub source: String,
+}
+
 pub struct Models<'a> {
     folder: &'a Path,
+    /// Where in the folder: the kind of thing they are of.
+    under: &'static str,
     pictures: &'a [PathBuf],
-    /// What each picture is kept as, relative to the folder; `None` for one that is not
+    /// What each picture is kept as, relative to where the models are; `None` for one that is not
     /// there or cannot be read.
     kept: HashMap<usize, Option<String>>,
     written: usize,
@@ -66,9 +96,10 @@ pub struct Models<'a> {
 }
 
 impl<'a> Models<'a> {
-    pub fn new(folder: &'a Path, pictures: &'a [PathBuf]) -> Models<'a> {
+    pub fn new(folder: &'a Path, under: &'static str, pictures: &'a [PathBuf]) -> Models<'a> {
         Models {
             folder,
+            under,
             pictures,
             kept: HashMap::new(),
             written: 0,
@@ -87,33 +118,57 @@ impl<'a> Models<'a> {
         frame: &Frame,
         notes: &mut Notes,
     ) -> Result<(), ImportError> {
-        let mut soups: BTreeMap<Material, Soup> = BTreeMap::new();
+        let mut faces = Vec::new();
         for volume in &building.volumes {
             // LOD3 is LOD2 again with openings in it; where there are both, one is drawn.
             let lod = volume.faces.iter().map(|face| face.lod).min();
-            let faces = volume.faces.iter().filter(|face| Some(face.lod) == lod);
-            for face in faces.filter(|face| face.side != Side::Ground) {
-                let picture = match &face.picture {
-                    Some((picture, _)) => self
-                        .keep(*picture, notes)?
-                        .then_some(Material::Picture(*picture)),
-                    None => None,
-                };
-                let material = picture.unwrap_or(match face.side {
-                    Side::Roof => Material::Roof,
-                    _ => Material::Wall,
-                });
-                add(soups.entry(material).or_default(), face, foot, frame)?;
-            }
+            let drawn = volume.faces.iter().filter(|face| Some(face.lod) == lod);
+            faces.extend((drawn.filter(|face| face.side != Side::Ground)).map(
+                |face| match face.side {
+                    Side::Roof => (face, ROOF),
+                    _ => (face, WALL),
+                },
+            ));
+        }
+        let model = Model {
+            id: &building.id,
+            element: Some(IrRef::Building(id.clone())),
+            class: SemanticClass::Building,
+            method: "CityGML LOD2".to_owned(),
+            source: format!("citygml building:{}", building.id),
+        };
+        self.stand(map, model, &faces, foot, frame, notes)?;
+        Ok(())
+    }
+
+    /// Writes the model of these faces, each of the colour beside it if the document gives
+    /// it none, and puts it on the map. False when there is nothing of them to draw.
+    pub fn stand(
+        &mut self,
+        map: &mut Map,
+        model: Model<'_>,
+        faces: &[(&Face, Material)],
+        foot: Point3,
+        frame: &Frame,
+        notes: &mut Notes,
+    ) -> Result<bool, ImportError> {
+        let mut soups: BTreeMap<Material, Soup> = BTreeMap::new();
+        for (face, plain) in faces {
+            let picture = match &face.picture {
+                Some((picture, _)) => self
+                    .keep(*picture, notes)?
+                    .then_some(Material::Picture(*picture)),
+                None => None,
+            };
+            let material = picture.unwrap_or(face.colour.map_or(*plain, painted));
+            add(soups.entry(material).or_default(), face, foot, frame)?;
         }
         soups.retain(|_, soup| !soup.positions.is_empty());
         if soups.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         // An identifier may hold anything; a file name on every system may not.
-        let safe: String = building
-            .id
-            .chars()
+        let safe: String = (model.id.chars())
             .map(|c| {
                 if c.is_alphanumeric() || "-_".contains(c) {
                     c
@@ -122,25 +177,28 @@ impl<'a> Models<'a> {
                 }
             })
             .collect();
-        let uri = format!("buildings/{safe}.gltf");
+        let uri = format!("{}/{safe}.gltf", self.under);
         self.write(&self.folder.join(&uri), &gltf(&soups, &self.kept))?;
         self.written += 1;
         self.pictured += usize::from(soups.keys().any(|it| matches!(it, Material::Picture(_))));
-        let asset = AssetId::new(&building.id);
+        let asset = AssetId::new(model.id);
         map.note(Note::Asset(Box::new(Asset {
             id: asset.clone(),
             uri,
             sha256: None,
-            elements: vec![IrRef::Building(id.clone())],
+            mode: match model.element {
+                Some(_) => AssetMode::Replace,
+                None => AssetMode::Add,
+            },
+            elements: model.element.into_iter().collect(),
             placement: Placement::upright(foot, 0.0),
-            class: SemanticClass::Building,
-            mode: AssetMode::Replace,
+            class: model.class,
             component: None,
             collision: None,
             attachments: Vec::new(),
             provenance: Provenance {
                 source: Some("Project PLATEAU (MLIT)".to_owned()),
-                method: Some("CityGML LOD2".to_owned()),
+                method: Some(model.method),
                 ..Provenance::default()
             },
             levels: BTreeMap::new(),
@@ -150,9 +208,9 @@ impl<'a> Models<'a> {
             element: IrRef::Asset(asset),
             kind: EvidenceKind::Observed,
             confidence: None,
-            source: Some(format!("citygml building:{}", building.id)),
+            source: Some(model.source),
         }));
-        Ok(())
+        Ok(true)
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), ImportError> {
@@ -185,8 +243,8 @@ impl<'a> Models<'a> {
             };
             if let Some(bytes) = bytes {
                 // Two deliveries may call different pictures the same.
-                let name = format!("buildings/pictures/{picture}_{stem}.{extension}");
-                self.write(&self.folder.join(&name), &bytes)?;
+                let name = format!("pictures/{picture}_{stem}.{extension}");
+                self.write(&self.folder.join(self.under).join(&name), &bytes)?;
                 kept = Some(name);
             }
         }
@@ -205,13 +263,13 @@ impl<'a> Models<'a> {
         Ok(there)
     }
 
-    pub fn finish(self, notes: &mut Notes) {
+    /// Says how many `what`, "buildings have a model", there are.
+    pub fn finish(self, what: &str, notes: &mut Notes) {
         if self.written == 0 {
             return;
         }
         notes.note(format!(
-            "{} buildings have a model of their LOD2 faces drawn in their place, {} of them \
-             with pictures ({} are missing)",
+            "{} {what}, {} of them with pictures ({} are missing)",
             self.written, self.pictured, self.missing
         ));
     }
@@ -376,16 +434,16 @@ fn gltf(soups: &BTreeMap<Material, Soup>, kept: &HashMap<usize, Option<String>>)
         materials.push(match material {
             Material::Picture(picture) => {
                 let name = kept[picture].as_deref().unwrap_or_default();
-                // From the model's own folder.
-                let name = name.trim_start_matches("buildings/");
                 images.push(json!({ "uri": name }));
                 let mut look = look(format!("picture_{picture}"), [1.0; 4]);
                 look["pbrMetallicRoughness"]["baseColorTexture"] =
                     json!({ "index": images.len() - 1 });
                 look
             }
-            Material::Roof => look("roof".to_owned(), [0.36, 0.35, 0.34, 1.0]),
-            Material::Wall => look("wall".to_owned(), [0.60, 0.59, 0.56, 1.0]),
+            Material::Plain(name, light) => {
+                let [red, green, blue] = light.map(|value| f64::from(value) / 1000.0);
+                look((*name).to_owned(), [red, green, blue, 1.0])
+            }
         });
         primitives.push(json!({
             "attributes": { "POSITION": position, "NORMAL": normal, "TEXCOORD_0": place },

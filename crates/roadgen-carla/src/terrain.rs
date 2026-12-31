@@ -34,6 +34,7 @@
 mod patchwork;
 
 use roadgen_core::geometry::{Grid, Point3};
+use spade::handles::FixedVertexHandle;
 use spade::{ConstrainedDelaunayTriangulation, HasPosition, Point2, Triangulation};
 use std::sync::Arc;
 
@@ -367,9 +368,9 @@ fn sheets(
             // Outlines of different roads cross inside a junction; where they
             // do, both are split at the crossing, which takes the height of
             // the outline being added at that point.
-            cdt.add_constraint_and_split(from, to, |at| {
-                let t = fraction_along(start, end, [at.x, at.y]);
-                Vertex::on_road(Point3::new(at.x, at.y, start.lerp(end, t).z))
+            split_along(&mut cdt, [from, to], |at| {
+                let t = fraction_along(start, end, at);
+                Vertex::on_road(Point3::new(at[0], at[1], start.lerp(end, t).z))
             });
         }
     }
@@ -442,6 +443,77 @@ fn sheets(
         .into_iter()
         .map(|(material, positions, _, triangles)| (material, positions, triangles))
         .collect()
+}
+
+/// Makes edges of the line between two vertices, splitting those edges of others it crosses.
+///
+/// Spade has this too, `add_constraint_and_split`, and gives up with a panic where two
+/// lines are so nearly parallel that the crossing, rounded, is on the wrong side of one of
+/// them. Here what cannot be an edge there is left out, which is a gap of that rounding.
+fn split_along(
+    cdt: &mut ConstrainedDelaunayTriangulation<Vertex>,
+    [mut from, to]: [FixedVertexHandle; 2],
+    vertex: impl Fn([f64; 2]) -> Vertex,
+) {
+    let end = cdt.vertex(to).position();
+    // It crosses each edge once at most.
+    for _ in 0..=cdt.num_constraints() {
+        if from == to {
+            return;
+        }
+        if cdt.can_add_constraint(from, to) {
+            cdt.add_constraint(from, to);
+            return;
+        }
+        let start = cdt.vertex(from).position();
+        let Some(crossed) = cdt.get_conflicting_edges_between_vertices(from, to).next() else {
+            return;
+        };
+        let ends = crossed.vertices().map(|it| (it.fix(), it.position()));
+        let edge = crossed.as_undirected().fix();
+        let [(a, p), (b, q)] = ends;
+        let (step, side) = ([end.x - start.x, end.y - start.y], [q.x - p.x, q.y - p.y]);
+        let turn = step[0] * side[1] - step[1] * side[0];
+        let along = ((p.x - start.x) * step[1] - (p.y - start.y) * step[0]) / turn;
+        if !along.is_finite() {
+            return;
+        }
+        let along = along.clamp(0.0, 1.0);
+        let at = Point2::new(p.x + side[0] * along, p.y + side[1] * along);
+        let near = |other: Point2<f64>| (at.x - other.x).hypot(at.y - other.y) < SAME;
+        let met = if near(p) {
+            a
+        } else if near(q) {
+            b
+        } else if near(start) {
+            // It begins on that edge, as good as: from there on it is past it.
+            cdt.remove_constraint_edge(edge);
+            for other in [a, b] {
+                if cdt.can_add_constraint(other, from) {
+                    cdt.add_constraint(other, from);
+                }
+            }
+            continue;
+        } else {
+            cdt.remove_constraint_edge(edge);
+            let Ok(met) = cdt.insert(vertex([at.x, at.y])) else {
+                return;
+            };
+            for other in [a, b] {
+                if other != met && cdt.can_add_constraint(other, met) {
+                    cdt.add_constraint(other, met);
+                }
+            }
+            met
+        };
+        if met == from {
+            return;
+        }
+        if cdt.can_add_constraint(from, met) {
+            cdt.add_constraint(from, met);
+        }
+        from = met;
+    }
 }
 
 /// How near two points are to be one point, metres: the same point worked out
@@ -788,6 +860,42 @@ mod tests {
         let mut land = Land::default();
         land.section(flank(rail(4.0), rail(12.0)), flank(rail(-4.0), rail(-12.0)));
         land
+    }
+
+    /// Outlines that cross at a hair's angle, as those of the roads into one junction do.
+    #[test]
+    fn lines_that_are_nearly_one_are_split_where_they_cross() {
+        let mut state = 7_u64;
+        let mut random = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f64 / (1_u64 << 31) as f64 - 0.5
+        };
+        let vertex = |at: [f64; 2]| Vertex::on_road(Point3::new(at[0], at[1], 0.0));
+        for _ in 0..200 {
+            let mut cdt = ConstrainedDelaunayTriangulation::<Vertex>::new();
+            for _ in 0..8 {
+                let hair = 10_f64.powf(-9.0 * (random() + 0.5));
+                let mut from = None;
+                for step in 0..8 {
+                    let x = 5.0 * f64::from(step) + 4.0 * random();
+                    let at = vertex([x, 0.7 * x + random() * hair]);
+                    let to = cdt.insert(at).unwrap();
+                    if let Some(from) = from {
+                        split_along(&mut cdt, [from, to], vertex);
+                    }
+                    from = Some(to);
+                }
+            }
+            assert!(cdt.num_constraints() >= 24);
+        }
+        let mut cdt = ConstrainedDelaunayTriangulation::<Vertex>::new();
+        let ends = [[-1.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, -1.0]];
+        let [a, b, c, d] = ends.map(|at| cdt.insert(vertex(at)).unwrap());
+        split_along(&mut cdt, [a, b], vertex);
+        split_along(&mut cdt, [c, d], vertex);
+        assert_eq!((cdt.num_vertices(), cdt.num_constraints()), (5, 4));
     }
 
     #[test]

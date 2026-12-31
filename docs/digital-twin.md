@@ -154,6 +154,8 @@ m.update_lane("lane/main/0", width=[(0, 3.5), (60, 4.2), (100, 3.5)])
 m.set_marking_style("lane/main/0", "left", width=0.12, dash=(6, 9), phase=2.0)
 m.set_ground_points(points, breaklines=[ridge])
 m.update_object(light, setback=0.8); m.remove_road("road/old")
+m.add_traffic_light_seen("n1", left, right, 0.4, [road.lane(0)])  # where a camera has it
+m.update_object("object/trafficlight/n1", position=(12.0, 3.1, 5.2))
 m.issues()                                     # what is wrong with it now, if anything
 ```
 

@@ -26,7 +26,7 @@ const FORMAT: &str = "roadgen-construction";
 /// refuses the file and does not leave it out. What was written before is still read: a
 /// field that is added has a `serde(default)`, and one that is changed is brought up to
 /// date from the version that has it otherwise.
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 
 /// Everything a map is generated from.
 #[derive(Serialize, Deserialize)]

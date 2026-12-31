@@ -225,6 +225,18 @@ class Map:
     def add_traffic_light(
         self, lane: LaneRef, end: str = "end", height: float = 5.0, setback: float = 0.0
     ) -> str: ...
+    def add_traffic_light_seen(
+        self, name: str, left: Point, right: Point, height: float, lanes: Sequence[LaneRef]
+    ) -> str:
+        """A light where one was seen, for the traffic of `lanes`: the ends of its
+        housing's lower edge as those who look at it have them, and the housing's own
+        height. It stays there whatever becomes of the road."""
+    def add_crosswalk_seen(
+        self, name: str, left: Sequence[Point], right: Sequence[Point]
+    ) -> str:
+        """A crossing where one was seen, in a junction as well as on a road: its two edges,
+        both from the same kerb to the other. It is over whatever lanes and turns go across
+        it, and stays there whatever becomes of the roads."""
     def add_traffic_sign(
         self, lane: LaneRef, code: str, end: str = "end", height: float = 2.5, setback: float = 0.0
     ) -> str: ...
@@ -490,8 +502,10 @@ class Map:
         setback: Optional[float] = None,
         station: Optional[float] = None,
         width: Optional[float] = None,
+        position: Optional[Point] = None,
     ) -> None:
-        """Changes a stop line, light, sign, crossing or barrier where it is."""
+        """Changes a stop line, light, sign, crossing or barrier where it is. `position`
+        is of a light or a crossing that was put where it was seen."""
     def remove_object(self, object_id: str) -> None: ...
     def remove_building(self, building: str) -> None: ...
     def remove_surface_feature(self, feature: str) -> None: ...
@@ -1123,6 +1137,8 @@ def read_plateau(
     buildings: bool = True,
     terrain: bool = True,
     models: Optional[str] = None,
+    furniture: bool = True,
+    vegetation: bool = True,
 ) -> Map:
     """Project PLATEAU CityGML, read as a map that exports like any other and can be
     edited as one that was built here. `paths` is a file or a folder, or several; of a folder only the files
@@ -1134,7 +1150,12 @@ def read_plateau(
 
     With `models`, a folder, each building's LOD2 faces and the pictures on them are
     written there as a glTF file that is drawn in place of the map's own block, and the
-    folder becomes the map's `asset_root`.
+    folder becomes the map's `asset_root`. So is each piece of street furniture, tree and
+    bed of plants, where a city has them in the model.
+
+    Of the furniture, stop lines and crossings are put on the lanes they are drawn across,
+    and each traffic light for vehicles is hung where it is for the lanes it looks at,
+    with or without `models`. Signs are models only: the model does not say what is on them.
 
     After an edit the land is brought to the roads again and they are given their bridges
     again. The land itself is the survey's: `set_ground_points`, `generate_land` and what

@@ -3,9 +3,9 @@
     python examples/plateau_odaiba.py --out odaiba
     python examples/plateau_odaiba.py --out ginza --at 35.6717 139.7650 --radius 300
 
-Asks PLATEAU's catalogue which files cover the place, downloads those of roads and
-buildings and the pictures on the buildings near it, and writes `map.xodr`, `map.osm`
-and `map.pb` with the textured buildings beside them. The land is one file of several
+Asks PLATEAU's catalogue which files cover the place, downloads those of roads,
+buildings, street furniture and plants with the pictures on what is near it, and writes
+`map.xodr`, `map.osm` and `map.pb` with the models beside them. The land is one file of several
 hundred megabytes, and only fetched with `--terrain`.
 
 The data is Project PLATEAU's (Ministry of Land, Infrastructure, Transport and
@@ -23,8 +23,8 @@ from pathlib import Path
 import roadgen
 
 CATALOGUE = "https://api.plateauview.mlit.go.jp/datacatalog/citygml/m:"
-BUILDING = re.compile(r"<bldg:Building [^>]*>.*?</bldg:Building>", re.S)
-TEXTURE = re.compile(r"<app:ParameterizedTexture>.*?</app:ParameterizedTexture>", re.S)
+THING = re.compile(r"<core:cityObjectMember>.*?</core:cityObjectMember>", re.S)
+TEXTURE = re.compile(r"<app:ParameterizedTexture[^>]*>.*?</app:ParameterizedTexture>", re.S)
 
 
 def mesh(latitude, longitude):
@@ -54,13 +54,13 @@ def fetch(job):
 
 
 def pictures(url, path, place, radius):
-    """What the buildings of a file that are near the place show, still to fetch."""
+    """What the things of a file that are near the place show, still to fetch."""
     text = path.read_text(encoding="utf-8")
     near = set()
-    for building in BUILDING.finditer(text):
-        first = re.search(r"posList>\s*([\d.]+) ([\d.]+)", building[0])
+    for thing in THING.finditer(text):
+        first = re.search(r"posList>\s*([\d.]+) ([\d.]+)", thing[0])
         if first and metres(place, tuple(map(float, first.groups()))) < radius + 100:
-            near.update(re.findall(r'LinearRing gml:id="([^"]+)"', building[0]))
+            near.update(re.findall(r'LinearRing gml:id="([^"]+)"', thing[0]))
     for texture in TEXTURE.finditer(text):
         if not near.isdisjoint(re.findall(r'ring="#([^"]+)"', texture[0])):
             name = re.search(r"imageURI>([^<]+)", texture[0])[1]
@@ -98,7 +98,7 @@ def main():
     jobs, had = [], set()
     source = options.out / "citygml"
     for city in cities:
-        for theme in ("tran", "bldg") + (("dem",) if options.terrain else ()):
+        for theme in ("tran", "bldg", "frn", "veg") + (("dem",) if options.terrain else ()):
             for file in city["files"].get(theme, []):
                 key = (theme, file["code"]) if theme != "bldg" else file["url"]
                 if key not in had:
@@ -112,7 +112,7 @@ def main():
         shown = {
             target: url
             for source_url, path in jobs
-            if path.parent.name == "bldg"
+            if path.parent.name in ("bldg", "frn", "veg")
             for url, target in pictures(source_url, path, place, radius)
         }
         print(f"{len(shown)} pictures")
@@ -124,7 +124,7 @@ def main():
     m.export_opendrive(options.out / "map.xodr")
     m.export_lanelet2(options.out / "map.osm")
     m.export_proto(options.out / "map.pb")
-    print(f"{len(m.road_ids())} roads and {len(m.assets())} buildings in {options.out}")
+    print(f"{len(m.road_ids())} roads and {len(m.assets())} models in {options.out}")
 
 
 if __name__ == "__main__":

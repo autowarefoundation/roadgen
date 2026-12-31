@@ -137,6 +137,50 @@ def test_the_roads_of_a_city_model_are_edited_and_kept(udx_with_land, tmp_path):
     assert m.element_digests() == digests
 
 
+def test_street_furniture_is_put_on_the_lanes_and_can_be_moved(udx, tmp_path):
+    faces = lambda *points: "".join(surface(face) for face in points)
+    wall = lambda x, y0, y1: [(x, y0, 5), (x, y1, 5), (x, y1, 5.4), (x, y0, 5.4)]
+    lamps = [wall(55, 3.2 - i / 5, 3 - i / 5) for i in range(6)]
+    # Eastbound, on the left, stops at x = 40; the light is ahead and looks back at it.
+    things = {
+        "line": (1120, faces(box(39.6, 40, 0.2, 3.8, 0))),
+        "light": (4900, faces(wall(55.3, 2.0, 3.2), *lamps)),
+    }
+    write(
+        udx / "frn/53393652_frn_6697_op.gml",
+        "</core:cityObjectMember><core:cityObjectMember>".join(
+            f'<frn:CityFurniture xmlns:frn="http://www.opengis.net/citygml/cityfurniture/2.0" '
+            f'gml:id="{name}"><frn:function>{code}</frn:function><frn:lod3Geometry>'
+            f"<gml:MultiSurface>{shape}</gml:MultiSurface></frn:lod3Geometry></frn:CityFurniture>"
+            for name, (code, shape) in things.items()
+        ),
+    )
+    area = (LATITUDE, LONGITUDE, 200.0)
+    m = roadgen.read_plateau(udx, area=area, models=tmp_path / "out")
+    m.validate()
+    kinds = {thing["kind"]: thing for thing in m.objects()}
+    assert set(kinds) == {"stop_line", "traffic_light"}, m.read_warnings()
+    light = kinds["traffic_light"]
+    assert light["lanes"] == kinds["stop_line"]["lanes"]
+    (model,) = [it for it in m.assets() if it["semantic_class"] == "traffic_light"]
+    assert model["mode"] == "replace" and model["elements"] == [light["id"]]
+
+    m.update_object(light["id"], position=(60.0, 3.0, 5.5))
+    m.add_crosswalk_seen("mine", [(44, 4, 0), (44, -4, 0)], [(47, 4, 0), (47, -4, 0)])
+    lane = m.roads()[0].lane(0)
+    m.add_traffic_light_seen("mine", (60, 1, 5), (60, -1, 5), 0.4, [lane])
+    again = roadgen.read_construction(m.construction())
+    kept = {thing["id"]: thing for thing in again.objects()}
+    assert len(kept) == 4 and kept == {thing["id"]: thing for thing in m.objects()}
+    (left, right), = kept[light["id"]]["lines"]
+    assert [(a + b) / 2 for a, b in zip(left, right)] == pytest.approx([60.0, 3.0, 5.5])
+    with pytest.raises(ValueError, match="only a position"):
+        m.update_object(light["id"], height=6.0)
+
+    bare = roadgen.read_plateau(udx, area=area, furniture=False, vegetation=False)
+    assert bare.objects() == []
+
+
 def test_land_that_was_surveyed_is_not_generated_too(udx_with_land):
     area = (LATITUDE, LONGITUDE, 200.0)
     m = roadgen.read_plateau(udx_with_land, area=area)

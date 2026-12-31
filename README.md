@@ -276,6 +276,7 @@ carry identifiers, not state: there is one model of the map and it is in Rust.
 | `connect(a, b, junction=None, ends=("end", "start"))` | joins two roads by the named ends, pairing lanes |
 | `connect_lanes(from_lane, to_lane, junction=None)` | one specific movement |
 | `add_stop_line`, `add_traffic_light`, `add_traffic_sign`, `add_crosswalk` | road furniture; the first three take `setback=` metres back from the lane end |
+| `add_traffic_light_seen`, `add_crosswalk_seen` | a light or a crossing at the place it was observed, the far side of a junction or the inside of one, for the lanes named or the lanes under it |
 | `generate_buildings(enabled=True, rules=None, seed=0)` | a town beside the roads, on or off, by the rules you give it |
 | `building_ids()`, `building_kind(id)`, `building_frontage(id)`, `building_parts(id)` | what it generated |
 | `building_footprint(part)`, `building_part_shape(part)`, `building_part_kind(part)`, `building_shell(part)` | one part's outline, its heights and roof, what it is, and the faces that bound it |
@@ -3046,7 +3047,7 @@ per municipality. Unpack one and name a place in it:
 m = roadgen.read_plateau(
     "13100_tokyo23-ku_citygml/udx",
     area=(35.6274, 139.7787, 400.0),    # latitude, longitude, radius in metres
-    models="odaiba",                    # where the textured buildings go
+    models="odaiba",                    # where the models go, buildings, lights and trees
 )
 for note in m.read_warnings():
     print(note)
@@ -3066,6 +3067,8 @@ from PLATEAU's catalogue and does all of this.
 | its LOD2 faces and `app:ParameterizedTexture` | with `models`, a glTF file with the pictures on it, drawn in place of the block |
 | `dem:ReliefFeature` | the land, one surface of triangles |
 | `tran:Road` | roads, lanes and junctions, **worked out** |
+| `frn:CityFurniture` | traffic lights, stop lines and crossings; with `models`, a glTF file of each thing that stands |
+| `veg:SolitaryVegetationObject`, `veg:PlantCover` | with `models`, a glTF file of each |
 
 The buildings and the land are copied. The roads cannot be, for the model has none in
 the sense a map has: LOD1 says which ground is road and no more, and LOD2 and LOD3 tell
@@ -3090,8 +3093,26 @@ LOD3 has the heights of the road, so a viaduct and the street under it are told 
 and are joined only where a ramp brings them together; so is a bridge without heights
 that `uro:sectionType` says is one. In a model with neither, two roads that cross are
 read as meeting. The survey is made from the air, and a road that stops at a bridge and
-goes on beyond it is joined up underneath. Openings, `brid:Bridge`, street furniture and
-vegetation are not read.
+goes on beyond it is joined up underneath. Openings and `brid:Bridge` are not read.
+
+**Street furniture and plants** are in the model where a city has had them surveyed, a few
+of them so far; Odaiba has none. Each has a shape, at LOD3 as a rule, and a code for what it
+is. Everything that stands becomes a model in `furniture/` or `plants/`, with its pictures,
+or a plain colour where the city gives it none: posts, lamps, fences, signs, trees. Three
+kinds go on the lanes as well, with or without `models`:
+
+- a **stop line** goes on the lanes it is drawn across, as far back from their end as it is;
+- a **crossing** goes on the road its bars are across, or, past the end of the roads, in the
+  junction where it is (`add_crosswalk_seen`);
+- a **traffic light for vehicles** hangs where it is (`add_traffic_light_seen`), and is for
+  the lanes it looks at that stop nearest before it, at their stop line where they have one.
+  Its front is told from its back by the lamps and visors. Lights that hang low are for
+  people on foot, and are only models.
+
+What it does not say is what a sign means, so signs are seen and not in force; nor which
+arrows a light has. Paint of other kinds, manholes and gutters are left out, for the road is
+drawn over them. `furniture=False` and `vegetation=False` leave them unread.
+`update_object(id, position=...)` moves a light or a crossing that is not where it should be.
 
 **Tunnels** are not a kind of thing PLATEAU's catalogue has, so they are worked out, in
 three ways. A road that `uro:sectionType` says is in a tunnel is made one: it is put far
