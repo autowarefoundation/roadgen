@@ -485,6 +485,10 @@ const FAR_SIDE: f64 = 60.0;
 /// the other lanes of the road, or at the kerb. Further ahead it may be further aside.
 const BESIDE: f64 = 15.0;
 
+/// How many metres ahead a metre back is as good as: a light is seldom behind where one
+/// stops for it, and one is as a rule across the junction.
+const PASSED: f64 = 8.0;
+
 /// How many metres further away one that looks square to where it is for is as good as.
 const ASKEW: f64 = 40.0;
 
@@ -538,17 +542,23 @@ impl Ways {
             let away = minus(plan(head.foot), plan(at));
             let (ahead, aside) = (dot(away, going), dot(away, left_of(going)).abs());
             let above = head.foot.z - at.z;
+            // Where a road ends is only near where one stops on it: a light at the near
+            // side may stand before that, and one before a line that is drawn does not.
+            let before = match way.line_at {
+                Some(_) => 3.0,
+                None => 6.0,
+            };
             let straight = (head.looks.iter())
                 .map(|&look| -dot(look, going))
                 .fold(-1.0, f64::max);
             if straight < LOOKS_AT
-                || !(-3.0..=FAR_SIDE).contains(&ahead)
+                || !(-before..=FAR_SIDE).contains(&ahead)
                 || aside > BESIDE + 0.35 * ahead.max(0.0)
                 || !(OVER_VEHICLES..=10.0).contains(&above)
             {
                 continue;
             }
-            let far = ahead.abs() + 2.0 * aside + ASKEW * (1.0 - straight);
+            let far = ahead.max(-PASSED * ahead) + 2.0 * aside + ASKEW * (1.0 - straight);
             if best.is_none_or(|(held, _)| far < held) {
                 best = Some((far, way));
             }
