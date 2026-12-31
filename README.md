@@ -3031,6 +3031,11 @@ did; the `.trace.json` written beside the OpenDRIVE leads on to the road and the
   connecting lanes of those. Stop signs, stop lines and right of way are read too.
 - **Not read:** crosswalks and the lights over them, lanelets for pedestrians, signs
   other than stop signs, and areas to keep clear. A note counts each.
+- **A road is banked as its bounds are.** Each cross-section takes the roll from
+  its outer edges' heights, as one plane: up to some 42°, a little under the
+  steepest bank the IR holds, so a high-banked oval's curve stays banked. A bank
+  that steepens across the road (a curve's outer lanes steeper than its inner
+  ones) is read as the plane through its two edges.
 - **A lane nowhere 1.5 m wide is a shoulder.** CARLA's traffic manager does not come
   back from a lane narrower than that with nothing after it.
 - The metres are UTM metres about the middle of the map, and the side it drives on is

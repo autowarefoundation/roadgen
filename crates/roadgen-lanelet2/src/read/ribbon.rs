@@ -27,8 +27,12 @@ const MIN_SPACING: f64 = 0.3;
 const WIDTH_TOLERANCE: f64 = 5e-3;
 /// How far a roll may be from the straight run between two knots, radians.
 const ROLL_TOLERANCE: f64 = 1e-3;
-/// The steepest roll that is read as the road's rather than as a slip in a height.
-const MAX_ROLL: f64 = 0.2;
+/// The steepest roll that is read as the road's rather than as a slip in a height:
+/// a little under the steepest bank the IR holds (`MAX_SUPERELEVATION` of
+/// `roadgen_core::validation`, 45°), so that the profile fitted through the rolls
+/// stays inside it. A high-banked oval's curves are banked at 30° and more; a cap
+/// at what a public road is banked at (some 10°) laid them nearly flat.
+const MAX_ROLL: f64 = std::f64::consts::FRAC_PI_4 - 0.05;
 
 /// The line across the ground roads meet at.
 #[derive(Debug, Clone, Copy)]
@@ -651,6 +655,54 @@ mod tests {
                 assert!((z - 0.3).abs() < 1e-9, "humps to {z} at {}", sample.station);
             }
         }
+    }
+
+    #[test]
+    fn a_steeply_banked_strip_keeps_its_bank() {
+        // Banked 35° the whole way, the left edge (y = 3.5) the higher: a
+        // high-banked oval's curve, well past what a public road is banked at.
+        let bank = 35f64.to_radians();
+        let edges: Vec<Vec<Point3>> = [3.5, 0.0]
+            .iter()
+            .map(|&y: &f64| {
+                (0..=40)
+                    .map(|x| Point3::new(x as f64, y, y * bank.tan()))
+                    .collect()
+            })
+            .collect();
+        let ribbon = laid_out(&edges, 0.0);
+        let superelevation = ribbon.superelevation().expect("a superelevation");
+        for station in [0.0, 10.0, 20.0, 39.0] {
+            let roll = superelevation.evaluate(station);
+            assert!(
+                (roll.abs() - bank).abs() < 1e-3,
+                "banked {} degrees at {station}",
+                roll.to_degrees()
+            );
+        }
+    }
+
+    #[test]
+    fn a_bank_past_the_steepest_the_ir_holds_is_read_at_that() {
+        let bank = 60f64.to_radians();
+        let edges: Vec<Vec<Point3>> = [3.5, 0.0]
+            .iter()
+            .map(|&y: &f64| {
+                (0..=40)
+                    .map(|x| Point3::new(x as f64, y, y * bank.tan()))
+                    .collect()
+            })
+            .collect();
+        let ribbon = laid_out(&edges, 0.0);
+        let roll = ribbon
+            .superelevation()
+            .expect("a superelevation")
+            .evaluate(20.0);
+        assert!(
+            (roll.abs() - MAX_ROLL).abs() < 1e-9,
+            "{}",
+            roll.to_degrees()
+        );
     }
 
     #[test]
