@@ -19,6 +19,7 @@ use roadgen_core::units::PositiveWidth;
 use crate::frame::Frame;
 use crate::gml::{Road, Use};
 use crate::graph::{apart, between, Graph, Stretch, SHORTEST};
+use crate::levels::{self, Piece, Storey};
 use crate::surface::{Grid, Ring};
 use crate::{ImportError, Notes};
 
@@ -33,6 +34,9 @@ const WIDEST_LANE: f64 = 3.5;
 const TWO_WAY: f64 = 4.0;
 /// The narrowest whole width of road that is taken to have footways in it.
 const WITH_FOOTWAYS: f64 = 12.0;
+/// The widest road with nothing down its middle, metres. What is wider is a square, a
+/// bus station or a car park, which has a way across it and not lanes.
+const WIDEST_ROAD: f64 = 34.0;
 /// The widest strip between the two halves of a dual carriageway.
 const MEDIAN: f64 = 12.0;
 /// How far beyond an area its roads are looked at, so that the edge of the area does
@@ -56,17 +60,36 @@ impl Circle {
 struct Laid<'a> {
     road: &'a Road,
     lod: u8,
-    surfaces: Vec<(Use, Vec<Ring>)>,
+    surfaces: Vec<Facet>,
+}
+
+/// One polygon of a road.
+struct Facet {
+    purpose: Use,
+    rings: Vec<Ring>,
+    /// The height of each corner of the outline, where the model has one.
+    heights: Option<Vec<f64>>,
 }
 
 /// Where the roads are high, by the best that is known.
 struct Heights<'a> {
+    grid: &'a Grid,
+    /// The height at each cell of the grid, or not a number.
+    cells: Vec<f32>,
+    /// Some of them again, for places off the road.
     given: Places<Point3>,
-    land: Option<TinLocator<'a>>,
+    land: Option<&'a TinLocator<'a>>,
 }
 
 impl Heights<'_> {
     fn at(&self, at: Plan) -> Option<f64> {
+        // What is there comes first: another road on the same grid may be a few metres
+        // off and a storey down.
+        if let Some(z) = (self.grid.index_at(at)).map(|cell| self.cells[cell]) {
+            if !z.is_nan() {
+                return Some(f64::from(z));
+            }
+        }
         let mut sum = 0.0;
         let mut weights = 0.0;
         for point in self.given.around(at[0], at[1]) {
@@ -78,7 +101,7 @@ impl Heights<'_> {
         if weights > 0.0 {
             return Some(sum / weights);
         }
-        self.land.as_ref()?.height_at(at[0], at[1])
+        self.land?.height_at(at[0], at[1])
     }
 }
 
@@ -91,6 +114,14 @@ struct Planned {
     source: usize,
 }
 
+/// A storey once its middle lines are taken.
+struct Floor {
+    grid: Grid,
+    heights: Vec<(usize, f64)>,
+    /// Which of all the stretches are on it.
+    stretches: std::ops::Range<usize>,
+}
+
 /// Lays the roads out and joins them, into a builder whose map is known to generate.
 #[allow(clippy::too_many_arguments)]
 pub fn lay_out(
@@ -98,17 +129,13 @@ pub fn lay_out(
     frame: &Frame,
     circle: Option<Circle>,
     cell: f64,
-    land: Option<TinLocator<'_>>,
+    land: Option<&TinLocator<'_>>,
     metadata: MapMetadata,
     notes: &mut Notes,
     trace: &mut Trace,
 ) -> Result<MapBuilder, ImportError> {
     let mut builder = MapBuilder::new(metadata.clone());
-    let mut heights = Heights {
-        given: Places::new(10.0),
-        land,
-    };
-    let laid = place(roads, frame, circle, &mut heights)?;
+    let laid = place(roads, frame, circle)?;
     let Some(bounds) = extent(&laid, circle) else {
         return Ok(builder);
     };
@@ -117,63 +144,133 @@ pub fn lay_out(
         return Err(ImportError::TooLarge { width, height });
     }
 
-    let mut grid = Grid::new(bounds, cell);
-    let mut footways = Grid::new(bounds, cell);
+    let mut pieces: Vec<Piece<'_>> = Vec::new();
     for (index, road) in laid.iter().enumerate() {
-        for (purpose, rings) in &road.surfaces {
-            match purpose {
-                Use::Whole | Use::Carriageway => grid.fill(rings, index as u32 + 1),
-                Use::Footway => footways.fill(rings, index as u32 + 1),
-                Use::Island | Use::Other => {}
+        for facet in &road.surfaces {
+            if matches!(facet.purpose, Use::Whole | Use::Carriageway) {
+                pieces.push(Piece {
+                    rings: &facet.rings,
+                    heights: facet.heights.as_deref(),
+                    aloft: road.road.aloft,
+                    value: index as u32 + 1,
+                });
             }
         }
     }
-    grid.close_cracks();
-    grid.fill_holes(12.0);
-    let distances = grid.distances();
-    let skeleton = grid.skeleton(&distances);
-    let mut graph = Graph::trace(&grid, &distances, &skeleton);
-    drop(skeleton);
-    graph.prune();
-    if graph.rings > 0 {
+    let ground = |at: Plan| land?.height_at(at[0], at[1]);
+    let storeys = levels::storeys(&Grid::new(bounds, cell), &pieces, &ground);
+    if storeys.len() > 1 {
         notes.note(format!(
-            "{} roads close on themselves without meeting another and are left out",
-            graph.rings
+            "roads pass over one another, up to {} deep, and are joined only where their \
+             heights meet",
+            storeys.len()
         ));
     }
-    let (stretches, _) = graph.stretches();
-    let stretches: Vec<Stretch> = stretches
-        .into_iter()
-        .filter_map(|stretch| cut_to(stretch, circle))
-        .collect();
-    let index = Beside::new(&grid, &stretches);
+
+    let mut islands = Grid::new(bounds, cell);
+    for facet in laid.iter().flat_map(|road| &road.surfaces) {
+        if facet.purpose == Use::Island {
+            islands.fill(&facet.rings, 1);
+        }
+    }
 
     let mut planned: Vec<Planned> = Vec::new();
     let mut names: HashMap<String, usize> = HashMap::new();
     let mut counts = Counts::default();
-    for (at, stretch) in stretches.iter().enumerate() {
-        let source = owner(&grid, stretch);
-        let Some(source) = source else { continue };
-        let ways = index.ways(&grid, at, stretch);
-        let Some(mut plan) = plan(
-            stretch,
-            ways,
-            &laid[source],
-            &footways,
-            &heights,
-            &metadata,
-            &mut counts,
-        ) else {
-            counts.shapeless += 1;
-            continue;
-        };
-        plan.source = source;
-        let id = &laid[source].road.id;
-        let held = names.entry(id.clone()).or_default();
-        plan.spec.name = Some(format!("{id}/{held}"));
-        *held += 1;
-        planned.push(plan);
+    // The middle lines of every storey before any is given lanes: which half of a road
+    // one is may be told by another a storey up.
+    let mut junctions = 0;
+    let mut floors: Vec<Floor> = Vec::new();
+    let mut stretches: Vec<Stretch> = Vec::new();
+    let mut everything = islands.empty();
+    for Storey {
+        mut grid,
+        heights: known,
+    } in storeys
+    {
+        grid.close_cracks(&islands);
+        grid.fill_holes(12.0);
+        let distances = grid.distances();
+        let skeleton = grid.skeleton(&distances);
+        let mut graph = Graph::trace(&grid, &distances, &skeleton);
+        drop(skeleton);
+        graph.prune();
+        counts.rings += graph.rings;
+        let (found, joined) = graph.stretches();
+        let from = stretches.len();
+        stretches.extend(found.into_iter().filter_map(|mut stretch| {
+            // The junctions of each grid are counted on from those of the one before.
+            for junction in stretch.junctions.iter_mut().flatten() {
+                *junction += junctions;
+            }
+            cut_to(stretch, circle)
+        }));
+        junctions += joined;
+        for (all, held) in everything.cells.iter_mut().zip(&grid.cells) {
+            *all = (*all).max(*held);
+        }
+        floors.push(Floor {
+            grid,
+            heights: known,
+            stretches: from..stretches.len(),
+        });
     }
+    let beside = Beside::new(&everything, &stretches);
+    for Floor {
+        grid,
+        heights: known,
+        stretches: own,
+    } in floors
+    {
+        let mut heights = Heights {
+            grid: &grid,
+            cells: vec![f32::NAN; grid.cells.len()],
+            given: Places::new(10.0),
+            land,
+        };
+        // Every fourth cell each way is enough for a road's slope.
+        for (cell, z) in known {
+            heights.cells[cell] = z as f32;
+            if (cell % grid.columns) % 4 == 0 && (cell / grid.columns) % 4 == 0 {
+                let at = grid.centre(cell);
+                heights.given.insert(at, at, Point3::new(at[0], at[1], z));
+            }
+        }
+        let mut footways = grid.empty();
+        for (index, road) in laid.iter().enumerate() {
+            for facet in &road.surfaces {
+                if facet.purpose == Use::Footway && beside_it(facet, &heights) {
+                    footways.fill(&facet.rings, index as u32 + 1);
+                }
+            }
+        }
+
+        for at in own {
+            let stretch = &stretches[at];
+            let source = owner(&grid, stretch);
+            let Some(source) = source else { continue };
+            let ways = beside.ways(&everything, &islands, at, stretch);
+            let Some(mut plan) = plan(
+                stretch,
+                ways,
+                &laid[source],
+                &footways,
+                &heights,
+                &metadata,
+                &mut counts,
+            ) else {
+                counts.shapeless += 1;
+                continue;
+            };
+            plan.source = source;
+            let id = &laid[source].road.id;
+            let held = names.entry(id.clone()).or_default();
+            plan.spec.name = Some(format!("{id}/{held}"));
+            *held += 1;
+            planned.push(plan);
+        }
+    }
+    resumed(&mut planned, &mut junctions, circle, notes);
     counts.say(notes, laid.iter().any(|road| road.lod >= 2));
 
     for plan in &planned {
@@ -190,13 +287,109 @@ pub fn lay_out(
     Ok(builder)
 }
 
+/// Joins the roads that break off and go on in line: a road under a bridge, which the
+/// survey, being made from the air, did not see.
+fn resumed(
+    planned: &mut [Planned],
+    junctions: &mut usize,
+    circle: Option<Circle>,
+    notes: &mut Notes,
+) {
+    const FURTHEST: f64 = 60.0;
+    struct End {
+        road: usize,
+        end: usize,
+        at: Point3,
+        out: Plan,
+        free: bool,
+    }
+    let mut ends: Vec<End> = Vec::new();
+    for (road, plan) in planned.iter().enumerate() {
+        let line = &plan.spec.reference_line;
+        let open = [0, 1].map(|end| plan.junctions[end].is_none());
+        let tangents = [line.start_tangent(), line.end_tangent()];
+        for (end, tangent) in tangents.into_iter().enumerate() {
+            let Ok(tangent) = tangent else { continue };
+            let at = if end == 0 {
+                line.start_point()
+            } else {
+                line.end_point()
+            };
+            let inside = circle.is_none_or(|circle| {
+                apart(circle.middle, [at.x, at.y]) < circle.radius - FURTHEST / 4.0
+            });
+            if !(open[end] && inside) {
+                continue;
+            }
+            let sign = if end == 0 { -1.0 } else { 1.0 };
+            let run = tangent.x().hypot(tangent.y()).max(1e-9);
+            ends.push(End {
+                road,
+                end,
+                at,
+                out: [tangent.x() * sign / run, tangent.y() * sign / run],
+                free: true,
+            });
+        }
+    }
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for a in 0..ends.len() {
+        for b in a + 1..ends.len() {
+            let (one, other) = (&ends[a], &ends[b]);
+            let between = [other.at.x - one.at.x, other.at.y - one.at.y];
+            let away = between[0].hypot(between[1]);
+            let facing = one.out[0] * other.out[0] + one.out[1] * other.out[1];
+            // How far each is off the line of the other, and whether it is ahead of it.
+            let aside = (one.out[0] * between[1] - one.out[1] * between[0]).abs();
+            let ahead = one.out[0] * between[0] + one.out[1] * between[1];
+            if one.road != other.road
+                && (1.0..FURTHEST).contains(&away)
+                && facing < -0.97
+                && ahead > 0.0
+                && aside < 2.0 + 0.08 * away
+                && (one.at.z - other.at.z).abs() < 0.06 * away + 0.5
+            {
+                pairs.push((away, a, b));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut count = 0;
+    for (_, a, b) in pairs {
+        if ends[a].free && ends[b].free {
+            for it in [a, b] {
+                ends[it].free = false;
+                planned[ends[it].road].junctions[ends[it].end] = Some(*junctions);
+            }
+            *junctions += 1;
+            count += 1;
+        }
+    }
+    if count > 0 {
+        notes.note(format!(
+            "{count} roads break off and go on in line beyond a gap, as one under a bridge \
+             does, and are joined across it"
+        ));
+    }
+}
+
+/// Whether a footway is at the height of the road there, and not over or under it.
+fn beside_it(facet: &Facet, heights: &Heights<'_>) -> bool {
+    let Some(own) = &facet.heights else {
+        return true;
+    };
+    facet.rings[0]
+        .iter()
+        .zip(own)
+        .any(|(&at, z)| heights.at(at).is_some_and(|road| (road - z).abs() < 1.5))
+}
+
 /// Puts the surfaces each road is read from in the map's metres: those of the highest
 /// level of detail it has, for the ones below say the same less exactly.
 fn place<'a>(
     roads: &'a [Road],
     frame: &Frame,
     circle: Option<Circle>,
-    heights: &mut Heights<'_>,
 ) -> Result<Vec<Laid<'a>>, ImportError> {
     let mut out = Vec::new();
     for road in roads {
@@ -212,16 +405,15 @@ fn place<'a>(
         for surface in road.surfaces.iter().filter(|it| it.lod == lod) {
             let polygon = &surface.polygon;
             let mut rings = Vec::with_capacity(1 + polygon.interiors.len());
+            // LOD1 and LOD2 are drawn at height zero, which is no height.
+            let outline = &polygon.exterior;
+            let heights = (outline.iter().any(|at| at[2] != 0.0))
+                .then(|| outline.iter().map(|at| at[2]).collect());
             for ring in std::iter::once(&polygon.exterior).chain(&polygon.interiors) {
                 let mut plan = Ring::with_capacity(ring.len());
                 for &position in ring {
                     let point = frame.place(position)?;
-                    let at = [point.x, point.y];
-                    // LOD1 and LOD2 are drawn at height zero, which is no height.
-                    if position[2] != 0.0 && surface.purpose != Use::Other {
-                        heights.given.insert(at, at, point);
-                    }
-                    plan.push(at);
+                    plan.push([point.x, point.y]);
                 }
                 rings.push(plan);
             }
@@ -231,7 +423,11 @@ fn place<'a>(
                 let reach = circle.radius + MARGIN;
                 west <= x + reach && x - reach <= east && south <= y + reach && y - reach <= north
             });
-            surfaces.push((surface.purpose, rings));
+            surfaces.push(Facet {
+                purpose: surface.purpose,
+                rings,
+                heights,
+            });
         }
         if near {
             out.push(Laid {
@@ -268,7 +464,7 @@ fn extent(laid: &[Laid<'_>], circle: Option<Circle>) -> Option<[f64; 4]> {
     let mut all = laid
         .iter()
         .flat_map(|road| &road.surfaces)
-        .map(|(_, rings)| bounds_of(&rings[0]))
+        .map(|facet| bounds_of(&facet.rings[0]))
         .reduce(|a, b| {
             [
                 a[0].min(b[0]),
@@ -373,7 +569,7 @@ impl Beside {
     /// One half of a dual carriageway has the other beside it across a strip that is
     /// not road, on its right where traffic keeps left. With a frontage road outside
     /// each half there are more beside it, so what decides is the side with the more.
-    fn ways(&self, grid: &Grid, own: usize, stretch: &Stretch) -> Ways {
+    fn ways(&self, grid: &Grid, islands: &Grid, own: usize, stretch: &Stretch) -> Ways {
         let step = (stretch.line.len() / 24).max(1);
         let mut looked = 0;
         let mut sides = [0usize; 2];
@@ -382,7 +578,7 @@ impl Beside {
             let along = heading(&stretch.line, at);
             for (side, sign) in [1.0, -1.0].into_iter().enumerate() {
                 let across = [-along[1] * sign, along[0] * sign];
-                sides[side] += self.across(grid, own, stretch.line[at], along, across);
+                sides[side] += self.across(grid, islands, own, stretch.line[at], along, across);
             }
         }
         let [left, right] = sides;
@@ -397,9 +593,17 @@ impl Beside {
 
     /// How many roads run beside this one that way, each across a strip no wider than
     /// a median.
-    fn across(&self, grid: &Grid, own: usize, from: Plan, along: Plan, across: Plan) -> usize {
+    fn across(
+        &self,
+        grid: &Grid,
+        islands: &Grid,
+        own: usize,
+        from: Plan,
+        along: Plan,
+        across: Plan,
+    ) -> usize {
         let step = grid.cell / 2.0;
-        let mut off = 0.0;
+        let (mut gap, mut off) = (0.0, 0.0);
         let mut found: Vec<usize> = Vec::new();
         let mut divided = false;
         for count in 1..(80.0 / step) as usize {
@@ -407,13 +611,21 @@ impl Beside {
             let at = [from[0] + across[0] * gone, from[1] + across[1] * gone];
             let Some(cell) = grid.index_at(at) else { break };
             if grid.cells[cell] == 0 {
-                off += step;
-                divided |= off > grid.cell;
+                // What the model calls an island divides a road however wide it is
+                // planted, within reason.
+                off += if islands.cells[cell] == 0 {
+                    step
+                } else {
+                    step / 4.0
+                };
+                gap += step;
+                divided |= gap > grid.cell;
                 if off > MEDIAN {
                     break;
                 }
                 continue;
             }
+            gap = 0.0;
             off = 0.0;
             if !divided {
                 continue;
@@ -447,6 +659,8 @@ struct Counts {
     footways: usize,
     level: usize,
     shapeless: usize,
+    rings: usize,
+    squares: usize,
 }
 
 impl Counts {
@@ -485,6 +699,19 @@ impl Counts {
             notes.note(format!(
                 "{} roads have no height, neither their own nor the land's, and are at zero",
                 self.level
+            ));
+        }
+        if self.squares > 0 {
+            notes.note(format!(
+                "{} stretches of road are over {WIDEST_ROAD} m wide with nothing down the \
+                 middle, a square or a bus station, and are given one lane each way across",
+                self.squares
+            ));
+        }
+        if self.rings > 0 {
+            notes.note(format!(
+                "{} roads close on themselves without meeting another and are left out",
+                self.rings
             ));
         }
         if self.shapeless > 0 {
@@ -558,9 +785,16 @@ fn plan(
         junctions.reverse();
     }
     let mut width = stretch.width;
+    let square = width > WIDEST_ROAD;
+    if square {
+        width = 2.0 * WIDEST_LANE;
+        counts.squares += 1;
+    }
     let mut beside = [None, None];
     let mut assumed = false;
-    if laid.lod >= 2 {
+    if square {
+        // Whatever is at its edges is too far off to be a footway of a lane.
+    } else if laid.lod >= 2 {
         beside = [1.0, -1.0].map(|sign| footway(footways, &line, width / 2.0, sign));
     } else if width >= WITH_FOOTWAYS {
         let each = (width * 0.12).clamp(2.0, 4.0);
@@ -714,12 +948,7 @@ fn reference(line: &[Plan], spread: f64, shift: f64, heights: &Heights<'_>) -> O
     // The heights, smoothed the same way: a road does not climb over what a survey
     // point beside it stands on.
     let raw: Vec<Option<f64>> = even.iter().map(|&at| heights.at(at)).collect();
-    let mut known: Vec<f64> = Vec::with_capacity(raw.len());
-    let first = raw.iter().flatten().next().copied().unwrap_or(0.0);
-    for height in &raw {
-        let before = known.last().copied().unwrap_or(first);
-        known.push(height.unwrap_or(before));
-    }
+    let known = bridged(&raw);
     let as_plan: Vec<Plan> = known.iter().map(|&z| [z, 0.0]).collect();
     let level = smoothed(&as_plan, 10.0 / step);
     Some(
@@ -728,6 +957,29 @@ fn reference(line: &[Plan], spread: f64, shift: f64, heights: &Heights<'_>) -> O
             .map(|(piece, at)| Point3::new(at[0], at[1], level[piece * count / pieces][0]))
             .collect(),
     )
+}
+
+/// The heights with those between two that are known on a line from one to the other.
+fn bridged(raw: &[Option<f64>]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut before: Option<(usize, f64)> = None;
+    for (index, height) in raw.iter().enumerate() {
+        if let Some(z) = *height {
+            before = Some((index, z));
+            out.push(z);
+            continue;
+        }
+        let after = raw[index..].iter().position(Option::is_some);
+        let after = after.and_then(|away| Some((index + away, raw[index + away]?)));
+        out.push(match (before, after) {
+            (Some((from, a)), Some((to, b))) => {
+                a + (b - a) * (index - from) as f64 / (to - from) as f64
+            }
+            (Some((_, z)), None) | (None, Some((_, z))) => z,
+            (None, None) => 0.0,
+        });
+    }
+    out
 }
 
 /// A line's points averaged over their neighbours with a Gaussian of `spread` points.
@@ -919,10 +1171,19 @@ fn movements(mouths: &[Mouth]) -> Vec<(LaneRef, LaneRef)> {
             .collect();
         // Turning back is for where there is nothing else to do.
         let onward = turns.iter().any(|(_, angle)| angle.abs() <= 150.0);
-        for (other, angle) in turns {
-            if onward && angle.abs() > 150.0 {
-                continue;
-            }
+        let turns: Vec<(usize, f64)> = turns
+            .into_iter()
+            .filter(|(_, angle)| !onward || angle.abs() <= 150.0)
+            .collect();
+        let mut led = vec![false; from.entering.len()];
+        // The sharpest turn to each side is the one its spare lanes go with.
+        let sharpest = |sign: f64| {
+            (turns.iter().copied())
+                .filter(|(_, angle)| angle * sign > 40.0)
+                .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        };
+        let (left, right) = (sharpest(1.0), sharpest(-1.0));
+        for &(other, angle) in &turns {
             let to = &mouths[other];
             let (entering, leaving) = (&from.entering, &to.leaving);
             let pairs: Vec<(usize, usize)> = if angle > 40.0 {
@@ -941,11 +1202,35 @@ fn movements(mouths: &[Mouth]) -> Vec<(LaneRef, LaneRef)> {
                     .collect()
             };
             out.extend(pairs.into_iter().map(|(a, b)| {
+                led[a] = true;
                 (
                     LaneRef::new(from.road.clone(), entering[a]),
                     LaneRef::new(to.road.clone(), leaving[b]),
                 )
             }));
+        }
+        // Where no road goes straight on, the lanes between the outermost two turn
+        // with the one they are nearer.
+        let count = from.entering.len();
+        for lane in (0..count).filter(|&lane| !led[lane]) {
+            let (from_left, from_right) = (count - 1 - lane, lane);
+            let turn = if from_left <= from_right {
+                left.or(right)
+            } else {
+                right.or(left)
+            };
+            let Some((other, angle)) = turn else { continue };
+            let leaving = &mouths[other].leaving;
+            let last = leaving.len() - 1;
+            let to = if angle > 0.0 {
+                last.saturating_sub(from_left)
+            } else {
+                from_right.min(last)
+            };
+            out.push((
+                LaneRef::new(from.road.clone(), from.entering[lane]),
+                LaneRef::new(mouths[other].road.clone(), leaving[to]),
+            ));
         }
     }
     out

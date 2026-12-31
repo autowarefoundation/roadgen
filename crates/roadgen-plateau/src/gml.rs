@@ -50,6 +50,8 @@ pub struct Road {
     pub function: Option<String>,
     /// `uro:numberOfLanes`, both ways together.
     pub lanes: Option<u32>,
+    /// Whether it is on a bridge or a viaduct, by `uro:sectionType`.
+    pub aloft: bool,
     pub surfaces: Vec<Surface>,
 }
 
@@ -415,6 +417,12 @@ pub fn read(xml: &str, path: &str, wanted: &Wanted<'_>) -> Result<Document, Impo
                     "name" if parent == "Road" && !value.is_empty() => {
                         if let Some(road) = &mut road {
                             road.name = Some(value.to_owned());
+                        }
+                    }
+                    // 高架橋, 橋梁 and 橋・高架 of the published code list.
+                    "sectionType" => {
+                        if let Some(road) = &mut road {
+                            road.aloft |= matches!(value, "2" | "3" | "7");
                         }
                     }
                     "numberOfLanes" => {

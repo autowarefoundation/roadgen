@@ -300,6 +300,38 @@ fn carriageway_and_footway_are_told_apart_where_the_model_does() {
 }
 
 #[test]
+fn a_road_over_another_does_not_meet_it() {
+    let street = |id: &str, points: &[[f64; 3]]| {
+        member(&format!(
+            "<tran:Road gml:id=\"{id}\"><tran:trafficArea><tran:TrafficArea>\
+             <tran:function>1000</tran:function><tran:lod3MultiSurface><gml:MultiSurface>{}\
+             </gml:MultiSurface></tran:lod3MultiSurface></tran:TrafficArea></tran:trafficArea>\
+             </tran:Road>",
+            polygon(&format!("{id}_p"), points)
+        ))
+    };
+    let under = rectangle([-90.0, 90.0], [-4.0, 4.0], -2.0);
+    let read = |over: f64| {
+        let over = rectangle([-4.0, 4.0], [-90.0, 90.0], over);
+        let text = city(&(street("under", &under) + &street("over", &over)));
+        valid(from_strings(&[&text], &around(300.0)).unwrap())
+    };
+    let apart = read(5.0);
+    assert_eq!((through(&apart), apart.junctions.len()), (2, 0));
+    let heights: Vec<f64> = apart.roads.iter().map(|road| line(road)[0].z).collect();
+    assert!(
+        heights.iter().any(|z| (z + 2.0).abs() < 0.05),
+        "{heights:?}"
+    );
+    assert!(
+        heights.iter().any(|z| (z - 5.0).abs() < 0.05),
+        "{heights:?}"
+    );
+    let level = read(-2.0);
+    assert_eq!((through(&level), level.junctions.len()), (4, 1));
+}
+
+#[test]
 fn a_road_with_no_height_lies_on_the_land() {
     let land = city(&land());
     let map = valid(from_strings(&[&crossing(), &land], &around(300.0)).unwrap());

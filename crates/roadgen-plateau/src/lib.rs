@@ -16,7 +16,8 @@
 //! nothing of lanes' directions or of how they join. So this is a generator from a
 //! coarser description:
 //!
-//! 1. the surfaces are laid on a grid and their skeleton is taken ([`surface`]);
+//! 1. the surfaces are told apart by height where one road passes over another
+//!    ([`levels`]), laid on grids, and their skeletons are taken ([`surface`]);
 //! 2. the skeleton becomes a graph, and that roads and junctions ([`graph`]);
 //! 3. each road is given lanes by its width, and each junction its movements, and the
 //!    core's own builder draws the lanes and the turns ([`network`]).
@@ -27,6 +28,7 @@ mod error;
 mod frame;
 mod gml;
 mod graph;
+mod levels;
 mod models;
 mod network;
 mod surface;
@@ -367,7 +369,7 @@ fn assemble(mut held: gml::Document, options: &ReadOptions) -> Result<Imported, 
         &frame,
         circle,
         options.resolution,
-        land.as_ref().map(|tin| tin.locator()),
+        locator.as_ref(),
         metadata,
         &mut notes,
         &mut trace,

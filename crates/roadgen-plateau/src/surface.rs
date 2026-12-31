@@ -80,9 +80,26 @@ impl Grid {
         (index as isize + dy * self.columns as isize + dx) as usize
     }
 
-    /// Sets every cell whose middle is inside the rings, taken even-odd so that a
-    /// hole is a hole whichever way round it is written.
+    /// A grid of the same shape with nothing on it.
+    pub fn empty(&self) -> Grid {
+        Grid {
+            cells: vec![0; self.cells.len()],
+            ..*self
+        }
+    }
+
+    /// Sets every cell whose middle is inside the rings.
     pub fn fill(&mut self, rings: &[Ring], value: u32) {
+        let mut runs = Vec::new();
+        self.inside(rings, |run| runs.push(run));
+        for run in runs {
+            self.cells[run].fill(value);
+        }
+    }
+
+    /// Each run of cells along a row whose middles are inside the rings, taken even-odd
+    /// so that a hole is a hole whichever way round it is written.
+    pub fn inside(&self, rings: &[Ring], mut each: impl FnMut(std::ops::RangeInclusive<usize>)) {
         let mut low = f64::INFINITY;
         let mut high = f64::NEG_INFINITY;
         for at in rings.iter().flatten() {
@@ -116,18 +133,18 @@ impl Grid {
                 if to < from as f64 {
                     continue;
                 }
-                self.cells[row * self.columns + from..=row * self.columns + to as usize]
-                    .fill(value);
+                each(row * self.columns + from..=row * self.columns + to as usize);
             }
         }
     }
 
     /// Closes the cracks a cell or two wide between surfaces that were meant to meet:
-    /// a cell is taken by what lies on both sides of it.
-    pub fn close_cracks(&mut self) {
+    /// a cell is taken by what lies on both sides of it. A cell of `kept` is meant to be
+    /// there, and is left.
+    pub fn close_cracks(&mut self, kept: &Grid) {
         let mut taken = Vec::new();
         for index in 0..self.cells.len() {
-            if self.cells[index] != 0 || !self.inner(index) {
+            if self.cells[index] != 0 || kept.cells[index] != 0 || !self.inner(index) {
                 continue;
             }
             for way in 0..4 {

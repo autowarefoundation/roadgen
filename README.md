@@ -3056,6 +3056,8 @@ m.export_lanelet2("odaiba/map.osm")
 
 In Rust, `roadgen_plateau::read`. Only the files of the folder the area is in are
 opened, going by the mesh code each is named after.
+[`examples/plateau_odaiba.py`](examples/plateau_odaiba.py) fetches the files of a place
+from PLATEAU's catalogue and does all of this.
 
 | PLATEAU | the map |
 | --- | --- |
@@ -3076,8 +3078,11 @@ lane right, and every lane goes on. **Treat the lanes as a plausible reading of 
 ground and not as a survey**: `read_warnings()` counts how many were decided so, and
 real lane counts, one-way streets and banned turns have to come from elsewhere.
 
-A road over another is told from it by neither LOD1 nor the grid, so where a viaduct
-crosses a street the two are read as meeting. Openings, tunnels, bridges, street
+LOD3 has the heights of the road, so a viaduct and the street under it are told apart,
+and are joined only where a ramp brings them together; so is a bridge without heights
+that `uro:sectionType` says is one. In a model with neither, two roads that cross are
+read as meeting. The survey is made from the air, and a road that stops at a bridge and
+goes on beyond it is joined up underneath. Openings, tunnels, bridges, street
 furniture and vegetation are not read.
 
 PLATEAU's data is published under its own terms, which ask to be credited; what is
