@@ -671,7 +671,9 @@ into its pedestrian navigation; a crossing it cannot read is one nobody crosses 
 A light that stands where its road's `(s, t)` do not reach — on the far side of the
 junction, usually — is written with its place on the map as a `<positionInertial>`
 as well, and one that stops lanes of several roads is on the first of them, with a
-`<signalReference>` on each of the others.
+`<signalReference>` on each of the others. One that its road does reach has the `s` of
+its stop line, and where it stands itself in a `<userData code="standsAt">`, which
+RoadGen reads back.
 
 A signal's `type` is a code from a *country's* catalogue rather than a name of its own,
 so a traffic sign passes the caller's code straight through (the CARLA package is the

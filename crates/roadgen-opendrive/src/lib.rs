@@ -188,6 +188,7 @@ mod materials;
 pub mod options;
 pub mod read;
 pub mod road_coordinates;
+mod standing;
 
 pub use bulbs::BULB_CODE;
 pub use controllers::{signal_groups, SignalGroup};
@@ -195,6 +196,7 @@ pub use crg::{CrgDocument, CrgOptions, CrgPurpose};
 pub use error::{ExportError, ImportError};
 pub use options::{Options, SignalCatalogue, SignalPlacement};
 pub use read::{from_xml, from_xml_with, read, read_with, Imported, ReadOptions};
+pub use standing::STANDS_CODE;
 
 /// The format name of the traces this crate writes and reads.
 pub const TRACE_FORMAT: &str = "opendrive";
@@ -1657,21 +1659,24 @@ impl<'a> Exporter<'a> {
         Some((from.lerp(to, 0.5), from.distance_to(to)))
     }
 
-    /// Where a signal stands and which way it faces, when that is not a place its
-    /// road's own coordinates can say.
+    /// Where a signal stands and which way it faces, when that is further than `by`
+    /// metres from the place its road's own coordinates, as they are `written`, say.
     fn out_of_reach(
         &self,
         object: &MapObject,
         road: &Road,
         centre: Point3,
+        written: road_coordinates::RoadPosition,
+        by: f64,
     ) -> Result<Option<SignalPlacement>, ExportError> {
-        let Some(at) = road_coordinates::locate(self.map, road, centre) else {
-            return Ok(None);
-        };
         let frame = road
-            .frame_at(at.s, self.map.metadata.sampling)
+            .frame_at(written.s, self.map.metadata.sampling)
             .map_err(ExportError::Geometry)?;
-        if frame.to_global([0.0, at.t, at.height]).distance_to(centre) <= SIGNAL_OUT_OF_REACH {
+        if frame
+            .to_global([0.0, written.t, written.height])
+            .distance_to(centre)
+            <= by
+        {
             return Ok(None);
         }
         // It faces the traffic it governs: square to its own bar where it has one.
@@ -1784,13 +1789,16 @@ impl<'a> Exporter<'a> {
             // stands is the caller's to say, and the caller's word puts the post
             // where the `t` and the `zOffset` say and the `s` where the bar is.
             let told = self.options.signals.get(&object.id);
-            let found = match told {
-                Some(_) => None,
-                None => self.out_of_reach(object, road, centre)?,
-            };
-            let placement = told.or(found.as_ref());
             // Left to itself, a light applies where the CARLA package has it
             // apply (`Map::light_stop_line`), and stands where it is.
+            let found = match told {
+                Some(_) => None,
+                None => match road_coordinates::locate(self.map, road, centre) {
+                    Some(at) => self.out_of_reach(object, road, centre, at, SIGNAL_OUT_OF_REACH)?,
+                    None => None,
+                },
+            };
+            let placement = told.or(found.as_ref());
             let applies_at = placement
                 .and_then(|placement| placement.applies_at)
                 .or_else(|| match told {
@@ -1803,6 +1811,16 @@ impl<'a> Exporter<'a> {
             };
             let stands_at = placement.map_or(centre, |placement| placement.position);
             let stands = road_coordinates::locate(self.map, road, stands_at).unwrap_or(applies);
+            // What is written has it at the line it applies at. Where it stands is
+            // then for those who know to look for it.
+            let written = road_coordinates::RoadPosition {
+                s: applies.s,
+                ..stands
+            };
+            let stands_apart = match placement {
+                None if width > 0.0 => self.out_of_reach(object, road, centre, written, 0.01)?,
+                _ => None,
+            };
             let mut country = None;
             let mut value = None;
             let mut unit = None;
@@ -1872,7 +1890,12 @@ impl<'a> Exporter<'a> {
                     user_data: object
                         .kind
                         .light_head()
-                        .map_or_else(Vec::new, |head| bulbs::to_user_data(&head.bulbs)),
+                        .map_or_else(Vec::new, |head| bulbs::to_user_data(&head.bulbs))
+                        .into_iter()
+                        .chain(stands_apart.map(|at| {
+                            standing::to_user_data(at.position, at.heading.unwrap_or(0.0))
+                        }))
+                        .collect(),
                     ..AdditionalData::default()
                 },
             });
@@ -1952,28 +1975,36 @@ impl<'a> Exporter<'a> {
                         right.end_point(),
                         right.start_point(),
                     ];
-                    let positions: Vec<road_coordinates::RoadPosition> = ring
-                        .iter()
-                        .filter_map(|point| road_coordinates::locate(self.map, road, *point))
-                        .collect();
                     let Some(centre) =
                         road_coordinates::locate(self.map, road, ring[0].lerp(ring[2], 0.5))
                     else {
                         continue;
                     };
-                    if positions.len() != 4 {
+                    let config = self.map.metadata.sampling;
+                    let Ok(frame) = road
+                        .reference_line
+                        .sample_at(centre.s, config)
+                        .and_then(|sample| sample.frame())
+                    else {
                         continue;
-                    }
-                    // A quarter turn puts `u` along `t`, and `v` back along `s`.
-                    let mut corners: Vec<Corner> = positions
+                    };
+                    // Straight from the pivot, as the reader has them, and not by each
+                    // corner's own station: the road may bend under the crossing, or
+                    // end before the far edge of one at a junction's mouth. The quarter
+                    // turn puts `u` to the left of the road, and `v` back along it.
+                    let corners_at = ring.map(|point| {
+                        let [along, left, up] = frame.to_local(point);
+                        [left - centre.t, -along, up - centre.height]
+                    });
+                    let mut corners: Vec<Corner> = corners_at
                         .iter()
-                        .map(|position| {
+                        .map(|[u, v, z]| {
                             Corner::Local(CornerLocal {
                                 height: Length::new::<meter>(0.0),
                                 id: None,
-                                u: Length::new::<meter>(position.t - centre.t),
-                                v: Length::new::<meter>(centre.s - position.s),
-                                z: Length::new::<meter>(position.height - centre.height),
+                                u: Length::new::<meter>(*u),
+                                v: Length::new::<meter>(*v),
+                                z: Length::new::<meter>(*z),
                             })
                         })
                         .collect();
@@ -1981,8 +2012,8 @@ impl<'a> Exporter<'a> {
                     let Ok(choice) = Vec1::try_from_vec(corners) else {
                         continue;
                     };
-                    let extent = |pick: fn(&road_coordinates::RoadPosition) -> f64| {
-                        let values = positions.iter().map(pick);
+                    let extent = |axis: usize| {
+                        let values = corners_at.iter().map(|corner| corner[axis]);
                         values.clone().fold(f64::NEG_INFINITY, f64::max)
                             - values.fold(f64::INFINITY, f64::min)
                     };
@@ -1993,7 +2024,7 @@ impl<'a> Exporter<'a> {
                         id: self.object_id(&object.id)?.to_owned(),
                         // Length across the road, width along it: the crosswalk's own
                         // axes, which is how RoadRunner and CARLA spell them.
-                        length: Some(Length::new::<meter>(extent(|p| p.t))),
+                        length: Some(Length::new::<meter>(extent(0))),
                         name: Some(object.id.to_string()),
                         orientation: Some(Orientation::Plus),
                         perp_to_road: None,
@@ -2005,7 +2036,7 @@ impl<'a> Exporter<'a> {
                         t: Length::new::<meter>(centre.t),
                         r#type: Some(ObjectType::Crosswalk),
                         valid_length: None,
-                        width: Some(Length::new::<meter>(extent(|p| p.s))),
+                        width: Some(Length::new::<meter>(extent(1))),
                         z_offset: Length::new::<meter>(centre.height),
                         repeat: Vec::new(),
                         outline: Some(Outline {

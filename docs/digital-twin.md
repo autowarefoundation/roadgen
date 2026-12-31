@@ -36,6 +36,7 @@ two, and what an agent needs to go round the loop of *look, change, look again*.
 | `roadgen.blender` | that scene in Blender, and rendered | the `bpy` package, or a `blender` |
 | `roadgen.evaluate`, `roadgen.fitting` | numbers from observations, and back | numpy |
 | `roadgen.mending` | lights, stop lines and crossings put where a log saw them | numpy |
+| `roadgen.sighting` | where on the map things are that were found in pictures | numpy |
 | `roadgen.observations`, `roadgen.evaluation` | what a log saw, and a map against all of it | numpy, Pillow for files |
 | `roadgen.appearance` | photographs, laid on the scene | numpy, Pillow |
 | `roadgen.project` | all of it as a folder | nothing |
@@ -737,6 +738,64 @@ more this many are within 0.6 m of where they were, and how many there are too m
 
 The lights and stop lines that are where they were are all for the lanes they were for. No
 real log has been tried.
+
+### From boxes in pictures
+
+A detector says where in a picture a light is, and not how far off. `roadgen.sighting` has
+the place from the boxes of many pictures, and what is painted from the road of the map:
+
+```python
+from roadgen.sighting import lights, on_the_road
+
+[camera] = front.along([(t, seen.ego(t))], mount=camera_on_the_vehicle)
+for light in lights([(camera, (left, top, right, bottom), confidence), ...]):
+    ...                                   # position, size, error, boxes: the indices of its own
+[points] = on_the_road(Surface(project.map.meshes(classes=("road",))), [(camera, pixels)])
+```
+
+Which boxes are of one light is worked out from whether their ways meet, one of each picture.
+A light that is known no better than to half a metre, for the vehicle did not come near or
+came straight at it, is not told.
+
+### Round and round, from rosbags
+
+```python
+from roadgen.mending import improve
+
+for step in improve(project, seen, held_out):
+    step["kind"], step["kept"], step["why"], step["before"], step["after"]
+```
+
+`improve` mends one kind of thing at a time by what some drives saw, holds the map against
+what others did, and commits it or takes it back. It is kept if the held out observations of
+that kind are nearer to the map than they were, in metres, and nothing that can be said of
+the map by itself is worse; `worse` has the problems that are new. What every drive has wrong
+in the same way, a camera that is mounted otherwise than is said or a road at the wrong
+height, the held out ones have wrong too, and they do not show it.
+
+`python examples/rosbag_loop.py out/` does it from rosbag2 files that it makes up, with
+Autoware's topics for the pose, `/tf_static` and the cameras; `--map project/ BAG BAG ...` is
+for your own. RoadGen itself reads no bag: the example does, with the `rosbags` package, and
+is there to be changed. The boxes have to be of a detector that looks at whole pictures, which
+Autoware's does with `high_accuracy_detection_type:=whole_image_detection`. Otherwise it looks
+where its map has lights, and cannot find one that the map has not. No topic of Autoware's is
+known here that has stop lines or crossings.
+
+Tried on two places as PLATEAU has them, a third of the things taken away and a third moved by
+1 to 3 m, with three made-up bags, one of them held out: every lane near them driven once in each, the
+pose off by 0.1 m, the boxes by a pixel and what is on the road by two, 3 in 10 missed. Four
+times each, how many are within 0.6 m of where they were:
+
+| | before | after | too many |
+| --- | --- | --- | --- |
+| Lights | 15 of 56 | 52 of 56 | 2 |
+| Stop lines | 25 of 88 | 88 of 88 | 0 |
+| Crossings, where the map has the terrain | 8 of 32 | 20 of 32 | 0 |
+| Crossings, where it has not | 7 of 20 | 10 of 20 | 12 |
+
+All 24 edits were kept, the last row's too: with no terrain the roads there are a metre above
+the crossings, and every drive has them wrong alike. Nothing was in the way of anything, which
+on a road it is. No real bag has been tried.
 
 ### All of it at once
 
