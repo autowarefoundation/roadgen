@@ -1108,6 +1108,30 @@ def read_lanelet2(
     lights, stop signs, stop lines and right of way come with the lanes, crosswalks do
     not yet; `Map.read_warnings()` says what was left out or moved."""
 
+def read_plateau(
+    paths: Union[str, Sequence[str]],
+    area: Optional[tuple[float, float, float]] = None,
+    sampling: float = 2.0,
+    resolution: float = 0.5,
+    origin: Optional[Point] = None,
+    projection: str = "utm",
+    roads: bool = True,
+    buildings: bool = True,
+    terrain: bool = True,
+    models: Optional[str] = None,
+) -> Map:
+    """Project PLATEAU CityGML, read as a map that exports like any other and cannot
+    be added to. `paths` is a file or a folder, or several; of a folder only the files
+    `area`, `(latitude, longitude, radius in metres)`, is in are opened.
+
+    Buildings and land are copied. The model says which ground is road and nothing of
+    lanes, so the roads, their lanes and the turns are worked out from its shape, laid
+    on cells of `resolution` metres; `Map.read_warnings()` says what was decided.
+
+    With `models`, a folder, each building's LOD2 faces and the pictures on them are
+    written there as a glTF file that is drawn in place of the map's own block, and the
+    folder becomes the map's `asset_root`."""
+
 def read_proto(path: str) -> Map:
     """The IR document at `path`, as written by `Map.export_proto` or by any other
     program to the same schema, read as a map that exports like any other and

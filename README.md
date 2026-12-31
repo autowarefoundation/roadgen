@@ -11,7 +11,9 @@ This is a generator, not a converter. You describe roads, lanes, junctions and t
 movements between them, and the library builds the geometry and writes the files.
 The one file it reads is its own kind: an **OpenDRIVE** document can be
 [read back](#reading-opendrive-back) into the same model, whether roadgen wrote it or
-someone else did, and written out again in every other format. And the model itself
+someone else did, and written out again in every other format. There are first readers
+of [Lanelet2](#reading-lanelet2) and of [Project PLATEAU](#reading-project-plateau)
+city models too, the second of which works the lanes out from the ground. And the model itself
 can be written and read as **Protocol Buffers**, losing nothing, to a
 [schema](#the-ir-as-protocol-buffers) any other program can compile and read.
 
@@ -119,11 +121,13 @@ what it generates reaches every format and not only CARLA's.
 The two arrows at the bottom go the other way. `roadgen-viewer` reads the **written
 files** — never the IR — so a picture it draws is a picture of what a consumer would
 receive. It is what the [demo page](#the-demo-page) shows. And
-`roadgen-opendrive::read` is the one route from a file *into* the IR: OpenDRIVE is
+`roadgen-opendrive::read` is the plainest route from a file *into* the IR: OpenDRIVE is
 the format the IR was shaped against, so a document comes back as roads, lanes,
 movements, furniture and rules rather than as a picture — see
-[Reading OpenDRIVE back](#reading-opendrive-back). No other format is read, and
-[`docs/import-feasibility.md`](docs/import-feasibility.md) says why. The IR's own
+[Reading OpenDRIVE back](#reading-opendrive-back). Lanelet2 and PLATEAU's CityGML
+have readers that must work the roads out, and
+[`docs/import-feasibility.md`](docs/import-feasibility.md) says why no other format
+has one. The IR's own
 document is not a format in that sense: `roadgen-proto` writes the IR field for field
 and reads it back as the map it was, so it lowers nothing and approximates nothing —
 see [The IR as Protocol Buffers](#the-ir-as-protocol-buffers).
@@ -316,6 +320,7 @@ carry identifiers, not state: there is one model of the map and it is in Rust.
 | `road_ids()`, `lane_ids()`, `connections()`, `successors(lane)`, `lane_centerline(lane)` | inspect the built map |
 | `render_opendrive(path)` / `render_sumo(directory)` / `render_carla(path)` / `render_clipgt(directory)` / `render_gpudrive(path)` | read a written export back and draw it, as an SVG document |
 | `read_opendrive(path, sampling=, origin=, projection=)` | read an OpenDRIVE file as a `Map` — one that exports like any other and cannot be added to |
+| `read_plateau(paths, area=, models=, ...)` | read Project PLATEAU CityGML as a `Map`: its buildings and land, and roads worked out from the ground that is road |
 | `read_lanelet2(path, sampling=, handedness=)` | read an Autoware Lanelet2 file as a `Map`: its lanes, how they join, and their lights, stop lines and right of way |
 | `read_warnings()` | what the file a map was read from said that the map could not keep |
 | `building_presets()` / `building_rules(name=None)` | the built-in rule sets, and one of them as text to edit |
@@ -3031,6 +3036,53 @@ did; the `.trace.json` written beside the OpenDRIVE leads on to the road and the
 - The metres are UTM metres about the middle of the map, and the side it drives on is
   read off its two-way roads unless `handedness` says.
 
+## Reading Project PLATEAU
+
+[Project PLATEAU](https://www.mlit.go.jp/plateau/) is the 3D city model of Japan its
+Ministry of Land, Infrastructure, Transport and Tourism publishes, a folder of CityGML
+per municipality. Unpack one and name a place in it:
+
+```python
+m = roadgen.read_plateau(
+    "13100_tokyo23-ku_citygml/udx",
+    area=(35.6274, 139.7787, 400.0),    # latitude, longitude, radius in metres
+    models="odaiba",                    # where the textured buildings go
+)
+for note in m.read_warnings():
+    print(note)
+m.export_opendrive("odaiba/map.xodr")
+m.export_lanelet2("odaiba/map.osm")
+```
+
+In Rust, `roadgen_plateau::read`. Only the files of the folder the area is in are
+opened, going by the mesh code each is named after.
+
+| PLATEAU | the map |
+| --- | --- |
+| `bldg:Building`, LOD0 and LOD1 | a building: its outline, height, storeys and use |
+| its LOD2 roof surfaces | the block's roof, where they make a lean-to, a gable, a hip or a pyramid; any other is flat |
+| its LOD2 faces and `app:ParameterizedTexture` | with `models`, a glTF file with the pictures on it, drawn in place of the block |
+| `dem:ReliefFeature` | the land, one surface of triangles |
+| `tran:Road` | roads, lanes and junctions, **worked out** |
+
+The buildings and the land are copied. The roads cannot be, for the model has none in
+the sense a map has: LOD1 says which ground is road and no more, and LOD2 and LOD3 tell
+carriageway, footway and island apart. Nothing says where a lane is, which way it runs
+or where it leads. So the ground is laid on a grid of `resolution` metres, its middle
+lines are taken, and they are cut into roads where they meet. A road has as many lanes
+as `uro:numberOfLanes` says or its width has room for; half of a road with a median is
+one way, and any other is two-way; at a junction the left lane turns left, the right
+lane right, and every lane goes on. **Treat the lanes as a plausible reading of the
+ground and not as a survey**: `read_warnings()` counts how many were decided so, and
+real lane counts, one-way streets and banned turns have to come from elsewhere.
+
+A road over another is told from it by neither LOD1 nor the grid, so where a viaduct
+crosses a street the two are read as meeting. Openings, tunnels, bridges, street
+furniture and vegetation are not read.
+
+PLATEAU's data is published under its own terms, which ask to be credited; what is
+made from it has to carry that credit on.
+
 ## Reading OpenDRIVE back
 
 ```python
@@ -3312,6 +3364,7 @@ roadgen/
 │   │                        Waymo's schema (`proto/`) and the TFRecord framing
 │   ├── roadgen-commonroad/  lowering onto a CommonRoad scenario's XML, and onto
 │   │                        a 2024 map with CommonRoad's schema (`proto/`)
+│   ├── roadgen-plateau/     reads Project PLATEAU CityGML
 │   ├── roadgen-osm/         lowering onto plain OpenStreetMap XML
 │   ├── roadgen-sumo/        lowering onto SUMO's plain-XML network
 │   ├── roadgen-proto/       the IR as Protocol Buffers: the schema (`proto/`),

@@ -4,7 +4,9 @@
 ones are worth it. The OpenDRIVE reader it recommends has since been built —
 `roadgen_opendrive::read`, `roadgen.read_opendrive` — along the lines of the last
 section, and so has a first Lanelet2 reader, of lanes and their rules
-(`roadgen_lanelet2::read`, `roadgen.read_lanelet2`); the rest is as it was.*
+(`roadgen_lanelet2::read`, `roadgen.read_lanelet2`). A reader of a format roadgen does
+not write, Project PLATEAU's CityGML, came later (`roadgen_plateau::read`,
+`roadgen.read_plateau`); the rest is as it was.*
 
 The README says it in the second paragraph: roadgen is a generator, not a converter,
 and nothing parses an existing map. That is a design stance and not an accident, so

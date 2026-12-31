@@ -13,6 +13,7 @@ members = [
     "crates/roadgen-womd",
     "crates/roadgen-commonroad",
     "crates/roadgen-osm",
+    "crates/roadgen-plateau",
     "crates/roadgen-proto",
     "crates/roadgen-sumo",
     "crates/roadgen-trace",
@@ -42,6 +43,7 @@ roadgen-gpudrive = { path = "crates/roadgen-gpudrive" }
 roadgen-womd = { path = "crates/roadgen-womd" }
 roadgen-commonroad = { path = "crates/roadgen-commonroad" }
 roadgen-osm = { path = "crates/roadgen-osm" }
+roadgen-plateau = { path = "crates/roadgen-plateau" }
 roadgen-proto = { path = "crates/roadgen-proto" }
 roadgen-sumo = { path = "crates/roadgen-sumo" }
 roadgen-trace = { path = "crates/roadgen-trace" }

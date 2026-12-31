@@ -1,0 +1,375 @@
+//! Small cities written as PLATEAU writes them, and what they are read as.
+
+use roadgen_core::buildings::RoofShape;
+use roadgen_core::geometry::{Point3, SamplingConfig};
+use roadgen_core::map::{Map, Road};
+use roadgen_core::semantics::LaneType;
+use roadgen_core::validation::ValidatedMap;
+use roadgen_plateau::{from_strings, read, Area, ImportError, Imported, ReadOptions};
+
+const LATITUDE: f64 = 35.6274;
+const LONGITUDE: f64 = 139.7787;
+
+/// A `gml:posList` of points given in metres east and north of the station.
+fn positions(points: &[[f64; 3]]) -> String {
+    points
+        .iter()
+        .chain(&points[..1])
+        .map(|[x, y, z]| {
+            format!(
+                "{:.10} {:.10} {z}",
+                LATITUDE + y / 110_948.0,
+                LONGITUDE + x / (111_412.0 * LATITUDE.to_radians().cos()),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn polygon(id: &str, points: &[[f64; 3]]) -> String {
+    format!(
+        "<gml:surfaceMember><gml:Polygon gml:id=\"{id}\"><gml:exterior>\
+         <gml:LinearRing gml:id=\"{id}_ring\"><gml:posList>{}</gml:posList></gml:LinearRing>\
+         </gml:exterior></gml:Polygon></gml:surfaceMember>",
+        positions(points)
+    )
+}
+
+fn rectangle(x: [f64; 2], y: [f64; 2], z: f64) -> Vec<[f64; 3]> {
+    vec![
+        [x[0], y[0], z],
+        [x[1], y[0], z],
+        [x[1], y[1], z],
+        [x[0], y[1], z],
+    ]
+}
+
+fn city(members: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<core:CityModel \
+         xmlns:core=\"http://www.opengis.net/citygml/2.0\" \
+         xmlns:gml=\"http://www.opengis.net/gml\" \
+         xmlns:app=\"http://www.opengis.net/citygml/appearance/2.0\" \
+         xmlns:bldg=\"http://www.opengis.net/citygml/building/2.0\" \
+         xmlns:dem=\"http://www.opengis.net/citygml/relief/2.0\" \
+         xmlns:tran=\"http://www.opengis.net/citygml/transportation/2.0\">{members}\
+         </core:CityModel>"
+    )
+}
+
+fn member(object: &str) -> String {
+    format!("<core:cityObjectMember>{object}</core:cityObjectMember>")
+}
+
+fn road(id: &str, points: &[[f64; 3]]) -> String {
+    member(&format!(
+        "<tran:Road gml:id=\"{id}\"><tran:lod1MultiSurface><gml:MultiSurface>{}\
+         </gml:MultiSurface></tran:lod1MultiSurface></tran:Road>",
+        polygon(&format!("{id}_p"), points)
+    ))
+}
+
+fn crossing() -> String {
+    city(
+        &[
+            road("west", &rectangle([-100.0, -4.0], [-4.0, 4.0], 0.0)),
+            road("middle", &rectangle([-4.0, 4.0], [-4.0, 4.0], 0.0)),
+            road("east", &rectangle([4.0, 100.0], [-4.0, 4.0], 0.0)),
+            road("north", &rectangle([-4.0, 4.0], [4.0, 90.0], 0.0)),
+            road("south", &rectangle([-4.0, 4.0], [-90.0, -4.0], 0.0)),
+        ]
+        .concat(),
+    )
+}
+
+/// A gabled house ten metres by eight, eaves at 6 and ridge, along x, at 9.
+fn house() -> String {
+    let faces = [
+        (
+            "RoofSurface",
+            "roof_s",
+            vec![
+                [20., 20., 6.],
+                [30., 20., 6.],
+                [30., 24., 9.],
+                [20., 24., 9.],
+            ],
+        ),
+        (
+            "RoofSurface",
+            "roof_n",
+            vec![
+                [30., 28., 6.],
+                [20., 28., 6.],
+                [20., 24., 9.],
+                [30., 24., 9.],
+            ],
+        ),
+        (
+            "WallSurface",
+            "wall_s",
+            vec![
+                [20., 20., 1.],
+                [30., 20., 1.],
+                [30., 20., 6.],
+                [20., 20., 6.],
+            ],
+        ),
+        (
+            "GroundSurface",
+            "ground",
+            vec![
+                [20., 20., 1.],
+                [20., 28., 1.],
+                [30., 28., 1.],
+                [30., 20., 1.],
+            ],
+        ),
+    ];
+    let bounded: String = faces
+        .iter()
+        .map(|(kind, id, points)| {
+            format!(
+                "<bldg:boundedBy><bldg:{kind}><bldg:lod2MultiSurface><gml:MultiSurface>{}\
+                 </gml:MultiSurface></bldg:lod2MultiSurface></bldg:{kind}></bldg:boundedBy>",
+                polygon(id, points)
+            )
+        })
+        .collect();
+    let block: String = [
+        rectangle([20., 30.], [20., 28.], 1.0)
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>(),
+        rectangle([20., 30.], [20., 28.], 9.0),
+        vec![
+            [20., 20., 1.],
+            [30., 20., 1.],
+            [30., 20., 9.],
+            [20., 20., 9.],
+        ],
+    ]
+    .iter()
+    .enumerate()
+    .map(|(index, points)| polygon(&format!("block_{index}"), points))
+    .collect();
+    city(&format!(
+        "{}<app:appearanceMember><app:Appearance><app:surfaceDataMember>\
+         <app:ParameterizedTexture><app:imageURI>house_appearance/roof.png</app:imageURI>\
+         <app:mimeType>image/png</app:mimeType><app:target uri=\"#roof_s\"><app:TexCoordList>\
+         <app:textureCoordinates ring=\"#roof_s_ring\">0 0 1 0 1 0.75 0 0.75 0 0\
+         </app:textureCoordinates></app:TexCoordList></app:target></app:ParameterizedTexture>\
+         </app:surfaceDataMember></app:Appearance></app:appearanceMember>",
+        member(&format!(
+            "<bldg:Building gml:id=\"house\"><bldg:usage>411</bldg:usage>\
+             <bldg:measuredHeight uom=\"m\">8</bldg:measuredHeight>\
+             <bldg:lod1Solid><gml:Solid><gml:exterior><gml:CompositeSurface>{block}\
+             </gml:CompositeSurface></gml:exterior></gml:Solid></bldg:lod1Solid>{bounded}\
+             </bldg:Building>"
+        ))
+    ))
+}
+
+/// Land that climbs one in twenty to the east.
+fn land() -> String {
+    let at = |x: f64, y: f64| [x, y, 10.0 + x / 20.0];
+    let triangle = |points: [[f64; 3]; 3]| {
+        format!(
+            "<gml:Triangle><gml:exterior><gml:LinearRing><gml:posList>{}</gml:posList>\
+             </gml:LinearRing></gml:exterior></gml:Triangle>",
+            positions(&points)
+        )
+    };
+    let (far, near) = (200.0, -200.0);
+    member(&format!(
+        "<dem:ReliefFeature gml:id=\"land\"><dem:reliefComponent><dem:TINRelief><dem:tin>\
+         <gml:TriangulatedSurface><gml:trianglePatches>{}{}</gml:trianglePatches>\
+         </gml:TriangulatedSurface></dem:tin></dem:TINRelief></dem:reliefComponent>\
+         </dem:ReliefFeature>",
+        triangle([at(near, near), at(far, near), at(far, far)]),
+        triangle([at(near, near), at(far, far), at(near, far)]),
+    ))
+}
+
+fn around(radius: f64) -> ReadOptions {
+    ReadOptions {
+        area: Some(Area {
+            latitude: LATITUDE,
+            longitude: LONGITUDE,
+            radius,
+        }),
+        ..ReadOptions::default()
+    }
+}
+
+fn valid(imported: Imported) -> ValidatedMap {
+    imported.map.validate().expect("the map is valid")
+}
+
+fn line(road: &Road) -> Vec<Point3> {
+    let line = road.reference_line.to_polyline(SamplingConfig::default());
+    line.expect("a reference line").points().to_vec()
+}
+
+fn through(map: &Map) -> usize {
+    map.roads.iter().filter(|road| !road.is_connector()).count()
+}
+
+#[test]
+fn a_crossing_of_outlines_is_four_roads_at_one_junction() {
+    let imported = from_strings(&[&crossing()], &around(300.0)).unwrap();
+    assert!(imported
+        .approximations
+        .iter()
+        .any(|note| note.contains("LOD1")));
+    let map = valid(imported);
+    assert_eq!(through(&map), 4);
+    assert_eq!(map.junctions.len(), 1);
+    // Two lanes a road, and each lane that arrives leaves by the other three.
+    assert_eq!(
+        map.connections.len(),
+        24,
+        "twelve movements, in at one end and out"
+    );
+    roadgen_opendrive::to_xml(&map).unwrap();
+    roadgen_lanelet2::to_osm_xml(&map).unwrap();
+}
+
+#[test]
+fn only_the_area_is_read() {
+    let map = valid(from_strings(&[&crossing()], &around(50.0)).unwrap());
+    let far = map
+        .roads
+        .iter()
+        .flat_map(line)
+        .map(|at| at.x.hypot(at.y))
+        .fold(0.0, f64::max);
+    assert!((35.0..=51.0).contains(&far), "{far}");
+}
+
+#[test]
+fn carriageway_and_footway_are_told_apart_where_the_model_does() {
+    let area = |kind: &str, code: &str, id: &str, points: &[[f64; 3]]| {
+        format!(
+            "<tran:{kind}><tran:{0}><tran:function>{code}</tran:function>\
+             <tran:lod2MultiSurface><gml:MultiSurface>{1}</gml:MultiSurface>\
+             </tran:lod2MultiSurface></tran:{0}></tran:{kind}>",
+            if kind == "trafficArea" {
+                "TrafficArea"
+            } else {
+                "AuxiliaryTrafficArea"
+            },
+            polygon(id, points)
+        )
+    };
+    let text = city(&member(&format!(
+        "<tran:Road gml:id=\"street\">{}{}{}</tran:Road>",
+        area(
+            "trafficArea",
+            "1000",
+            "c",
+            &rectangle([-80.0, 80.0], [-3.0, 3.0], 5.0)
+        ),
+        area(
+            "trafficArea",
+            "2000",
+            "n",
+            &rectangle([-80.0, 80.0], [3.0, 6.0], 5.0)
+        ),
+        area(
+            "trafficArea",
+            "2000",
+            "s",
+            &rectangle([-80.0, 80.0], [-6.0, -3.0], 5.0)
+        ),
+    )));
+    let map = valid(from_strings(&[&text], &ReadOptions::default()).unwrap());
+    assert_eq!(through(&map), 1);
+    let kinds = |kind| {
+        map.lanes
+            .iter()
+            .filter(|lane| lane.lane_type == kind)
+            .count()
+    };
+    assert_eq!(
+        (kinds(LaneType::Driving), kinds(LaneType::Sidewalk)),
+        (2, 2)
+    );
+    let height = line(map.roads.iter().next().unwrap())[0].z;
+    assert!((height - 5.0).abs() < 0.1, "{height}");
+}
+
+#[test]
+fn a_road_with_no_height_lies_on_the_land() {
+    let land = city(&land());
+    let map = valid(from_strings(&[&crossing(), &land], &around(300.0)).unwrap());
+    assert_eq!(map.tin_surfaces.len(), 1);
+    for at in map.roads.iter().flat_map(line) {
+        assert!((at.z - 10.0 - at.x / 20.0).abs() < 0.15, "{at:?}");
+    }
+}
+
+#[test]
+fn a_building_has_its_walls_its_roof_and_its_pictures() {
+    let folder = tempfile::tempdir().unwrap();
+    let source = folder.path().join("udx/bldg");
+    std::fs::create_dir_all(source.join("house_appearance")).unwrap();
+    std::fs::write(source.join("53393652_bldg_6697_op.gml"), house()).unwrap();
+    image::RgbImage::from_pixel(4, 4, image::Rgb([200, 30, 30]))
+        .save(source.join("house_appearance/roof.png"))
+        .unwrap();
+    let out = folder.path().join("out");
+    let options = ReadOptions {
+        models: Some(out.clone()),
+        ..around(100.0)
+    };
+    let map = valid(read(&[folder.path().join("udx")], &options).unwrap());
+
+    assert_eq!(map.buildings.len(), 1);
+    let part = map.building_parts.iter().next().unwrap();
+    let solid = &part.solid;
+    let roof = solid.roof;
+    assert_eq!(roof.shape, RoofShape::Gabled);
+    assert!((roof.height - 3.0).abs() < 0.01 && (solid.wall_height - 5.0).abs() < 0.01);
+    // The ridge runs east, near enough: the grid's north is not the map's.
+    assert!(roof.direction.sin().abs() < 0.05, "{}", roof.direction);
+    assert!((solid.footprint.area() - 80.0).abs() < 1.0);
+
+    let asset = map.assets.iter().next().unwrap();
+    let file = out.join(&asset.uri);
+    let model = roadgen_carla::assets::load(&file).unwrap();
+    assert_eq!(model.images.len(), 1);
+    // Three faces of two triangles; the ground is not drawn.
+    let text: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let corners: u64 = text["accessors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .step_by(3)
+        .map(|it| it["count"].as_u64().unwrap())
+        .sum();
+    assert_eq!(corners, 18);
+
+    // Without a folder for models the block and its roof are there all the same.
+    let plain = valid(from_strings(&[&house()], &around(100.0)).unwrap());
+    assert!(plain.assets.is_empty());
+    assert!(plain.building_parts.iter().next().unwrap().solid.roof.shape == RoofShape::Gabled);
+}
+
+#[test]
+fn what_cannot_be_read_is_an_error_that_says_so() {
+    let none = from_strings(&[&city("")], &around(100.0));
+    assert!(matches!(none, Err(ImportError::Empty(_))), "{none:?}");
+    let other = from_strings(&["<osm></osm>"], &around(100.0));
+    assert!(matches!(other, Err(ImportError::Parse(_))), "{other:?}");
+    let options = ReadOptions {
+        resolution: 0.0,
+        ..around(100.0)
+    };
+    assert!(matches!(
+        from_strings(&[&crossing()], &options),
+        Err(ImportError::Invalid(_))
+    ));
+    let missing = read(&["/nowhere/to/be/found.gml"], &around(100.0));
+    assert!(matches!(missing, Err(ImportError::Io(_))), "{missing:?}");
+}

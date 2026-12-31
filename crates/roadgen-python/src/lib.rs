@@ -3940,6 +3940,75 @@ fn read_lanelet2(path: PathBuf, sampling: f64, handedness: Option<&str>) -> PyRe
     ))
 }
 
+/// One path, or several.
+#[derive(FromPyObject)]
+enum Paths {
+    One(PathBuf),
+    Many(Vec<PathBuf>),
+}
+
+/// Reads Project PLATEAU CityGML as a map: its roads, buildings and land.
+///
+/// `paths` is a file or a folder, or a list of them; of a folder, only the files that
+/// `area` is in are opened. `area` is `(latitude, longitude, radius in metres)`.
+///
+/// The model has the ground that is road and no lanes, so the lanes, the junctions and
+/// the turns are worked out from the shape of it; `Map.read_warnings()` says what was
+/// decided. With `models`, a folder, the buildings' LOD2 faces and the pictures on
+/// them are written there as glTF files, which the map draws in place of its own
+/// blocks, and the map's `asset_root` is that folder.
+#[pyfunction]
+#[pyo3(name = "read_plateau")]
+#[pyo3(signature = (
+    paths, area = None, sampling = 2.0, resolution = 0.5, origin = None,
+    projection = "utm", roads = true, buildings = true, terrain = true, models = None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn read_plateau(
+    py: Python<'_>,
+    paths: Paths,
+    area: Option<(f64, f64, f64)>,
+    sampling: f64,
+    resolution: f64,
+    origin: Option<(f64, f64, f64)>,
+    projection: &str,
+    roads: bool,
+    buildings: bool,
+    terrain: bool,
+    models: Option<PathBuf>,
+) -> PyResult<PyMap> {
+    let options = roadgen_plateau::ReadOptions {
+        area: area.map(|(latitude, longitude, radius)| roadgen_plateau::Area {
+            latitude,
+            longitude,
+            radius,
+        }),
+        origin: origin
+            .map(|(latitude, longitude, altitude)| {
+                GeoOrigin::new(latitude, longitude, altitude).map_err(value_error)
+            })
+            .transpose()?,
+        projection: Projection::parse(projection)
+            .ok_or_else(|| PyValueError::new_err(format!("unknown projection {projection:?}")))?,
+        sampling: SamplingConfig::new(sampling).map_err(value_error)?,
+        resolution,
+        roads,
+        buildings,
+        terrain,
+        models,
+    };
+    let paths = match paths {
+        Paths::One(path) => vec![path],
+        Paths::Many(paths) => paths,
+    };
+    let imported = py
+        .detach(|| roadgen_plateau::read(&paths, &options))
+        .map_err(value_error)?;
+    let mut read = PyMap::from_read(imported.map, imported.approximations, imported.trace);
+    read.asset_root = options.models.unwrap_or_default();
+    Ok(read)
+}
+
 /// Reads the IR document at `path` — the one `Map.export_proto` wrote, or one
 /// any other program wrote to the same schema — as the map it describes. What
 /// comes back exports like any other map and cannot be added to. A map first read
@@ -4090,6 +4159,7 @@ fn _roadgen(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(scene::semantic_classes, module)?)?;
     module.add_function(wrap_pyfunction!(read_opendrive, module)?)?;
     module.add_function(wrap_pyfunction!(read_lanelet2, module)?)?;
+    module.add_function(wrap_pyfunction!(read_plateau, module)?)?;
     module.add_function(wrap_pyfunction!(read_proto, module)?)?;
     module.add_function(wrap_pyfunction!(proto_schema, module)?)?;
     module.add_function(wrap_pyfunction!(render_opendrive, module)?)?;
