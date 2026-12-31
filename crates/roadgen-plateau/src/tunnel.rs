@@ -47,7 +47,7 @@ fn tunnel(form: TunnelForm) -> StructureSpec {
 }
 
 /// The same road along another line.
-fn along(spec: &RoadSpec, line: Curve3) -> RoadSpec {
+pub fn along(spec: &RoadSpec, line: Curve3) -> RoadSpec {
     RoadSpec {
         reference_line: line,
         ..spec.clone()
@@ -61,7 +61,7 @@ pub struct Above<'a> {
 }
 
 impl Above<'_> {
-    fn ground(&self, at: Plan) -> Option<f64> {
+    pub fn ground(&self, at: Plan) -> Option<f64> {
         self.land?.height_at(at[0], at[1])
     }
 
@@ -412,6 +412,7 @@ pub fn tunnels(
             source,
             width,
             structures,
+            aloft: Vec::new(),
             otherwise,
         });
         (taken[a], taken[b]) = (true, true);

@@ -15,14 +15,13 @@ use roadgen_core::id::RoadId;
 use roadgen_core::map::Map;
 use roadgen_core::terrain::Tin;
 
+use crate::bridge::Wanted;
 use crate::surface::Grid;
 use crate::things::triangulated;
 use crate::{ImportError, Notes};
 
 /// How far under the road the land is, metres.
 const DROP: f64 = 0.05;
-/// The most the land is brought up to a road. One higher than that is on a bridge.
-const LIFT: f64 = 2.5;
 /// How far past the road's edge the land goes on level with it, in cells.
 const SHOULDER: isize = 1;
 /// The widest strip between two roads that goes straight from the one to the other,
@@ -33,24 +32,25 @@ const CELL: f64 = 0.5;
 /// The most cells, past which the cells are made larger.
 const MOST_CELLS: f64 = 4e7;
 
-/// The land with the roads let into it, but where they are in a tunnel.
-pub fn bed(tin: Tin, map: &Map, notes: &mut Notes) -> Result<Tin, ImportError> {
+/// The land with the roads let into it, but where they are in a tunnel or on a bridge.
+pub fn bed(tin: Tin, map: &Map, bridges: &[Wanted], notes: &mut Notes) -> Result<Tin, ImportError> {
     let sampling = map.metadata.sampling;
     let mut strips: Vec<[Point3; 4]> = Vec::new();
-    // Which parts of each road are in a tunnel, out of the whole of it.
-    let mut tunnels: HashMap<&RoadId, Vec<[f64; 2]>> = HashMap::new();
+    // Which parts of each road are not on the land, out of the whole of it.
+    let mut off: HashMap<&RoadId, Vec<[f64; 2]>> = HashMap::new();
     let dug = (map.structures.iter()).filter(|structure| structure.kind.tunnel().is_some());
-    for span in dug.flat_map(|structure| &structure.carries) {
+    let dug = dug.flat_map(|structure| &structure.carries);
+    for span in dug.chain(bridges.iter().map(|(span, _)| span)) {
         let length = map
             .road(&span.road)
             .and_then(|road| road.reference_line.horizontal_length().ok());
         if let Some(length) = length {
             let parts = [span.from / length, span.to / length];
-            tunnels.entry(&span.road).or_default().push(parts);
+            off.entry(&span.road).or_default().push(parts);
         }
     }
     for lane in map.lanes.iter() {
-        let buried = tunnels.get(&lane.road).map_or(&[][..], Vec::as_slice);
+        let off = off.get(&lane.road).map_or(&[][..], Vec::as_slice);
         let sides = [&lane.left_boundary, &lane.right_boundary];
         let [Ok(left), Ok(right)] = sides.map(|side| side.to_polyline(sampling)) else {
             continue;
@@ -68,10 +68,7 @@ pub fn bed(tin: Tin, map: &Map, notes: &mut Notes) -> Result<Tin, ImportError> {
             let on = run(at(left, index - 1), at(left, index));
             let middle = (gone + on / 2.0) / length;
             gone += on;
-            if buried
-                .iter()
-                .any(|[from, to]| (*from..=*to).contains(&middle))
-            {
+            if off.iter().any(|[from, to]| (*from..=*to).contains(&middle)) {
                 continue;
             }
             strips.push([
@@ -92,7 +89,7 @@ pub fn bed(tin: Tin, map: &Map, notes: &mut Notes) -> Result<Tin, ImportError> {
     let grid = Grid::new(bounds, cell);
     let land = tin.locator();
 
-    // The lowest road over each cell that is no bridge there.
+    // The lowest road over each cell.
     let mut road = vec![f32::NAN; grid.cells.len()];
     for [a, b, c, d] in &strips {
         for corners in [[a, b, c], [a, c, d]] {
@@ -108,10 +105,7 @@ pub fn bed(tin: Tin, map: &Map, notes: &mut Notes) -> Result<Tin, ImportError> {
                     let u = ((x - p.x) * (r.y - p.y) - (y - p.y) * (r.x - p.x)) / across;
                     let v = ((q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x)) / across;
                     let z = p.z + u * (q.z - p.z) + v * (r.z - p.z);
-                    let on_the_land = land
-                        .height_at(x, y)
-                        .is_some_and(|ground| z - ground <= LIFT);
-                    if on_the_land && (road[index].is_nan() || z < f64::from(road[index])) {
+                    if road[index].is_nan() || z < f64::from(road[index]) {
                         road[index] = z as f32;
                     }
                 }

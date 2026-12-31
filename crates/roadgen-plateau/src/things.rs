@@ -5,10 +5,11 @@ use std::collections::{HashMap, HashSet};
 use roadgen_core::buildings::{
     ridge_direction, Building, BuildingPart, Footprint, Roof, RoofShape, Solid,
 };
-use roadgen_core::geometry::plan::bounds;
+use roadgen_core::geometry::plan::{bounds, grown, overlap};
 use roadgen_core::geometry::Point3;
 use roadgen_core::id::{BuildingId, BuildingPartId, TinSurfaceId};
 use roadgen_core::map::Map;
+use roadgen_core::structure::RoadSpan;
 use roadgen_core::terrain::{Patch, Tin, TinLocator, TinSurface};
 use roadgen_core::trace::{Relation, Trace};
 use spade::{DelaunayTriangulation, Point2, Triangulation};
@@ -91,6 +92,40 @@ pub fn triangulated(
         })
         .collect();
     Tin::new(nodes, triangles).map_err(ImportError::invalid)
+}
+
+/// The part of the land with the roads some spans are on, `about` metres round them: all
+/// a structure on those has to be checked against. `None` if there is none.
+pub fn land_about<'a>(
+    tin: &Tin,
+    map: &Map,
+    spans: impl IntoIterator<Item = &'a RoadSpan>,
+    about: f64,
+) -> Option<Tin> {
+    let near: Vec<[f64; 4]> = (spans.into_iter())
+        .filter_map(|span| map.road(&span.road))
+        .filter_map(|road| road.reference_line.to_polyline(map.metadata.sampling).ok())
+        .map(|line| {
+            let plan: Vec<[f64; 2]> = line.points().iter().map(|at| [at.x, at.y]).collect();
+            grown(bounds(&plan), about)
+        })
+        .collect();
+    let nodes = tin.nodes();
+    let mut places: HashMap<u32, u32> = HashMap::new();
+    let mut kept: Vec<Point3> = Vec::new();
+    let mut triangles: Vec<[u32; 3]> = Vec::new();
+    for triangle in tin.triangles() {
+        let own = bounds(&triangle.map(|at| [nodes[at as usize].x, nodes[at as usize].y]));
+        if near.iter().any(|near| overlap(*near, own)) {
+            triangles.push(triangle.map(|at| {
+                *places.entry(at).or_insert_with(|| {
+                    kept.push(nodes[at as usize]);
+                    kept.len() as u32 - 1
+                })
+            }));
+        }
+    }
+    Tin::new(kept, triangles).ok()
 }
 
 pub fn put_land(map: &mut Map, tin: Tin, files: &str, trace: &mut Trace) {

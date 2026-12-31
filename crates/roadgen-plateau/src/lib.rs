@@ -20,11 +20,13 @@
 //!    ([`levels`]), laid on grids, and their skeletons are taken ([`surface`]);
 //! 2. the skeleton becomes a graph, and that roads and junctions ([`graph`]);
 //! 3. each road is given lanes by its width, and each junction its movements, and the
-//!    core's own builder draws the lanes and the turns ([`network`]).
+//!    core's own builder draws the lanes and the turns ([`network`]);
+//! 4. where a road is clear of the land or of another, it is given a bridge ([`bridge`]).
 //!
 //! [`Imported::approximations`] says what was decided and how often.
 
 mod bed;
+mod bridge;
 mod cutting;
 mod ends;
 mod error;
@@ -35,6 +37,7 @@ mod hill;
 mod levels;
 mod models;
 mod network;
+mod raise;
 mod surface;
 mod things;
 mod tunnel;
@@ -371,7 +374,7 @@ fn assemble(mut held: gml::Document, options: &ReadOptions) -> Result<Imported, 
     let land = things::land(&held.triangles, &frame, &mut notes)?;
     held.triangles = Vec::new();
     let locator = land.as_ref().map(|tin| tin.locator());
-    let builder = network::lay_out(
+    let (builder, said) = network::lay_out(
         &held.roads,
         &frame,
         circle,
@@ -395,11 +398,13 @@ fn assemble(mut held: gml::Document, options: &ReadOptions) -> Result<Imported, 
         &mut notes,
         &mut trace,
     )?;
+    let wanted = bridge::wanted(map.as_map(), locator.as_ref(), &said);
     drop(locator);
     if let Some(tin) = land {
-        let tin = bed::bed(tin, map.as_map(), &mut notes)?;
+        let tin = bed::bed(tin, map.as_map(), &wanted, &mut notes)?;
         things::put_land(map.as_map_mut(), tin, "dem", &mut trace);
     }
+    let map = bridge::bridges(map, wanted, &mut notes);
     let it = map.as_map();
     if it.roads.is_empty() && it.buildings.is_empty() && it.tin_surfaces.is_empty() {
         return Err(nothing());
