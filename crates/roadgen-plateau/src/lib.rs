@@ -25,6 +25,7 @@
 //! [`Imported::approximations`] says what was decided and how often.
 
 mod bed;
+mod cutting;
 mod error;
 mod frame;
 mod gml;
@@ -370,7 +371,7 @@ fn assemble(mut held: gml::Document, options: &ReadOptions) -> Result<Imported, 
         &frame,
         circle,
         options.resolution,
-        locator.as_ref(),
+        land.as_ref(),
         metadata,
         &mut notes,
         &mut trace,
@@ -393,15 +394,7 @@ fn assemble(mut held: gml::Document, options: &ReadOptions) -> Result<Imported, 
     )?;
     drop(locator);
     if let Some(tin) = land {
-        let buried: std::collections::HashSet<&str> = (held.roads.iter())
-            .filter(|road| road.tunnel)
-            .map(|road| road.id.as_str())
-            .collect();
-        // A road is named after its feature and which piece of it it is.
-        let buried = |road: &str| {
-            let name = road.trim_start_matches("road/");
-            (name.rsplit_once('/')).is_some_and(|(feature, _)| buried.contains(feature))
-        };
+        let buried = |road: &str| road.ends_with(network::TUNNEL);
         let tin = bed::bed(tin, map.as_map(), &buried, &mut notes)?;
         things::put_land(map.as_map_mut(), tin, "dem", &mut trace);
     }

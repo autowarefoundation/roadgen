@@ -3090,8 +3090,19 @@ LOD3 has the heights of the road, so a viaduct and the street under it are told 
 and are joined only where a ramp brings them together; so is a bridge without heights
 that `uro:sectionType` says is one. In a model with neither, two roads that cross are
 read as meeting. The survey is made from the air, and a road that stops at a bridge and
-goes on beyond it is joined up underneath. Openings, tunnels, bridges, street
-furniture and vegetation are not read.
+goes on beyond it is joined up underneath. Openings, bridges, street furniture and
+vegetation are not read.
+
+**Tunnels** are not a kind of thing PLATEAU's catalogue has, so they are worked out, in
+two ways. A road that `uro:sectionType` says is in a tunnel is made one: it is put far
+enough under the ground and the roads over it, and joined to the roads outside where
+those have come down to it. And where one road ends at the bottom of a cutting and
+another begins at the bottom of one in line with it, up to 600 m on, there is a tunnel
+between the two, whatever the model says. The second needs the terrain. `Map.structures`
+has them both, and `read_warnings()` says how many there are of each; **how deep they
+are, and where one that is only guessed runs, is not data**. A tunnel through a hill
+whose road the model draws over the hill, without saying it is in a tunnel, is not
+found.
 
 PLATEAU's data is published under its own terms, which ask to be credited; what is
 made from it has to carry that credit on.

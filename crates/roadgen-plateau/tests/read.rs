@@ -372,6 +372,102 @@ fn the_land_is_brought_to_a_road_that_has_heights_of_its_own() {
     assert!(gaps(20.0).iter().all(|gap| *gap > 7.0));
 }
 
+/// The names of the roads in a tunnel, and how high each is halfway.
+fn tunnels(map: &Map) -> Vec<(String, f64)> {
+    (map.structures.iter())
+        .filter(|structure| structure.kind.tunnel().is_some())
+        .flat_map(|structure| &structure.carries)
+        .map(|span| {
+            let road = map.road(&span.road).unwrap();
+            let line = line(road);
+            (road.name.clone().unwrap(), line[line.len() / 2].z)
+        })
+        .collect()
+}
+
+/// Level land ten metres up, with a cutting six metres deep along x at each end but
+/// not in the middle, where `through` is false.
+fn cut_land(through: bool) -> String {
+    let at = |x: f64, y: f64| {
+        let cut = y.abs() < 8.0 && x.abs() < 120.0 && (through || x.abs() > 30.0);
+        [x, y, if cut { 4.0 } else { 10.0 }]
+    };
+    let step = 4.0;
+    let mut triangles = String::new();
+    for column in -40..40 {
+        for row in -15..15 {
+            let (x, y) = (f64::from(column) * step, f64::from(row) * step);
+            let (a, b) = (at(x, y), at(x + step, y));
+            let (c, d) = (at(x + step, y + step), at(x, y + step));
+            for triangle in [[a, b, c], [a, c, d]] {
+                triangles.push_str(&format!(
+                    "<gml:Triangle><gml:exterior><gml:LinearRing><gml:posList>{}</gml:posList>\
+                     </gml:LinearRing></gml:exterior></gml:Triangle>",
+                    positions(&triangle)
+                ));
+            }
+        }
+    }
+    city(&member(&format!(
+        "<dem:ReliefFeature gml:id=\"land\"><dem:reliefComponent><dem:TINRelief gml:id=\"tin\">\
+         <dem:tin><gml:TriangulatedSurface><gml:trianglePatches>{triangles}\
+         </gml:trianglePatches></gml:TriangulatedSurface></dem:tin></dem:TINRelief>\
+         </dem:reliefComponent></dem:ReliefFeature>"
+    )))
+}
+
+#[test]
+fn two_cuttings_in_line_have_a_tunnel_between_them() {
+    let roads = city(
+        &[
+            road("west", &rectangle([-110.0, -36.0], [-4.0, 4.0], 0.0)),
+            road("east", &rectangle([36.0, 110.0], [-4.0, 4.0], 0.0)),
+            road("over", &rectangle([-4.0, 4.0], [-50.0, 50.0], 0.0)),
+        ]
+        .concat(),
+    );
+    let read =
+        |through| valid(from_strings(&[&roads, &cut_land(through)], &around(300.0)).unwrap());
+    let map = read(false);
+    let found = tunnels(&map);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].1 < 5.0, "{found:?}");
+    // The cars can go through it.
+    let tunnel = map
+        .roads
+        .iter()
+        .find(|road| road.name.as_ref() == Some(&found[0].0));
+    assert!(map.roads.iter().filter(|road| road.is_connector()).count() >= 4);
+    assert!(tunnel.is_some());
+    // The land over it stays where it is.
+    let ground = map.tin_surfaces.iter().next().unwrap();
+    assert!((ground.tin.locator().height_at(10.0, 0.0).unwrap() - 10.0).abs() < 0.1);
+    // A cutting that goes on is a gap in the road and no tunnel.
+    assert!(tunnels(&read(true)).is_empty());
+}
+
+#[test]
+fn a_road_said_to_be_in_a_tunnel_is_under_the_ground() {
+    let inside = road("inside", &rectangle([-60.0, 60.0], [-4.0, 4.0], 0.0)).replace(
+        "</tran:Road>",
+        "<uro:roadStructureAttribute><uro:RoadStructureAttribute>\
+         <uro:sectionType>6</uro:sectionType></uro:RoadStructureAttribute>\
+         </uro:roadStructureAttribute></tran:Road>",
+    );
+    let over = road("over", &rectangle([-4.0, 4.0], [-50.0, 50.0], 0.0));
+    let roads = city(&[inside, over].concat()).replace(
+        "xmlns:tran=",
+        "xmlns:uro=\"https://www.geospatial.jp/iur/uro/3.1\" xmlns:tran=",
+    );
+    let map = valid(from_strings(&[&roads, &city(&land())], &around(300.0)).unwrap());
+    let found = tunnels(&map);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].1 < 10.0 - 5.6, "{found:?}");
+    // It does not meet the street over it.
+    assert_eq!(through(&map), 2);
+    assert!(map.roads.iter().all(|road| !road.is_connector()));
+}
+
 #[test]
 fn a_building_has_its_walls_its_roof_and_its_pictures() {
     let folder = tempfile::tempdir().unwrap();

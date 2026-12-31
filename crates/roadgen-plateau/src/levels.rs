@@ -6,8 +6,9 @@
 //! out is sheets, each of which is over itself nowhere. Sheets that are clear of each
 //! other in plan share a grid, and those that are not have a grid each.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use crate::cutting::{cuttings, Instead};
 use crate::surface::{Grid, Ring};
 
 /// How far apart two surfaces at one place are when they are two roads, metres.
@@ -118,6 +119,31 @@ fn levels(
     known.sort_by(order);
     known.dedup_by(|b, a| {
         a.cell == b.cell && f64::from(b.height.unwrap() - a.height.unwrap()) < CLEAR
+    });
+
+    let alone: HashMap<usize, f64> = known
+        .chunk_by(|a, b| a.cell == b.cell)
+        .filter_map(|levels| match levels {
+            [one] if !one.aloft => Some((one.cell as usize, f64::from(one.height?))),
+            _ => None,
+        })
+        .collect();
+    // In order of height, so that the first of a cell is its lowest.
+    let mut lowest: HashMap<usize, f64> = HashMap::new();
+    for level in &known {
+        if let Some(z) = level.height {
+            lowest.entry(level.cell as usize).or_insert(z.into());
+        }
+    }
+    let instead = cuttings(shape, &alone, &lowest, land);
+    known.retain_mut(|level| match instead.get(&(level.cell as usize)) {
+        Some(Instead::Wall) => false,
+        Some(Instead::Height(z)) => {
+            level.height = Some(*z);
+            level.guessed = true;
+            true
+        }
+        None => true,
     });
 
     let there = |cell: usize| {
