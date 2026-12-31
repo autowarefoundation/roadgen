@@ -342,6 +342,37 @@ fn a_road_with_no_height_lies_on_the_land() {
 }
 
 #[test]
+fn the_land_is_brought_to_a_road_that_has_heights_of_its_own() {
+    // The land climbs from six metres to twelve along it.
+    let street = |z: f64| {
+        city(&member(&format!(
+            "<tran:Road gml:id=\"street\"><tran:trafficArea><tran:TrafficArea>\
+             <tran:function>1000</tran:function><tran:lod3MultiSurface><gml:MultiSurface>{}\
+             </gml:MultiSurface></tran:lod3MultiSurface></tran:TrafficArea></tran:trafficArea>\
+             </tran:Road>",
+            polygon("street_p", &rectangle([-80.0, 40.0], [-3.0, 3.0], z))
+        )))
+    };
+    let land = city(&land());
+    let gaps = |z: f64| -> Vec<f64> {
+        let map = valid(from_strings(&[&street(z), &land], &around(300.0)).unwrap());
+        let surface = map.tin_surfaces.iter().next().unwrap();
+        let ground = surface.tin.locator();
+        // Away from the road the land is as it was.
+        assert!((ground.height_at(0.0, 20.0).unwrap() - 10.0).abs() < 0.05);
+        let road = map.roads.iter().next().unwrap();
+        let along = line(road).into_iter();
+        along
+            .map(|at| at.z - ground.height_at(at.x, at.y).unwrap())
+            .collect()
+    };
+    let near = gaps(8.0);
+    assert!(near.iter().all(|gap| (0.0..0.2).contains(gap)), "{near:?}");
+    // One far over it is on a bridge, and the land stays where it is.
+    assert!(gaps(20.0).iter().all(|gap| *gap > 7.0));
+}
+
+#[test]
 fn a_building_has_its_walls_its_roof_and_its_pictures() {
     let folder = tempfile::tempdir().unwrap();
     let source = folder.path().join("udx/bldg");

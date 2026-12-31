@@ -35,7 +35,7 @@ pub struct Piece<'a> {
 /// Sheets that are clear of each other, on one grid.
 pub struct Storey {
     pub grid: Grid,
-    /// The height at each cell that has one: its own, or for a bridge that has none
+    /// The height at each cell that has one: its own, or where there is none
     /// one between those of the roads it joins.
     pub heights: Vec<(usize, f64)>,
 }
@@ -193,8 +193,8 @@ fn apart(a: &Level, b: &Level) -> bool {
     matches!((a.height, b.height), (Some(p), Some(q)) if f64::from((p - q).abs()) > CLEAR)
 }
 
-/// The heights of a sheet's bridges that have none of their own, from the roads they
-/// touch, the nearer counting for more.
+/// The heights of the parts of a sheet that have none of their own, a bridge for the
+/// most part, from the roads they touch, the nearer counting for more.
 fn decked(
     shape: &Grid,
     window: &[isize],
@@ -202,7 +202,7 @@ fn decked(
 ) -> Vec<(usize, f64)> {
     let deck: HashSet<usize> = sheet
         .clone()
-        .filter(|level| level.height.is_none() && level.aloft)
+        .filter(|level| level.height.is_none())
         .map(|level| level.cell as usize)
         .collect();
     if deck.is_empty() {

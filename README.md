@@ -3078,6 +3078,14 @@ lane right, and every lane goes on. **Treat the lanes as a plausible reading of 
 ground and not as a survey**: `read_warnings()` counts how many were decided so, and
 real lane counts, one-way streets and banned turns have to come from elsewhere.
 
+**Heights** come from two surveys. A road has LOD3's own, or the land's where it has
+none, or those of the roads it touches; the land is the terrain model's points, five
+metres apart, which lose the wall of a cutting. So the land gives way: under a road, and
+half a metre past its edge, it is the road's height less five centimetres; a strip up to
+6 m wide between two roads goes straight from one to the other; and a road
+more than 2.5 m above the land is taken to be on a bridge and leaves it alone. A
+building keeps the height it is surveyed at.
+
 LOD3 has the heights of the road, so a viaduct and the street under it are told apart,
 and are joined only where a ramp brings them together; so is a bridge without heights
 that `uro:sectionType` says is one. In a model with neither, two roads that cross are
