@@ -797,7 +797,8 @@ impl Reader<'_> {
     /// the way the exporter writes one — or, when it has no width and an open
     /// outline of two or more corners, along that outline, which is how CARLA writes the
     /// lines its towns paint (`StopLine`, `width="0"`, the corners across the
-    /// lanes it stops).
+    /// lanes it stops), or its outline says it is not closed, which is how the
+    /// exporter writes a line past its road's end.
     ///
     /// CARLA puts such a line on one of the junction's connecting roads, which
     /// one being no more than where it happens to lie, and names no lane: what
@@ -809,7 +810,11 @@ impl Reader<'_> {
         object: &Object,
     ) -> Result<Option<ObjectId>, ImportError> {
         let width = object.width.map_or(0.0, |width| width.get::<meter>());
-        if let (Some(outline), true) = (&object.outline, width <= STOP_LINE_HAIRLINE) {
+        let drawn = object
+            .outline
+            .as_ref()
+            .filter(|outline| width <= STOP_LINE_HAIRLINE || outline.closed == Some(false));
+        if let Some(outline) = drawn {
             let mut points: Vec<Point3> = Vec::new();
             for (point, _) in self.corners(road, object, outline)? {
                 if points

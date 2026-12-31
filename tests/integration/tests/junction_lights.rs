@@ -808,6 +808,133 @@ fn a_carla_stop_line_stops_the_mouth_it_is_painted_across() {
     );
     assert!(roadgen_lanelet2::check(&map).is_empty());
     every_other_export(&map, true);
+
+    // Written back, each stays where it is painted and stops the lanes it stopped:
+    // on the approach's road, whose lanes its validity names, at the road's end,
+    // and drawn from there by its outline (#150).
+    let document = roadgen_opendrive::to_xml(&map).expect("OpenDRIVE writes");
+    let written = opendrive::core::OpenDrive::from_xml_str(&document).unwrap();
+    let (road, object) = written
+        .road
+        .iter()
+        .flat_map(|road| road.objects.iter().map(move |objects| (road, objects)))
+        .flat_map(|(road, objects)| objects.object.iter().map(move |object| (road, object)))
+        .find(|(_, object)| object.name.as_deref() == Some(ObjectId::new("900").as_str()))
+        .expect("the line is written");
+    assert_eq!((road.junction.as_str(), road.length.value), ("-1", 100.0));
+    assert_eq!((object.s.value, object.t.value), (100.0, -3.5));
+    assert_eq!(
+        (object.validity[0].from_lane, object.validity[0].to_lane),
+        (-2, -1)
+    );
+    assert_eq!(object.outline.as_ref().unwrap().closed, Some(false));
+    let again = from_xml(&document).unwrap().map.validate().unwrap();
+    for id in ["900", "901"] {
+        assert_same_line(&map, &again, &ObjectId::new(id));
+    }
+    let kept = light_rules(&again);
+    assert_eq!(kept.len(), 1);
+    assert_eq!((kept[0].0, kept[0].1), (rules[0].0, rules[0].1));
+    assert_eq!(kept[0].2.len(), rules[0].2.len());
+}
+
+/// The stop line `id` crosses the same lanes at the same points in both maps. A
+/// lane is known by where it ends, since a road read back is named by its number.
+fn assert_same_line(map: &ValidatedMap, again: &ValidatedMap, id: &ObjectId) {
+    let ends = |map: &ValidatedMap| {
+        let line = map
+            .objects
+            .get(id)
+            .unwrap_or_else(|| panic!("{id} is gone"));
+        let ObjectGeometry::Line(curve) = &line.geometry else {
+            panic!("a stop line is a line");
+        };
+        (
+            line.lanes
+                .iter()
+                .map(|lane| map.lanes.get(lane).unwrap().centerline.end_point())
+                .collect::<Vec<_>>(),
+            [curve.start_point(), curve.end_point()],
+        )
+    };
+    let ((lanes, before), (lanes_again, after)) = (ends(map), ends(again));
+    assert_eq!(lanes_again.len(), lanes.len(), "{id}");
+    let (before, after) = (
+        lanes.into_iter().chain(before),
+        lanes_again.into_iter().chain(after),
+    );
+    for (before, after) in before.zip(after) {
+        assert!(
+            before.distance_to(after) < 1e-6,
+            "{id}: {before:?} comes back at {after:?}"
+        );
+    }
+}
+
+/// Lines past either end of a road that climbs and banks, askew to it, come back
+/// from OpenDRIVE where they were; one the road reaches is written with no outline.
+#[test]
+fn a_stop_line_past_the_end_of_a_banked_slope_comes_back_where_it_was() {
+    let mut builder = MapBuilder::new(roadgen_integration_tests::scenarios::metadata("slope"));
+    let road = builder
+        .add_road(
+            RoadSpec::line(
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(80.0, 60.0, 8.0),
+                roadgen_integration_tests::scenarios::one_way(2),
+            )
+            .unwrap()
+            .with_superelevation(Poly3Profile::constant(0.05)),
+        )
+        .unwrap();
+    let (lane, beside) = (LaneRef::new(road.clone(), 0), LaneRef::new(road, 1));
+    let within = builder
+        .add_stop_line_at(&beside, LaneEnd::End, 5.0)
+        .unwrap();
+    let after = builder.add_stop_line(&lane, LaneEnd::End).unwrap();
+    let before = builder.add_stop_line(&lane, LaneEnd::Start).unwrap();
+    let mut map = builder.finish().unwrap();
+    // Four metres along the road and its grade, one end half a metre further.
+    for (id, along) in [(&after, 4.0), (&before, -4.0)] {
+        let object = map.as_map_mut().objects.get_mut(id).unwrap();
+        let ObjectGeometry::Line(curve) = &object.geometry else {
+            panic!("a stop line is a line");
+        };
+        let moved = |point: Point3, by: f64| {
+            Point3::new(point.x + 0.8 * by, point.y + 0.6 * by, point.z + 0.08 * by)
+        };
+        object.geometry = ObjectGeometry::Line(
+            Curve3::line(
+                moved(curve.start_point(), along),
+                moved(curve.end_point(), along + 0.5),
+            )
+            .unwrap(),
+        );
+    }
+    let map = map.validate().unwrap();
+
+    let document = roadgen_opendrive::to_xml(&map).expect("OpenDRIVE writes");
+    let written = opendrive::core::OpenDrive::from_xml_str(&document).unwrap();
+    let outlined: Vec<(&str, bool)> = written.road[0]
+        .objects
+        .as_ref()
+        .unwrap()
+        .object
+        .iter()
+        .map(|object| (object.name.as_deref().unwrap(), object.outline.is_some()))
+        .collect();
+    assert_eq!(
+        outlined,
+        vec![
+            (within.as_str(), false),
+            (after.as_str(), true),
+            (before.as_str(), true)
+        ]
+    );
+    let again = from_xml(&document).unwrap().map.validate().unwrap();
+    for id in [&within, &after, &before] {
+        assert_same_line(&map, &again, id);
+    }
 }
 
 /// An approach whose *start* meets the junction — its lanes on the left, running

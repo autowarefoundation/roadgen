@@ -207,6 +207,10 @@ const MARKING_WIDTH: f64 = 0.13;
 /// How far a stop line reaches along the road, metres — the width of the paint.
 const STOP_LINE_DEPTH: f64 = 0.4;
 
+/// How far along the road a stop line may lie from the station it is written at,
+/// metres, before it is drawn by an outline as well.
+const STOP_LINE_OVERSHOOT: f64 = 0.01;
+
 /// The signal `type` a traffic light is written with.
 ///
 /// OpenDRIVE identifies a signal by a code from a *country's* catalogue rather than by
@@ -1853,7 +1857,9 @@ impl<'a> Exporter<'a> {
         for object in self.objects_of(road) {
             let entry = match &object.kind {
                 // A stop line is paint on the road surface, so it is a `roadMark`
-                // object reaching a little way along the road and right across it.
+                // object reaching a little way along the road and right across it. One
+                // painted past the road's end has no station of its own there, and is
+                // drawn by its outline besides.
                 MapObjectKind::StopLine => {
                     let Some((centre, width)) = self.span(object) else {
                         continue;
@@ -1883,7 +1889,7 @@ impl<'a> Exporter<'a> {
                         width: Some(Length::new::<meter>(width)),
                         z_offset: Length::new::<meter>(position.height),
                         repeat: Vec::new(),
-                        outline: None,
+                        outline: self.stop_line_past_the_end(road, object, centre, position),
                         outlines: None,
                         material: Vec::new(),
                         validity: self.validity(object, road)?,
@@ -2256,6 +2262,57 @@ impl<'a> Exporter<'a> {
             }
         }
         Ok(priorities)
+    }
+
+    /// The outline of a stop line painted past the end of the road its lanes are on
+    /// — CARLA's lie inside the junction, on its connecting roads — or `None` for a
+    /// line the road's own coordinates reach.
+    ///
+    /// Its object stays on that road, whose lanes its `<validity>` names, and at the
+    /// road's end, the nearest station there is; the corners, measured from there,
+    /// say where the paint is. They are measured along the road's own grade, as the
+    /// reader measures them and as CARLA's stop lines, with `z` zero on a slope, are.
+    fn stop_line_past_the_end(
+        &self,
+        road: &Road,
+        object: &MapObject,
+        centre: Point3,
+        position: road_coordinates::RoadPosition,
+    ) -> Option<Outline> {
+        let ObjectGeometry::Line(curve) = &object.geometry else {
+            return None;
+        };
+        let config = self.map.metadata.sampling;
+        let sample = road.reference_line.sample_at(position.s, config).ok()?;
+        let frame = sample.frame().ok()?;
+        if frame.to_local(centre)[0].abs() <= STOP_LINE_OVERSHOOT {
+            return None;
+        }
+        let corners = curve
+            .to_polyline(config)
+            .ok()?
+            .points()
+            .iter()
+            .map(|point| {
+                let [u, v, z] = frame.to_local(*point);
+                Corner::Local(CornerLocal {
+                    height: Length::new::<meter>(0.0),
+                    id: None,
+                    u: Length::new::<meter>(u),
+                    v: Length::new::<meter>(v - position.t),
+                    z: Length::new::<meter>(z - position.height),
+                })
+            })
+            .collect();
+        Some(Outline {
+            closed: Some(false),
+            fill_type: None,
+            id: None,
+            lane_type: None,
+            outer: Some(true),
+            choice: Vec1::try_from_vec(corners).ok()?,
+            additional_data: AdditionalData::default(),
+        })
     }
 
     /// One building, as an object carrying an outline per part.
