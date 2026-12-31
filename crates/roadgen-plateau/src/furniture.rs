@@ -325,7 +325,7 @@ fn housing(polygons: &[&Vec<Point3>]) -> Option<Head> {
         .map(|ring| normal(ring))
         .filter_map(|[x, y, z]| {
             let flat = x.hypot(y);
-            (flat > 1e-6 && flat > z.abs()).then(|| ([x / flat, y / flat], flat))
+            (flat > 1e-6 && flat > z.abs()).then_some(([x / flat, y / flat], flat))
         })
         .collect();
     let (mut c, mut s) = (0.0, 0.0);
