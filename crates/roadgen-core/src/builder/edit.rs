@@ -227,7 +227,7 @@ impl MapBuilder {
         self.evidence.retain(|held| !gone(&held.element));
     }
 
-    fn drop_empty_rules(&mut self) {
+    pub(super) fn drop_empty_rules(&mut self) {
         self.rules.retain(|rule| {
             let unlit = matches!(rule, RuleSpec::TrafficLight { lights, .. } if lights.is_empty());
             !unlit && rule.lanes().iter().all(|lanes| !lanes.is_empty())
@@ -448,6 +448,45 @@ mod tests {
         assert!((height(&light) - 6.0).abs() < 1e-9);
         assert!(b.remove_object(&light) && !b.remove_object(&light));
         assert!(built(&b).rules.is_empty());
+    }
+
+    #[test]
+    fn a_lane_is_under_the_lights_it_was_last_said_to_be() {
+        let (mut b, roads, ..) = builder();
+        let lanes = [0, 1].map(|index| LaneRef::new(roads[1].clone(), index));
+        let lights = [0.0, 3.0].map(|y| {
+            let bar = [Point3::new(130.0, y + 0.6, 5.0), Point3::new(130.0, y, 5.0)];
+            (b.add_traffic_light_seen(&format!("{y}"), bar, 0.4, lanes.to_vec())).unwrap()
+        });
+        let held = |b: &MapBuilder| {
+            let mut out = Vec::new();
+            for rule in &b.rules {
+                if let super::super::RuleSpec::TrafficLight {
+                    lights,
+                    lanes,
+                    stop_line,
+                } = rule
+                {
+                    out.push((lights.len(), lanes.len(), stop_line.is_some()));
+                }
+            }
+            out
+        };
+        let before = held(&b);
+        let said = |now: &[(usize, usize, bool)]| [&before[..], now].concat();
+        b.add_traffic_light_rule(vec![lights[0].clone()], None, lanes.to_vec());
+        b.set_traffic_lights(&lanes[0], lights.to_vec(), None)
+            .unwrap();
+        assert_eq!(held(&b), said(&[(1, 1, false), (2, 1, false)]));
+        b.set_traffic_lights(&lanes[1], lights.to_vec(), None)
+            .unwrap();
+        assert_eq!(held(&b), said(&[(2, 2, false)]));
+        let line = b.add_stop_line_at(&lanes[0], LaneEnd::End, 1.0).unwrap();
+        b.set_traffic_lights(&lanes[0], lights.to_vec(), Some(line))
+            .unwrap();
+        assert_eq!(held(&b), said(&[(2, 1, false), (2, 1, true)]));
+        b.set_traffic_lights(&lanes[1], Vec::new(), None).unwrap();
+        assert_eq!(held(&b), said(&[(2, 1, true)]));
     }
 
     #[test]

@@ -284,7 +284,7 @@ impl LaneRef {
         LaneRef { road, index }
     }
 
-    fn lane_id(&self) -> LaneId {
+    pub fn lane_id(&self) -> LaneId {
         LaneId::of_road(&self.road, self.index)
     }
 }
@@ -1286,6 +1286,40 @@ impl MapBuilder {
             stop_line,
             lanes,
         });
+    }
+
+    /// Says which lights and which stop line a lane is under, instead of whatever it was
+    /// under before; with no lights it is under none. Lanes that are under the same with no
+    /// line of their own share a rule.
+    pub fn set_traffic_lights(
+        &mut self,
+        lane: &LaneRef,
+        lights: Vec<ObjectId>,
+        stop_line: Option<ObjectId>,
+    ) -> Result<(), BuildError> {
+        self.lane_spec(lane)?;
+        for rule in &mut self.rules {
+            if let RuleSpec::TrafficLight { lanes, .. } = rule {
+                lanes.retain(|held| held != lane);
+            }
+        }
+        self.drop_empty_rules();
+        if lights.is_empty() {
+            return Ok(());
+        }
+        let shared = self.rules.iter_mut().find_map(|rule| match rule {
+            RuleSpec::TrafficLight {
+                lights: held,
+                stop_line: None,
+                lanes,
+            } if stop_line.is_none() && *held == lights => Some(lanes),
+            _ => None,
+        });
+        match shared {
+            Some(lanes) => lanes.push(lane.clone()),
+            None => self.add_traffic_light_rule(lights, stop_line, vec![lane.clone()]),
+        }
+        Ok(())
     }
 
     /// Records that `yielding` gives way to `right_of_way`.

@@ -56,6 +56,7 @@
 //! GDF feature catalogue, no feature or attribute codes, no GDF XML, and this is not
 //! a GDF-conformant implementation.
 
+pub mod approach;
 pub mod arena;
 pub mod asset;
 pub mod builder;
