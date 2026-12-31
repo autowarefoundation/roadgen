@@ -5,6 +5,8 @@ import math
 import pytest
 
 import roadgen
+from roadgen.project import Project
+from roadgen.scene import SceneManager
 
 LATITUDE, LONGITUDE = 35.6274, 139.7787
 
@@ -83,6 +85,72 @@ def test_a_city_model_is_read_as_a_map(udx, tmp_path):
     back = roadgen.read_proto(str(tmp_path / "out" / "map.pb"))
     assert len(back.assets()) == 1
     assert "gabled" in m.to_osm_xml()
+
+
+@pytest.fixture
+def udx_with_land(udx):
+    corners = [box(x, x + 40, y, y + 40, 5) for x in range(-160, 160, 40) for y in range(-160, 160, 40)]
+    triangles = "".join(
+        "<gml:Triangle><gml:exterior><gml:LinearRing><gml:posList>"
+        f"{positions(points)}</gml:posList></gml:LinearRing></gml:exterior></gml:Triangle>"
+        for a, b, c, d in corners
+        for points in ([a, b, c], [a, c, d])
+    )
+    write(
+        udx / "dem/533936_dem_6697_op.gml",
+        '<dem:ReliefFeature xmlns:dem="http://www.opengis.net/citygml/relief/2.0" gml:id="land">'
+        "<dem:reliefComponent><dem:TINRelief><dem:tin><gml:TriangulatedSurface>"
+        f"<gml:trianglePatches>{triangles}</gml:trianglePatches></gml:TriangulatedSurface>"
+        "</dem:tin></dem:TINRelief></dem:reliefComponent></dem:ReliefFeature>",
+    )
+    return udx
+
+
+def test_the_roads_of_a_city_model_are_edited_and_kept(udx_with_land, tmp_path):
+    root = tmp_path / "place"
+    m = roadgen.read_plateau(udx_with_land, area=(LATITUDE, LONGITUDE, 200.0), models=root)
+    assert m.editable and len(m.tin_surface_ids()) == 1
+    (road,) = m.roads()
+    length = m.reference_line(road.id)[-1][0]
+    project = Project(root, SceneManager(m, tile_size=50.0))
+    project.commit("as read")
+    first, digests = project.checkpoint(), m.element_digests()
+
+    high = [(0, 5.0), (length / 2, 14.0), (length, 5.0)]
+    with project.transaction():
+        m.update_road(road.id, elevation=high)
+        m.add_crosswalk(road, 0.1)
+    m.validate()
+    # It is over the land there, which it was not, and so on a bridge.
+    assert len(m.structure_ids()) == 1
+    # What the reading decided is still to be asked.
+    assert any("LOD1" in note for note in m.read_warnings())
+    m.write_read_trace(str(tmp_path / "read.trace.json"))
+    project.commit("higher")
+
+    again = Project.open(root)
+    assert again.map.editable
+    assert again.map.element_digests() == m.element_digests()
+    again.map.remove_road(road.id)
+    assert again.map.road_ids() == [] and len(again.map.tin_surface_ids()) == 1
+    project.restore(first)
+    assert m.element_digests() == digests
+
+
+def test_land_that_was_surveyed_is_not_generated_too(udx_with_land):
+    area = (LATITUDE, LONGITUDE, 200.0)
+    m = roadgen.read_plateau(udx_with_land, area=area)
+    for shape in (
+        lambda: m.set_ground_points([(0, 0, 4.0)]),
+        lambda: m.generate_land(),
+        lambda: m.add_hill([(-50, 60, 0), (50, 60, 0)], width=30, height=10),
+    ):
+        with pytest.raises(ValueError, match="terrain=False"):
+            shape()
+    m.validate()
+    m = roadgen.read_plateau(udx_with_land, area=area, terrain=False)
+    m.set_ground_points([(0, 60, 4.0)])
+    m.validate()
 
 
 def test_what_is_asked_for_is_what_is_read(udx):

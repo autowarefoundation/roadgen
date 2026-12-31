@@ -1120,8 +1120,8 @@ def read_plateau(
     terrain: bool = True,
     models: Optional[str] = None,
 ) -> Map:
-    """Project PLATEAU CityGML, read as a map that exports like any other and cannot
-    be added to. `paths` is a file or a folder, or several; of a folder only the files
+    """Project PLATEAU CityGML, read as a map that exports like any other and can be
+    edited as one that was built here. `paths` is a file or a folder, or several; of a folder only the files
     `area`, `(latitude, longitude, radius in metres)`, is in are opened.
 
     Buildings and land are copied. The model says which ground is road and nothing of
@@ -1130,7 +1130,11 @@ def read_plateau(
 
     With `models`, a folder, each building's LOD2 faces and the pictures on them are
     written there as a glTF file that is drawn in place of the map's own block, and the
-    folder becomes the map's `asset_root`."""
+    folder becomes the map's `asset_root`.
+
+    After an edit the land is brought to the roads again and they are given their bridges
+    again. The land itself is the survey's: `set_ground_points`, `generate_land` and what
+    else shapes it are refused, unless `terrain` was false."""
 
 def read_proto(path: str) -> Map:
     """The IR document at `path`, as written by `Map.export_proto` or by any other

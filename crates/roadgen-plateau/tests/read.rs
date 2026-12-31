@@ -1,7 +1,8 @@
 //! Small cities written as PLATEAU writes them, and what they are read as.
 
+use roadgen_core::builder::RoadSpec;
 use roadgen_core::buildings::RoofShape;
-use roadgen_core::geometry::{Point3, SamplingConfig};
+use roadgen_core::geometry::{Curve3, Point3, SamplingConfig};
 use roadgen_core::map::{Map, Road};
 use roadgen_core::semantics::LaneType;
 use roadgen_core::structure::SupportKind;
@@ -536,6 +537,41 @@ fn a_road_a_little_over_the_land_is_on_a_bank_and_a_high_one_on_a_viaduct() {
             .filter(|support| support.kind == SupportKind::Abutment);
         assert_eq!(ends.count(), 0);
     }
+}
+
+#[test]
+fn a_road_that_is_changed_has_land_and_bridges_that_fit_it() {
+    let street = with_heights("street", &rectangle([-150.0, 150.0], [-4.0, 4.0], 10.0));
+    let level = ground(|_, _| 10.0);
+    let read = from_strings(&[&city(&street), &level], &around(300.0)).unwrap();
+    let (same, _) = read.surroundings.make(read.builder.clone()).unwrap();
+    assert_eq!(same.as_map(), read.map.as_map());
+    let raised = |to: f64| {
+        let mut builder = read.builder.clone();
+        let (id, spec) = builder.roads().next().unwrap();
+        let (id, mut spec) = (id.clone(), spec.clone());
+        let line = spec.reference_line.to_polyline(SamplingConfig::default());
+        let line = line.unwrap().points().to_vec();
+        spec.reference_line =
+            Curve3::polyline(line.into_iter().map(|at| Point3::new(at.x, at.y, to))).unwrap();
+        let change = |held: &mut RoadSpec| {
+            *held = spec;
+            Ok(())
+        };
+        builder.update_road(&id, change).unwrap();
+        let (map, _) = read.surroundings.make(builder).unwrap();
+        let map = map.validate().unwrap();
+        let surface = map.tin_surfaces.iter().next().unwrap();
+        let under = surface.tin.locator().height_at(0.0, 0.0).unwrap();
+        (bridges(&map).len(), under)
+    };
+    let (count, under) = raised(11.5);
+    assert!(
+        count == 0 && (under - 11.45).abs() < 0.05,
+        "{count} {under}"
+    );
+    let (count, under) = raised(18.0);
+    assert!(count == 1 && (under - 10.0).abs() < 0.05, "{count} {under}");
 }
 
 #[test]

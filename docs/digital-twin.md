@@ -165,7 +165,10 @@ A map read from a file of another format, or from its IR, can be given other ass
 and skies. Its roads cannot be edited: such a file has the result, and not what it was asked
 to be. `m.construction()` is that — every curve, height, bank, width, junction, rule and
 place, as JSON — and `roadgen.read_construction(text)` is the same map again, to go on
-editing. `m.roads()`, `m.road(id)` and `m.junction(id)` are what `connect` and the rest
+editing. A map of Project PLATEAU's city model is an exception: its roads were worked out in
+reading it, so they were asked for, and it is edited and kept as a map that was built here. After each
+edit its land is brought to the roads and they are given their bridges again; the land as it
+was surveyed cannot be changed. `m.roads()`, `m.road(id)` and `m.junction(id)` are what `connect` and the rest
 take, for a map whose script is not the one that is running. A `Project` does all this.
 
 `m.snapshot()` and `m.restore(state)` go back to a moment in the same process, with what was

@@ -358,7 +358,7 @@ impl PyMap {
         points: Vec<Point>,
         breaklines: Option<Vec<Vec<Point>>>,
     ) -> PyResult<()> {
-        self.builder_mut()?;
+        self.landscape_mut()?;
         let finite = |held: &Point| held.0.is_finite() && held.1.is_finite() && held.2.is_finite();
         let breaklines = breaklines.unwrap_or_default();
         if !points.iter().chain(breaklines.iter().flatten()).all(finite) {
@@ -431,7 +431,8 @@ impl PyMap {
     }
 
     /// Whether the map can be edited: one read from a file is what came out of an
-    /// asking, and not the asking. Its assets, evidence and marking styles still can.
+    /// asking, and not the asking, but for a city model, whose roads were asked for in
+    /// reading it. Its assets, evidence and marking styles still can.
     #[getter]
     fn editable(&self) -> bool {
         matches!(self.source, Source::Built(_))

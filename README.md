@@ -320,7 +320,7 @@ carry identifiers, not state: there is one model of the map and it is in Rust.
 | `road_ids()`, `lane_ids()`, `connections()`, `successors(lane)`, `lane_centerline(lane)` | inspect the built map |
 | `render_opendrive(path)` / `render_sumo(directory)` / `render_carla(path)` / `render_clipgt(directory)` / `render_gpudrive(path)` | read a written export back and draw it, as an SVG document |
 | `read_opendrive(path, sampling=, origin=, projection=)` | read an OpenDRIVE file as a `Map` — one that exports like any other and cannot be added to |
-| `read_plateau(paths, area=, models=, ...)` | read Project PLATEAU CityGML as a `Map`: its buildings and land, and roads worked out from the ground that is road |
+| `read_plateau(paths, area=, models=, ...)` | read Project PLATEAU CityGML as a `Map`: its buildings and land, and roads worked out from the ground that is road, to go on editing |
 | `read_lanelet2(path, sampling=, handedness=)` | read an Autoware Lanelet2 file as a `Map`: its lanes, how they join, and their lights, stop lines and right of way |
 | `read_warnings()` | what the file a map was read from said that the map could not keep |
 | `building_presets()` / `building_rules(name=None)` | the built-in rule sets, and one of them as text to edit |
@@ -3115,6 +3115,23 @@ Each is a bridge of `Map.structures` with its deck, piers and parapets, and abut
 only at the ends that come to the ground; its deck is as thick as leaves the road below
 its 4.5 m, and one there is no room for is left out. **The span is the model's; the deck and the piers are a guess.**
 
+**The map can be edited**, which one read from OpenDRIVE or Lanelet2 cannot: its roads were
+worked out here, so what they were asked to be is known. `update_road`, `update_lane`,
+`connect`, `add_crosswalk` and the rest work as on a map that was built, and a
+[`Project`](docs/digital-twin.md#keeping-it) keeps it:
+
+```python
+road = max(m.roads(), key=lambda road: road.lane_count)
+m.update_road(road, elevation=[(0, 4.1), (60, 4.6), (120, 4.2)])
+m.add_crosswalk(road, 0.3)
+```
+
+After an edit the land is brought to the roads again and they are given their bridges
+again, so a road that is raised gets a bank or a bridge. The land as it was surveyed is
+kept, and `set_ground_points`, `generate_land` and what else shapes the land are refused;
+read with `terrain=False` to have it generated. In Rust, change `Imported::builder` and
+`Imported::surroundings.make` it.
+
 PLATEAU's data is published under its own terms, which ask to be credited; what is
 made from it has to carry that credit on.
 
@@ -3223,7 +3240,7 @@ latitude 0, longitude 0 and says so; `origin=` overrides it.
 Roads and junctions are named after the file's ids, so the file's road 12 is
 `road/12`; a signal, object or building whose `name` is one of the IR's own
 identifiers gets it back, which is what makes a map that goes out and comes in keep
-its object names. A map read from a file cannot be added to — `add_road` and the
+its object names. A map read from OpenDRIVE cannot be added to — `add_road` and the
 rest refuse — because it has no builder behind it: roadgen generates maps and reads
 them, it does not edit them.
 
