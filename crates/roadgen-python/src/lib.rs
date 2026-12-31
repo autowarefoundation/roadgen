@@ -14,6 +14,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
+use roadgen_core::approach::Approaches;
 use roadgen_core::builder::{LaneRef, LaneSpec, MapBuilder, RoadSpec};
 use roadgen_core::geometry::{
     Alignment, Curve3, LaneHeight, Point3, Poly3Profile, SamplingConfig, Taper, WidthProfile,
@@ -1060,6 +1061,67 @@ impl PyMap {
         );
         self.invalidate();
         Ok(())
+    }
+
+    /// Says which lights and which stop line a lane is under, instead of whatever it was
+    /// under before; with no lights it is under none.
+    #[pyo3(signature = (lane, lights, stop_line = None))]
+    fn set_traffic_lights(
+        &mut self,
+        lane: PyLaneRef,
+        lights: Vec<String>,
+        stop_line: Option<String>,
+    ) -> PyResult<()> {
+        let lights = lights.into_iter().map(ObjectId::from_raw).collect();
+        self.builder_mut()?
+            .set_traffic_lights(&lane.reference, lights, stop_line.map(ObjectId::from_raw))
+            .map_err(value_error)?;
+        self.invalidate();
+        Ok(())
+    }
+
+    /// The driving lanes a line painted from one point to the other is across, each with
+    /// the end it leaves its road by and how far back from it the line is: what
+    /// `add_stop_line` takes. A line in a junction is of the lane that ends before it.
+    fn lanes_across(
+        &mut self,
+        from_: (f64, f64, f64),
+        to: (f64, f64, f64),
+    ) -> PyResult<Vec<(PyLaneRef, &'static str, f64)>> {
+        let ways = self.approaches()?;
+        let line = [from_, to].map(|(x, y, z)| Point3::new(x, y, z));
+        let across = ways.across(line).into_iter().map(|(index, station)| {
+            let way = &ways.0[index];
+            let reference = way.lane.clone();
+            (
+                PyLaneRef { reference },
+                way.end.as_str(),
+                way.setback(station),
+            )
+        });
+        Ok(across.collect())
+    }
+
+    /// The driving lanes a traffic light is for, by where it is and the way it looks: those
+    /// of the road it looks at that stop nearest before it. `position` is the middle of its
+    /// housing's lower edge, and `looks` a direction in plan. There are none for a light as
+    /// low as those for people on foot are.
+    fn lanes_facing(
+        &mut self,
+        position: (f64, f64, f64),
+        looks: (f64, f64),
+    ) -> PyResult<Vec<PyLaneRef>> {
+        let long = looks.0.hypot(looks.1);
+        if !(long.is_finite() && long > 0.0) {
+            return Err(PyValueError::new_err("a light looks somewhere"));
+        }
+        let ways = self.approaches()?;
+        let foot = Point3::new(position.0, position.1, position.2);
+        let of = ways.before(foot, &[[looks.0 / long, looks.1 / long]]);
+        let lane = |index: usize| PyLaneRef {
+            reference: ways.0[index].lane.clone(),
+        };
+        Ok(of.into_iter().map(lane).collect())
     }
 
     /// Records that `yielding` gives way to `right_of_way`.
@@ -3413,6 +3475,9 @@ impl PyMap {
                 held.set_item("code", code)?;
                 held.set_item("lanes", lanes)?;
                 held.set_item("lines", lines)?;
+                if let MapObjectKind::TrafficLight { head } = &object.kind {
+                    held.set_item("height", head.height)?;
+                }
                 Ok(held)
             })
             .collect()
@@ -3559,6 +3624,11 @@ impl PyMap {
 }
 
 impl PyMap {
+    fn approaches(&mut self) -> PyResult<Approaches> {
+        self.ensure_built()?;
+        Approaches::of(self.built.as_ref().expect("just built")).map_err(value_error)
+    }
+
     fn invalidate(&mut self) {
         self.built = None;
         self.fingerprint = None;

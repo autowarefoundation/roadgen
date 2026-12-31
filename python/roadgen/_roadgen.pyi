@@ -249,6 +249,19 @@ class Map:
         lanes: Sequence[LaneRef],
         stop_line: Optional[str] = None,
     ) -> None: ...
+    def set_traffic_lights(
+        self, lane: LaneRef, lights: Sequence[str], stop_line: Optional[str] = None
+    ) -> None:
+        """Says which lights and which stop line a lane is under, instead of whatever it was
+        under before; with no lights it is under none."""
+    def lanes_across(self, from_: Point, to: Point) -> list[tuple[LaneRef, str, float]]:
+        """The driving lanes a line painted from one point to the other is across, each with
+        the `end` it leaves its road by and the `setback` of the line from there: what
+        `add_stop_line` takes. A line in a junction is of the lane that ends before it."""
+    def lanes_facing(self, position: Point, looks: tuple[float, float]) -> list[LaneRef]:
+        """The driving lanes a traffic light is for, by the middle of its housing's lower
+        edge and the way it looks in plan: those of the road it looks at that stop nearest
+        before it. None for a light as low as those for people on foot are."""
     def add_right_of_way(
         self,
         right_of_way: Sequence[LaneRef],
@@ -966,7 +979,8 @@ class Map:
     def road_ids(self) -> list[str]: ...
     def objects(self) -> list[dict[str, Any]]:
         """The stop lines, crosswalks, signs, lights and barriers: `id`, `kind`, `code`,
-        `lanes`, and `lines`, of points: one point, one line, or a crosswalk's two edges."""
+        `lanes`, and `lines`, of points: one point, one line, or a crosswalk's two edges. A light has the
+        `height` of its housing, whose lower edge the line is."""
     def lane_ids(self) -> list[str]: ...
     def connections(self) -> list[tuple[str, str]]: ...
     def successors(self, lane: str) -> list[str]: ...

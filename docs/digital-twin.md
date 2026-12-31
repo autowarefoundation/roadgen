@@ -35,6 +35,7 @@ two, and what an agent needs to go round the loop of *look, change, look again*.
 | `roadgen.renders` | pictures that are not made twice | numpy |
 | `roadgen.blender` | that scene in Blender, and rendered | the `bpy` package, or a `blender` |
 | `roadgen.evaluate`, `roadgen.fitting` | numbers from observations, and back | numpy |
+| `roadgen.mending` | lights, stop lines and crossings put where a log saw them | numpy |
 | `roadgen.observations`, `roadgen.evaluation` | what a log saw, and a map against all of it | numpy, Pillow for files |
 | `roadgen.appearance` | photographs, laid on the scene | numpy, Pillow |
 | `roadgen.project` | all of it as a folder | nothing |
@@ -687,6 +688,55 @@ There are also `elevation`, `stop_line`, `crosswalk`, `light`, `object`, `markin
 What is given is in a `frame`: `map`, `autoware`, `wgs84`, `unreal`, `vehicle` with the time
 and the sensor's `mount`, or any other by its `Transform`. What is kept is in the map's, and
 says what it came in. Between two poses more than a second apart nothing is placed.
+
+### What stands at the road, from what was detected
+
+A map that has no lights, stop lines or crossings, or has them elsewhere, is given them from
+the detections of a log:
+
+```python
+from roadgen.mending import mend
+
+seen.light(Transform.from_rpy(place, yaw=the_way_it_looks), time=t, source="camera")
+seen.stop_line([a, b], time=t, source="camera")
+seen.crosswalk(outline, time=t, source="camera")
+
+with project.transaction():
+    report = mend(project.map, seen)
+```
+
+Detections are brought together first. A thing is what was seen at `sightings` moments, three
+if nothing is said, and from a `share` of the places it was in view from; two that are seen
+at one moment are two things. The nearest of the map within `reach` is what it is, and is
+moved if it is off by more than `tolerance`, with the model that stands for it. What the map
+has not is added: a stop line for the lanes it is across, and a light for the lanes it looks
+at, by the rules that a survey is read by. `Map.lanes_across` and `Map.lanes_facing` are those
+by themselves, and `Map.set_traffic_lights` says what a lane is under.
+
+Each of `report["changes"]` says what was done and on how many sightings: `added`, `moved`,
+`kept`, `left` with the reason, or `unseen` for what the vehicle had before it again and again
+and saw nothing of. That is told and never taken away, for something may have been in the
+way. `report["shift"]` is there when everything is off the same way: then it is as likely the
+log that is off, and the poses are to be looked at before the map is.
+
+Give the way a light looks if the detector knows it. If not, it is worked out from where it was
+seen from and where not, for one that looks straight at a lane, and is now and then wrong
+where the lights of a junction are seen from the side. A light as low as those for people on
+foot is left out. Signs are not mended. A crossing that is of a road is only moved along it.
+
+Tried on two places of 250 m as PLATEAU has them, a third of the things taken away and a third
+moved by 1 to 3 m, with made-up detections of those same things (0.1 m and more of noise, 3 in
+10 missed, false ones between), eight drives of each kind. Of what was seen three times or
+more this many are within 0.6 m of where they were, and how many there are too many:
+
+| | the way it looks is told | not told | not told, and 4 in 10 things hidden from each pass |
+| --- | --- | --- | --- |
+| Lights | 172 of 172, 1 | 168 of 172, 4 | 150 of 169, 14 |
+| Stop lines | 231 of 231, 0 | 231 of 231, 1 | 207 of 207, 0 |
+| Crossings | 162 of 165, 0 | 164 of 165, 0 | 147 of 148, 0 |
+
+The lights and stop lines that are where they were are all for the lanes they were for. No
+real log has been tried.
 
 ### All of it at once
 

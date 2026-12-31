@@ -15,13 +15,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
+use roadgen_core::approach::{Approaches, SAME_ROAD};
 use roadgen_core::builder::{LaneRef, MapBuilder};
 use roadgen_core::geometry::plan::segments_cross;
 use roadgen_core::geometry::Point3;
 use roadgen_core::id::{ObjectId, RoadId};
 use roadgen_core::map::Map;
-use roadgen_core::semantics::{LaneType, SemanticClass};
-use roadgen_core::topology::{LaneEnd, RoadLinkTarget};
+use roadgen_core::semantics::SemanticClass;
 use roadgen_core::trace::{IrRef, Relation, Trace};
 
 use crate::frame::Frame;
@@ -43,6 +43,11 @@ fn dot(a: Plan, b: Plan) -> f64 {
 /// A quarter turn to the left.
 fn left_of(a: Plan) -> Plan {
     [-a[1], a[0]]
+}
+
+fn unit(a: Plan) -> Plan {
+    let long = a[0].hypot(a[1]).max(1e-12);
+    a.map(|value| value / long)
 }
 
 fn plan(at: Point3) -> Plan {
@@ -104,6 +109,13 @@ struct Bar {
 }
 
 impl Bar {
+    fn ends(&self) -> [Point3; 2] {
+        [-0.5, 0.5].map(|share| {
+            let by = self.along.map(|value| value * share * self.length);
+            Point3::new(self.middle.x + by[0], self.middle.y + by[1], self.middle.z)
+        })
+    }
+
     /// The smallest rectangle round some points that lies along one of their hull's sides;
     /// here one of the sides of the shape itself, which paint has straight ones of.
     fn round(points: &[Point3], sides: &[[Plan; 2]]) -> Option<Bar> {
@@ -397,220 +409,6 @@ fn housing(polygons: &[&Vec<Point3>]) -> Option<Head> {
     })
 }
 
-/// A driving lane of a road, the way it is driven.
-struct Way {
-    lane: LaneRef,
-    end: LaneEnd,
-    line: Vec<Point3>,
-    length: f64,
-    /// Whether it ends at a junction.
-    stops: bool,
-    /// Where along it the stop line is that was found for it, and that line.
-    line_at: Option<(f64, ObjectId)>,
-}
-
-/// Where a line is met: how far along, the way it goes there and its height.
-struct Met {
-    station: f64,
-    going: Plan,
-    at: Point3,
-}
-
-impl Way {
-    fn direction_at_end(&self) -> Plan {
-        let [.., a, b] = self.line[..] else {
-            return [1.0, 0.0];
-        };
-        unit(minus(plan(b), plan(a)))
-    }
-
-    /// Where it goes over a bar, itself or carried on for `beyond` metres past its end.
-    fn over(&self, bar: &Bar, beyond: f64) -> Option<Met> {
-        let half = bar.along.map(|value| value * bar.length / 2.0);
-        let middle = plan(bar.middle);
-        let mut station = 0.0;
-        let mut found: Option<Met> = None;
-        let last = *self.line.last()?;
-        let ahead = self.direction_at_end().map(|value| value * beyond);
-        let past = Point3::new(last.x + ahead[0], last.y + ahead[1], last.z);
-        let points: Vec<Point3> = self.line.iter().copied().chain([past]).collect();
-        for pair in points.windows(2) {
-            let (a, b) = (plan(pair[0]), plan(pair[1]));
-            let step = minus(b, a);
-            let long = step[0].hypot(step[1]);
-            if long < 1e-9 {
-                continue;
-            }
-            // a + t·step = middle + u·half
-            let across = step[0] * half[1] - step[1] * half[0];
-            if across.abs() > 1e-9 {
-                let to = minus(middle, a);
-                let t = (to[0] * half[1] - to[1] * half[0]) / across;
-                let u = (to[0] * step[1] - to[1] * step[0]) / across;
-                if (0.0..=1.0).contains(&t) && u.abs() <= 1.0 {
-                    found = Some(Met {
-                        station: station + t * long,
-                        going: unit(step),
-                        at: pair[0].lerp(pair[1], t),
-                    });
-                }
-            }
-            station += long;
-        }
-        found.filter(|met| (met.at.z - bar.middle.z).abs() < SAME_ROAD)
-    }
-}
-
-fn unit(a: Plan) -> Plan {
-    let long = a[0].hypot(a[1]).max(1e-12);
-    a.map(|value| value / long)
-}
-
-/// How far paint is above or below the road it is on at most, metres. The roads read are
-/// smoothed, and what goes over another is further away.
-const SAME_ROAD: f64 = 2.0;
-
-/// How far past the end of its road paint for it is, metres: a junction of the map begins
-/// where its roads part, and that may be before the paint.
-const INTO_JUNCTION: f64 = 12.0;
-
-/// How low the lights for vehicles hang over the road at least, metres. Those for people on
-/// foot are at some 2.5 m, and those for vehicles over 4.5 m, or 3.5 m at the narrowest.
-const OVER_VEHICLES: f64 = 3.4;
-
-/// How far ahead of where one stops the light one stops for is at most, metres.
-const FAR_SIDE: f64 = 60.0;
-
-/// How far to the side of a lane a light for it is at most, metres, where one stops: over
-/// the other lanes of the road, or at the kerb. Further ahead it may be further aside.
-const BESIDE: f64 = 15.0;
-
-/// How many metres ahead a metre back is as good as: a light is seldom behind where one
-/// stops for it, and one is as a rule across the junction.
-const PASSED: f64 = 8.0;
-
-/// How many metres further away one that looks square to where it is for is as good as.
-const ASKEW: f64 = 40.0;
-
-struct Ways(Vec<Way>);
-
-impl Ways {
-    fn of(map: &Map) -> Result<Ways, ImportError> {
-        let sampling = map.metadata.sampling;
-        let mut out = Vec::new();
-        for lane in map.lanes.iter() {
-            let Some(road) = map.road(&lane.road) else {
-                continue;
-            };
-            if road.junction.is_some() || lane.lane_type != LaneType::Driving {
-                continue;
-            }
-            let travel = lane
-                .travel_geometry(sampling)
-                .map_err(ImportError::invalid)?;
-            let line = (travel.centerline.to_polyline(sampling)).map_err(ImportError::invalid)?;
-            let line = line.points().to_vec();
-            let steps = line.windows(2).map(|pair| {
-                let step = minus(plan(pair[1]), plan(pair[0]));
-                step[0].hypot(step[1])
-            });
-            let end = lane.direction.exit_end();
-            let next = match end {
-                LaneEnd::End => &road.link.successor,
-                LaneEnd::Start => &road.link.predecessor,
-            };
-            out.push(Way {
-                lane: LaneRef::new(lane.road.clone(), lane.index),
-                end,
-                length: steps.sum(),
-                line,
-                stops: matches!(next, Some(RoadLinkTarget::Junction(_))),
-                line_at: None,
-            });
-        }
-        Ok(Ways(out))
-    }
-
-    /// The lanes a light is for: all those of the road, one way, whose place to stop is the
-    /// nearest before it.
-    fn before(&self, head: &Head) -> Vec<usize> {
-        let mut best: Option<(f64, &Way)> = None;
-        for way in &self.0 {
-            let Some((at, going)) = way.stop() else {
-                continue;
-            };
-            let away = minus(plan(head.foot), plan(at));
-            let (ahead, aside) = (dot(away, going), dot(away, left_of(going)).abs());
-            let above = head.foot.z - at.z;
-            // Where a road ends is only near where one stops on it: a light at the near
-            // side may stand before that, and one before a line that is drawn does not.
-            let before = match way.line_at {
-                Some(_) => 3.0,
-                None => 6.0,
-            };
-            let straight = (head.looks.iter())
-                .map(|&look| -dot(look, going))
-                .fold(-1.0, f64::max);
-            if straight < LOOKS_AT
-                || !(-before..=FAR_SIDE).contains(&ahead)
-                || aside > BESIDE + 0.35 * ahead.max(0.0)
-                || !(OVER_VEHICLES..=10.0).contains(&above)
-            {
-                continue;
-            }
-            let far = ahead.max(-PASSED * ahead) + 2.0 * aside + ASKEW * (1.0 - straight);
-            if best.is_none_or(|(held, _)| far < held) {
-                best = Some((far, way));
-            }
-        }
-        let Some((_, best)) = best else {
-            return Vec::new();
-        };
-        let same = |way: &Way| way.lane.road == best.lane.road && way.end == best.end;
-        (self.0.iter().enumerate())
-            .filter(|(_, way)| same(way) && way.stop().is_some())
-            .map(|(index, _)| index)
-            .collect()
-    }
-
-    /// Whether a light hangs lower than any for vehicles over the nearest road.
-    fn is_low(&self, head: &Head) -> bool {
-        let points = self.0.iter().flat_map(|way| &way.line);
-        let near = points.min_by(|a, b| {
-            let far = |at: &Point3| {
-                let away = minus(plan(*at), plan(head.foot));
-                dot(away, away)
-            };
-            far(a).total_cmp(&far(b))
-        });
-        near.is_some_and(|at| head.foot.z - at.z < OVER_VEHICLES)
-    }
-}
-
-/// The cosine of how far from straight at them a light looks at those it is for at most.
-const LOOKS_AT: f64 = 0.8;
-
-impl Way {
-    /// Where one stops on it, and the way one goes there: at the line drawn across it, or
-    /// where it ends at a junction.
-    fn stop(&self) -> Option<(Point3, Plan)> {
-        let end = *self.line.last()?;
-        let Some((station, _)) = self.line_at.as_ref() else {
-            return self.stops.then(|| (end, self.direction_at_end()));
-        };
-        let mut left = *station;
-        for pair in self.line.windows(2) {
-            let step = minus(plan(pair[1]), plan(pair[0]));
-            let long = step[0].hypot(step[1]);
-            if left <= long && long > 1e-9 {
-                return Some((pair[0].lerp(pair[1], left / long), unit(step)));
-            }
-            left -= long;
-        }
-        Some((end, self.direction_at_end()))
-    }
-}
-
 /// Puts what is beside the road, on it and round it on the map: what an export has a word
 /// for on the builder, and the models in the town, if there is a folder for them.
 #[allow(clippy::too_many_arguments)]
@@ -738,7 +536,7 @@ fn on_the_road<'a>(
     }
     let map = builder.clone().finish().map_err(ImportError::invalid)?;
     let map = map.as_map();
-    let mut ways = Ways::of(map)?;
+    let mut ways = Approaches::of(map).map_err(ImportError::invalid)?;
 
     // The line of a lane is the one furthest along it.
     let mut lines: BTreeMap<usize, (f64, &str)> = BTreeMap::new();
@@ -746,13 +544,8 @@ fn on_the_road<'a>(
     for (thing, .., polygons) in of(Kind::StopLine) {
         for bar in bars(polygons).iter().filter(|bar| bar.length > 1.5) {
             drawn += 1;
-            let over = ways.0.iter().enumerate().filter_map(|(index, way)| {
-                let beyond = if way.stops { INTO_JUNCTION } else { 0.0 };
-                let met = way.over(bar, beyond)?;
-                (dot(met.going, bar.along).abs() < 0.5).then_some((index, met.station))
-            });
             let mut any = false;
-            for (index, station) in over {
+            for (index, station) in ways.across(bar.ends()) {
                 any = true;
                 let held = lines.entry(index).or_insert((station, &thing.id));
                 if station > held.0 {
@@ -764,11 +557,11 @@ fn on_the_road<'a>(
     }
     for (index, (station, source)) in &lines {
         let way = &mut ways.0[*index];
-        let setback = (way.length - station).max(0.0);
+        let setback = way.setback(*station);
         let id = (builder.add_stop_line_at(&way.lane, way.end, setback))
             .map_err(ImportError::invalid)?;
         trace.link(id.clone(), format!("furniture:{source}"), Relation::Part);
-        way.line_at = Some((station.min(way.length), id));
+        way.stop_at(*station, id);
     }
     if drawn > 0 {
         notes.note(format!(
@@ -815,11 +608,11 @@ fn on_the_road<'a>(
             strange += 1;
             continue;
         };
-        if ways.is_low(&head) {
+        if ways.is_low(head.foot) {
             low += 1;
             continue;
         }
-        let lanes = ways.before(&head);
+        let lanes = ways.before(head.foot, &head.looks);
         let Some(&first) = lanes.first() else {
             strange += 1;
             continue;
@@ -855,8 +648,8 @@ fn on_the_road<'a>(
     let mut plain: BTreeMap<Vec<String>, (Vec<ObjectId>, Vec<LaneRef>)> = BTreeMap::new();
     for (index, lights) in lanes_lit {
         let way = &ways.0[index];
-        match &way.line_at {
-            Some((_, line)) => {
+        match way.stop_line() {
+            Some(line) => {
                 builder.add_traffic_light_rule(lights, Some(line.clone()), vec![way.lane.clone()]);
             }
             None => {
