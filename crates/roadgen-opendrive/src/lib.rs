@@ -1695,6 +1695,44 @@ impl<'a> Exporter<'a> {
         }))
     }
 
+    /// The middle of the stop line a light's rule stops this road's lanes at,
+    /// when the rule has one across a lane of this road the light governs: a
+    /// consumer stops traffic at the signal's `s` (CARLA builds its stop boxes
+    /// from it), and the housing may stand well before or past the line — over
+    /// the far side of the junction, say. A line a little past the road's end,
+    /// where the lanes enter their junction, is read at that end.
+    fn stop_line_of(&self, object: &MapObject, road: &Road) -> Option<Point3> {
+        if !object.kind.is_traffic_light() {
+            return None;
+        }
+        let on_road = |lane: &LaneId| {
+            object.lanes.contains(lane)
+                && self
+                    .map
+                    .lanes
+                    .get(lane)
+                    .is_some_and(|entry| entry.road == road.id)
+        };
+        self.map.rules.iter().find_map(|rule| {
+            let TrafficRule::TrafficLight {
+                lights, stop_lines, ..
+            } = rule
+            else {
+                return None;
+            };
+            if !lights.contains(&object.id) {
+                return None;
+            }
+            stop_lines.iter().find_map(|id| {
+                let line = self.map.objects.get(id)?;
+                if !line.lanes.iter().any(on_road) {
+                    return None;
+                }
+                self.span(line).map(|(middle, _)| middle)
+            })
+        })
+    }
+
     /// The signals on other roads that stop lanes of this one too, each where its
     /// lanes leave the road.
     fn signal_references(&self, road: &Road) -> Result<Vec<SignalReference>, ExportError> {
@@ -1751,18 +1789,20 @@ impl<'a> Exporter<'a> {
                 None => self.out_of_reach(object, road, centre)?,
             };
             let placement = told.or(found.as_ref());
+            // Left to itself, a light applies at its rule's stop line, which is
+            // where a consumer stops traffic for it; it stands where it is.
             let applies_at = placement
                 .and_then(|placement| placement.applies_at)
+                .or_else(|| match told {
+                    Some(_) => None,
+                    None => self.stop_line_of(object, road),
+                })
                 .unwrap_or(centre);
             let Some(applies) = road_coordinates::locate(self.map, road, applies_at) else {
                 continue;
             };
-            let stands = match placement {
-                Some(placement) => {
-                    road_coordinates::locate(self.map, road, placement.position).unwrap_or(applies)
-                }
-                None => applies,
-            };
+            let stands_at = placement.map_or(centre, |placement| placement.position);
+            let stands = road_coordinates::locate(self.map, road, stands_at).unwrap_or(applies);
             let mut country = None;
             let mut value = None;
             let mut unit = None;
