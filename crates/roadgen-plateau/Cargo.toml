@@ -1,0 +1,25 @@
+[package]
+name = "roadgen-plateau"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Reads Project PLATEAU's CityGML city models into the roadgen canonical IR"
+
+[dependencies]
+roadgen-core.workspace = true
+ll2-projection.workspace = true
+quick-xml.workspace = true
+spade.workspace = true
+base64.workspace = true
+serde_json.workspace = true
+# Older deliveries have their pictures in TIFF, which glTF does not.
+image = { workspace = true, features = ["tiff"] }
+
+[dev-dependencies]
+roadgen-carla.workspace = true
+roadgen-lanelet2.workspace = true
+roadgen-opendrive.workspace = true
+tempfile.workspace = true
