@@ -47,6 +47,8 @@ struct Level {
     height: Option<f32>,
     /// Whether the height is the land's, which a road is cut into or banked above.
     guessed: bool,
+    /// Whether it lies on the land, which is never a storey over itself however steep.
+    draped: bool,
     /// For a bridge with no height, the height of what it is over.
     under: Option<f32>,
     aloft: bool,
@@ -104,6 +106,7 @@ fn levels(
                 cell: cell as u32,
                 height: Some(height(shape.centre(cell)) as f32),
                 guessed: false,
+                draped: false,
                 under: None,
                 aloft: piece.aloft,
                 value: piece.value,
@@ -180,6 +183,7 @@ fn levels(
                     cell: cell as u32,
                     height,
                     guessed: true,
+                    draped: height.is_some(),
                     under,
                     aloft: piece.aloft,
                     value: piece.value,
@@ -204,6 +208,7 @@ fn levels(
 fn meet(a: &Level, b: &Level) -> bool {
     let over = |under: Option<f32>, z: f32| under.is_none_or(|under| f64::from(z - under) > CLEAR);
     match (a.height, b.height) {
+        _ if a.draped && b.draped => true,
         (Some(p), Some(q)) => {
             let step = if a.guessed || b.guessed { CLEAR } else { STEP };
             f64::from((p - q).abs()) < step
@@ -216,7 +221,8 @@ fn meet(a: &Level, b: &Level) -> bool {
 
 /// Whether two levels are a storey apart.
 fn apart(a: &Level, b: &Level) -> bool {
-    matches!((a.height, b.height), (Some(p), Some(q)) if f64::from((p - q).abs()) > CLEAR)
+    !(a.draped && b.draped)
+        && matches!((a.height, b.height), (Some(p), Some(q)) if f64::from((p - q).abs()) > CLEAR)
 }
 
 /// The heights of the parts of a sheet that have none of their own, a bridge for the

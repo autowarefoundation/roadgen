@@ -20,6 +20,7 @@ use roadgen_core::units::PositiveWidth;
 use crate::frame::Frame;
 use crate::gml::{Road, Use};
 use crate::graph::{apart, between, Graph, Stretch, SHORTEST};
+use crate::hill::gaps;
 use crate::levels::{self, Piece, Storey};
 use crate::surface::{Grid, Ring};
 use crate::{ImportError, Notes};
@@ -39,7 +40,7 @@ const WITH_FOOTWAYS: f64 = 12.0;
 /// bus station or a car park, which has a way across it and not lanes.
 const WIDEST_ROAD: f64 = 34.0;
 /// What the name of a road in a tunnel ends with.
-pub const TUNNEL: &str = "/tunnel";
+const TUNNEL: &str = "/tunnel";
 /// The widest strip between the two halves of a dual carriageway.
 const MEDIAN: f64 = 12.0;
 /// How far beyond an area its roads are looked at, so that the edge of the area does
@@ -115,9 +116,20 @@ struct Planned {
     /// The driving lanes each way, rightmost first, by their place in the spec.
     lanes: [Vec<usize>; 2],
     source: usize,
+    /// The width of its carriageway, metres.
+    width: f64,
+    /// Whether all of it is in a tunnel.
     tunnel: bool,
+    /// Where it goes through a hill, from and to which stations.
+    bores: Vec<[f64; 2]>,
     /// What to make of a tunnel that does not hold as it is, and its junctions then.
     deep: Option<(RoadSpec, [Option<usize>; 2])>,
+}
+
+impl Planned {
+    fn dug(&self) -> bool {
+        self.tunnel || !self.bores.is_empty()
+    }
 }
 
 /// A storey once its middle lines are taken.
@@ -319,10 +331,11 @@ pub fn lay_out(
     // height of the street it comes up through what is over it.
     let mut spoiled = 0;
     let mut loose = 0;
+    let mut surfaced = 0;
     let builder = loop {
         let mut said = Notes::default();
         let builder = built(&planned, &metadata, &mut said)?;
-        let wrong = if planned.iter().any(|plan| plan.tunnel) {
+        let wrong = if planned.iter().any(Planned::dug) {
             spoilt(&builder, &planned, ground)?
         } else {
             Vec::new()
@@ -341,11 +354,27 @@ pub fn lay_out(
                 spoiled += 1;
                 return false;
             };
+            let before = plan.junctions;
             (plan.spec, plan.junctions) = (spec, junctions);
-            loose += 1;
+            loose += usize::from(plan.tunnel && plan.junctions != before);
+            surfaced += usize::from(!plan.tunnel);
+            plan.bores.clear();
             true
         });
     };
+    let bores: usize = planned.iter().map(|plan| plan.bores.len()).sum();
+    if bores > 0 {
+        notes.note(format!(
+            "{bores} tunnels are where a road is drawn over a hill it could not climb, and \
+             go straight from the one side to the other; the model does not say so"
+        ));
+    }
+    if surfaced > 0 {
+        notes.note(format!(
+            "{surfaced} roads go up over a hill as they are drawn, for a tunnel through it \
+             would have too little over it"
+        ));
+    }
     if loose > 0 {
         notes.note(format!(
             "{loose} pieces of tunnel are joined to nothing at the mouth: the model has the \
@@ -383,7 +412,12 @@ fn built(
             let length = (plan.spec.reference_line.horizontal_length())
                 .map_err(|error| ImportError::Invalid(error.to_string()))?;
             builder
-                .add_tunnel(vec![RoadSpan::new(id, 0.0, length)], bore())
+                .add_tunnel(vec![RoadSpan::new(id.clone(), 0.0, length)], bore())
+                .map_err(refused)?;
+        }
+        for [from, to] in &plan.bores {
+            builder
+                .add_tunnel(vec![RoadSpan::new(id.clone(), *from, *to)], bored_through())
                 .map_err(refused)?;
         }
     }
@@ -414,7 +448,7 @@ fn spoilt(
     Ok((planned.iter().enumerate())
         .filter(|(_, plan)| {
             let name = plan.spec.name.as_deref().unwrap_or_default();
-            plan.tunnel && said.contains(name)
+            plan.dug() && said.contains(name)
         })
         .map(|(index, _)| index)
         .collect())
@@ -427,6 +461,14 @@ fn bore() -> TunnelSpec {
         // Its walls stand in what is left between the two halves of the road.
         walkway: 0.0,
         ..TunnelSpec::default()
+    }
+}
+
+/// The kind of tunnel that goes through a hill.
+fn bored_through() -> TunnelSpec {
+    TunnelSpec {
+        form: TunnelForm::Bored,
+        ..bore()
     }
 }
 
@@ -446,6 +488,13 @@ const UNDER: f64 = 3.0;
 /// How far under the ground the road of a tunnel is, metres: its height, its lining and
 /// a metre of cover.
 const COVER: f64 = 6.6;
+/// How steeply the road of a tunnel goes down from its mouth, rise over run.
+const SLOPE: f64 = 0.08;
+/// How far over the road of a tunnel the ground is where it goes in: its height and its
+/// lining.
+const ROOF: f64 = 5.7;
+/// How far over the ground a road is that is on a bridge, metres.
+const CLEAR_OF: f64 = 2.5;
 
 /// What a tunnel has over it.
 struct Above<'a> {
@@ -481,8 +530,7 @@ impl Above<'_> {
 
     /// A tunnel's line with its middle far enough under what is over it, as far as a
     /// slope a road has gets it there from the ends that are a mouth.
-    fn dipped(&self, line: &Curve3, mouths: [bool; 2]) -> Option<Curve3> {
-        const SLOPE: f64 = 0.08;
+    fn dipped(&self, line: &Curve3, mouths: [bool; 2], slope: f64) -> Option<Curve3> {
         let mut points = (line.to_polyline(SamplingConfig::default()).ok()?)
             .points()
             .to_vec();
@@ -508,18 +556,18 @@ impl Above<'_> {
             .collect();
         for index in 1..deep.len() {
             deep[index] =
-                deep[index].min(deep[index - 1] + SLOPE * (along[index] - along[index - 1]));
+                deep[index].min(deep[index - 1] + slope * (along[index] - along[index - 1]));
         }
         for index in (1..deep.len()).rev() {
             deep[index - 1] =
-                deep[index - 1].min(deep[index] + SLOPE * (along[index] - along[index - 1]));
+                deep[index - 1].min(deep[index] + slope * (along[index] - along[index - 1]));
         }
         let ends = [points.first()?.z, points.last()?.z];
         for ((point, at), deep) in points.iter_mut().zip(&along).zip(deep) {
             let reached = [(0, *at), (1, length - at)]
                 .into_iter()
                 .filter(|(end, _)| mouths[*end])
-                .map(|(end, away)| ends[end] - SLOPE * away)
+                .map(|(end, away)| ends[end] - slope * away)
                 .fold(f64::NEG_INFINITY, f64::max);
             point.z = deep.max(reached);
         }
@@ -688,7 +736,7 @@ fn sink(
             .map(|at| above.ground([at.x, at.y]).map(|ground| ground - COVER));
         let depth = [p.unwrap_or(a), q.unwrap_or(b)];
         plan.deep = sunk_to(line, [0.0; 2], depth)
-            .and_then(|line| above.dipped(&line, [false; 2]))
+            .and_then(|line| above.dipped(&line, [false; 2], SLOPE))
             .map(|line| RoadSpec {
                 reference_line: line,
                 ..plan.spec.clone()
@@ -725,7 +773,8 @@ fn sink(
         else {
             continue;
         };
-        let line = (above.dipped(&line, nodes.map(|node| mouths.contains(&node)))).unwrap_or(line);
+        let line =
+            (above.dipped(&line, nodes.map(|node| mouths.contains(&node)), SLOPE)).unwrap_or(line);
         let mut spec = plan.spec.clone();
         spec.reference_line = line;
         if holds(&spec, metadata) {
@@ -749,6 +798,9 @@ fn tunnels(
     notes: &mut Notes,
 ) {
     const FURTHEST: f64 = 600.0;
+    /// The narrowest road there is a tunnel for, metres.
+    const NARROWEST: f64 = 5.0;
+    let alike = |a: f64, b: f64| a.min(b) > 0.6 * a.max(b);
     /// How far short of the road's end the tunnel begins, for the two to be joined.
     const MOUTH: f64 = 4.0;
     struct End {
@@ -772,7 +824,9 @@ fn tunnels(
                 (above.ground([at.x + out[0] * away, at.y + out[1] * away]))
                     .is_some_and(|ground| ground > at.z + UNDER)
             });
-            if plan.junctions[end].is_none() && covered && !plan.tunnel {
+            // A lane that ends at the foot of a hill is a dead end.
+            let wide = plan.width >= NARROWEST;
+            if plan.junctions[end].is_none() && covered && wide && !plan.tunnel {
                 ends.push(End { road, end, at, out });
             }
         }
@@ -796,7 +850,8 @@ fn tunnels(
             if (3.0 * MOUTH..FURTHEST).contains(&away)
                 && facing < -0.94
                 && ahead > 0.0
-                && aside < 4.0 + 0.08 * away
+                && aside < 4.0 + 0.15 * away
+                && alike(planned[one.road].width, planned[other.road].width)
                 && (one.at.z - other.at.z).abs() < 0.08 * away
             {
                 pairs.push((away + 10.0 * aside, a, b));
@@ -817,14 +872,22 @@ fn tunnels(
         let (Some(line), Some((lanes, driving))) = (under(from, to, MOUTH), bare(like)) else {
             continue;
         };
-        let line = above.dipped(&line, [true; 2]).unwrap_or(line);
+        // Should there be too little over it, down as steeply as there is a road at all.
+        let steeper = above.dipped(&line, [true; 2], 1.5 * SLOPE);
+        let line = above.dipped(&line, [true; 2], SLOPE).unwrap_or(line);
         let mut spec = RoadSpec::new(line, lanes);
         spec.road_type = like.spec.road_type;
         spec.name = (like.spec.name.as_ref()).map(|name| format!("{name}{TUNNEL}"));
         if !holds(&spec, metadata) {
             continue;
         }
-        let source = like.source;
+        let deep = steeper
+            .map(|line| RoadSpec {
+                reference_line: line,
+                ..spec.clone()
+            })
+            .filter(|spec| holds(spec, metadata));
+        let (source, width) = (like.source, like.width);
         let mouths = [*junctions, *junctions + 1];
         *junctions += 2;
         for (end, junction) in [from, to].into_iter().zip(mouths) {
@@ -835,8 +898,10 @@ fn tunnels(
             junctions: mouths.map(Some),
             lanes: driving,
             source,
+            width,
             tunnel: true,
-            deep: None,
+            bores: Vec::new(),
+            deep: deep.map(|spec| (spec, mouths.map(Some))),
         });
         (taken[a], taken[b]) = (true, true);
         dug += 1;
@@ -1265,6 +1330,7 @@ struct Counts {
     shapeless: usize,
     rings: usize,
     squares: usize,
+    bridges: usize,
 }
 
 impl Counts {
@@ -1284,6 +1350,13 @@ impl Counts {
             ));
         } else if self.roads > 0 {
             notes.note("the model does not say which roads are one-way; all are read as two-way");
+        }
+        if self.bridges > 0 {
+            notes.note(format!(
+                "in {} places a road is drawn over a valley it could not go down into, and \
+                 goes straight over it as on a bridge; the model does not say so",
+                self.bridges
+            ));
         }
         if self.single > 0 {
             notes.note(format!(
@@ -1492,15 +1565,40 @@ fn plan(
         Some("1") => RoadType::Motorway,
         _ => RoadType::Town,
     };
-    let spec = [4.0, 8.0, 16.0, 30.0].into_iter().find_map(|spread| {
-        let points = reference(&line, spread, shift, heights)?;
-        let mut spec = RoadSpec::new(Curve3::polyline(points).ok()?, lanes.clone());
-        spec.road_type = road_type;
-        let mut trial = MapBuilder::new(metadata.clone());
-        trial.add_road(spec.clone()).ok()?;
-        trial.finish().ok()?.validate().ok()?;
-        Some(spec)
-    })?;
+    let laid_out = |through: Option<[bool; 2]>| {
+        [4.0, 8.0, 16.0, 30.0].into_iter().find_map(|spread| {
+            let (points, Through { bored, bridges }) =
+                reference(&line, spread, shift, heights, through)?;
+            if through.is_some() && bored.is_empty() && bridges == 0 {
+                return None;
+            }
+            let mut spec = RoadSpec::new(Curve3::polyline(points).ok()?, lanes.clone());
+            spec.road_type = road_type;
+            let length = spec.reference_line.horizontal_length().ok()?;
+            let bores: Vec<[f64; 2]> = (bored.into_iter())
+                .map(|ends| ends.map(|part| part * length))
+                .collect();
+            let mut trial = MapBuilder::new(metadata.clone());
+            let id = trial.add_road(spec.clone()).ok()?;
+            for [from, to] in &bores {
+                (trial.add_tunnel(vec![RoadSpan::new(id.clone(), *from, *to)], bored_through()))
+                    .ok()?;
+            }
+            trial.finish().ok()?.validate().ok()?;
+            Some((spec, bores, bridges))
+        })
+    };
+    let (over, ..) = laid_out(None)?;
+    // Under the hills it is drawn over, or over them after all if that does not hold.
+    // LOD3 has the height of the road itself.
+    let through = (laid.lod < 3).then(|| laid_out(Some(junctions.map(|it| it.is_some()))));
+    let (spec, bores, deep) = match through.flatten() {
+        Some((spec, bores, bridges)) => {
+            counts.bridges += bridges;
+            (spec, bores, Some((over, junctions)))
+        }
+        None => (over, Vec::new(), None),
+    };
     counts.roads += 1;
     counts.by_width += usize::from(stated.is_none());
     counts.one_way += usize::from(one_way);
@@ -1512,14 +1610,31 @@ fn plan(
         junctions,
         lanes: driving,
         source: 0,
+        width,
         tunnel: false,
-        deep: None,
+        bores,
+        deep,
     })
+}
+
+/// Where a road does not lie on the ground it is drawn on.
+#[derive(Default)]
+struct Through {
+    /// Where it is in a tunnel, as parts of its length.
+    bored: Vec<[f64; 2]>,
+    /// How many valleys it goes over.
+    bridges: usize,
 }
 
 /// A reference line along the middle of a stretch, `shift` metres to its left, with
 /// the steps of the grid smoothed out of it over `spread` metres.
-fn reference(line: &[Plan], spread: f64, shift: f64, heights: &Heights<'_>) -> Option<Vec<Point3>> {
+fn reference(
+    line: &[Plan],
+    spread: f64,
+    shift: f64,
+    heights: &Heights<'_>,
+    through: Option<[bool; 2]>,
+) -> Option<(Vec<Point3>, Through)> {
     let mut stations = vec![0.0];
     for pair in line.windows(2) {
         stations.push(stations[stations.len() - 1] + apart(pair[0], pair[1]));
@@ -1553,16 +1668,51 @@ fn reference(line: &[Plan], spread: f64, shift: f64, heights: &Heights<'_>) -> O
 
     // The heights, smoothed the same way: a road does not climb over what a survey
     // point beside it stands on.
-    let raw: Vec<Option<f64>> = even.iter().map(|&at| heights.at(at)).collect();
+    let mut raw: Vec<Option<f64>> = even.iter().map(|&at| heights.at(at)).collect();
+    let mut found = Vec::new();
+    let ground = bridged(&raw);
+    if let Some(joined) = through {
+        found = gaps(&ground, step, joined);
+        for hill in &found {
+            let ends = [hill.points.start, hill.points.end - 1];
+            let known = [0, 1].map(|end| hill.known[end].then(|| ground[ends[end]]));
+            raw[hill.points.clone()].fill(None);
+            for (end, at) in ends.into_iter().enumerate() {
+                raw[at] = known[end].or(known[1 - end]);
+            }
+        }
+    }
     let known = bridged(&raw);
     let as_plan: Vec<Plan> = known.iter().map(|&z| [z, 0.0]).collect();
     let level = smoothed(&as_plan, 10.0 / step);
-    Some(
-        plan.iter()
-            .enumerate()
-            .map(|(piece, at)| Point3::new(at[0], at[1], level[piece * count / pieces][0]))
-            .collect(),
-    )
+    // In the open up to where there is room over it for a tunnel.
+    let mut bored = Vec::new();
+    let mut bridges = 0;
+    for hill in found {
+        // And on a bridge where it is as far over it.
+        let mut over = false;
+        for at in hill.points.clone() {
+            let high = level[at][0] - ground[at] > CLEAR_OF;
+            bridges += usize::from(high && !over);
+            over = high;
+        }
+        let covered = |at: &usize| ground[*at] >= level[*at][0] + ROOF;
+        let mut from = hill.points.start;
+        while let Some(start) = (from..hill.points.end).find(covered) {
+            let end = (start..hill.points.end)
+                .find(|at| !covered(at))
+                .unwrap_or(hill.points.end);
+            if (end - 1 - start) as f64 * step >= SHORTEST {
+                bored.push([start, end - 1].map(|at| at as f64 / count as f64));
+            }
+            from = end;
+        }
+    }
+    let points = (plan.iter())
+        .enumerate()
+        .map(|(piece, at)| Point3::new(at[0], at[1], level[piece * count / pieces][0]))
+        .collect();
+    Some((points, Through { bored, bridges }))
 }
 
 /// The heights with those between two that are known on a line from one to the other.

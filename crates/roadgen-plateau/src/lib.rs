@@ -30,6 +30,7 @@ mod error;
 mod frame;
 mod gml;
 mod graph;
+mod hill;
 mod levels;
 mod models;
 mod network;
@@ -394,8 +395,7 @@ fn assemble(mut held: gml::Document, options: &ReadOptions) -> Result<Imported, 
     )?;
     drop(locator);
     if let Some(tin) = land {
-        let buried = |road: &str| road.ends_with(network::TUNNEL);
-        let tin = bed::bed(tin, map.as_map(), &buried, &mut notes)?;
+        let tin = bed::bed(tin, map.as_map(), &mut notes)?;
         things::put_land(map.as_map_mut(), tin, "dem", &mut trace);
     }
     let it = map.as_map();

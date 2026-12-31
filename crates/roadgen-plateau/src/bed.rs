@@ -29,20 +29,22 @@ const CELL: f64 = 0.5;
 /// The most cells, past which the cells are made larger.
 const MOST_CELLS: f64 = 4e7;
 
-/// The land with the roads let into it. `buried` says which roads are in a tunnel, and
-/// are to stay under it.
-pub fn bed(
-    tin: Tin,
-    map: &Map,
-    buried: &dyn Fn(&str) -> bool,
-    notes: &mut Notes,
-) -> Result<Tin, ImportError> {
+/// The land with the roads let into it, but where they are in a tunnel.
+pub fn bed(tin: Tin, map: &Map, notes: &mut Notes) -> Result<Tin, ImportError> {
     let sampling = map.metadata.sampling;
     let mut strips: Vec<[Point3; 4]> = Vec::new();
     for lane in map.lanes.iter() {
-        if buried(lane.road.as_str()) {
-            continue;
-        }
+        // Which parts of the road are in a tunnel, out of the whole of it.
+        let buried: Vec<[f64; 2]> = (map.structures.iter())
+            .filter(|structure| structure.kind.tunnel().is_some())
+            .flat_map(|structure| &structure.carries)
+            .filter(|span| span.road == lane.road)
+            .filter_map(|span| {
+                let line = &map.road(&span.road)?.reference_line;
+                let length = line.horizontal_length().ok()?;
+                Some([span.from / length, span.to / length])
+            })
+            .collect();
         let sides = [&lane.left_boundary, &lane.right_boundary];
         let [Ok(left), Ok(right)] = sides.map(|side| side.to_polyline(sampling)) else {
             continue;
@@ -53,7 +55,19 @@ pub fn bed(
         let at = |side: &[Point3], index: usize| {
             side[(index * (side.len() - 1) + (count - 1) / 2) / (count - 1).max(1)]
         };
+        let run = |a: Point3, b: Point3| (b.x - a.x).hypot(b.y - a.y);
+        let length: f64 = (1..count).map(|i| run(at(left, i - 1), at(left, i))).sum();
+        let mut gone = 0.0;
         for index in 1..count {
+            let on = run(at(left, index - 1), at(left, index));
+            let middle = (gone + on / 2.0) / length;
+            gone += on;
+            if buried
+                .iter()
+                .any(|[from, to]| (*from..=*to).contains(&middle))
+            {
+                continue;
+            }
             strips.push([
                 at(left, index - 1),
                 at(right, index - 1),

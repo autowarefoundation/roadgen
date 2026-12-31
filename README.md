@@ -3094,15 +3094,16 @@ goes on beyond it is joined up underneath. Openings, bridges, street furniture a
 vegetation are not read.
 
 **Tunnels** are not a kind of thing PLATEAU's catalogue has, so they are worked out, in
-two ways. A road that `uro:sectionType` says is in a tunnel is made one: it is put far
+three ways. A road that `uro:sectionType` says is in a tunnel is made one: it is put far
 enough under the ground and the roads over it, and joined to the roads outside where
 those have come down to it. And where one road ends at the bottom of a cutting and
 another begins at the bottom of one in line with it, up to 600 m on, there is a tunnel
-between the two, whatever the model says. The second needs the terrain. `Map.structures`
-has them both, and `read_warnings()` says how many there are of each; **how deep they
-are, and where one that is only guessed runs, is not data**. A tunnel through a hill
-whose road the model draws over the hill, without saying it is in a tunnel, is not
-found.
+between the two, whatever the model says. And LOD1 and LOD2 draw a road that goes
+through a hill over the hill: where the ground along it rises or falls as no road does,
+the road goes straight from where the ground is even before to where it is even after,
+in a tunnel where the ground is over it and on a bridge where it is under it. The last
+two need the terrain. `Map.structures` has the tunnels, and `read_warnings()` says how many there are of each; **how deep they
+are, and where one that is only guessed runs, is not data**.
 
 PLATEAU's data is published under its own terms, which ask to be credited; what is
 made from it has to carry that credit on.

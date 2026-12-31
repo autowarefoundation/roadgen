@@ -388,10 +388,19 @@ fn tunnels(map: &Map) -> Vec<(String, f64)> {
 /// Level land ten metres up, with a cutting six metres deep along x at each end but
 /// not in the middle, where `through` is false.
 fn cut_land(through: bool) -> String {
-    let at = |x: f64, y: f64| {
+    ground(|x, y| {
         let cut = y.abs() < 8.0 && x.abs() < 120.0 && (through || x.abs() > 30.0);
-        [x, y, if cut { 4.0 } else { 10.0 }]
-    };
+        if cut {
+            4.0
+        } else {
+            10.0
+        }
+    })
+}
+
+/// Land as high as `height` says, on a grid of four metres.
+fn ground(height: impl Fn(f64, f64) -> f64) -> String {
+    let at = |x: f64, y: f64| [x, y, height(x, y)];
     let step = 4.0;
     let mut triangles = String::new();
     for column in -40..40 {
@@ -414,6 +423,33 @@ fn cut_land(through: bool) -> String {
          </gml:trianglePatches></gml:TriangulatedSurface></dem:tin></dem:TINRelief>\
          </dem:reliefComponent></dem:ReliefFeature>"
     )))
+}
+
+#[test]
+fn a_road_drawn_over_a_hill_goes_through_it_and_over_a_valley_on_a_bridge() {
+    // A ridge thirty metres high across the road, and a ditch eight deep beyond it.
+    let hills = ground(|x, _| match x {
+        x if x.abs() < 40.0 => 40.0,
+        x if (80.0..96.0).contains(&x) => 2.0,
+        _ => 10.0,
+    });
+    let roads = city(&road("long", &rectangle([-150.0, 150.0], [-4.0, 4.0], 0.0)));
+    let map = valid(from_strings(&[&roads, &hills], &around(300.0)).unwrap());
+    assert_eq!(through(&map), 1);
+    let line = line(map.roads.iter().next().unwrap());
+    assert!(line.iter().all(|at| (at.z - 10.0).abs() < 0.5), "{line:?}");
+    let spans: Vec<f64> = (map.structures.iter())
+        .filter(|structure| structure.kind.tunnel().is_some())
+        .flat_map(|structure| &structure.carries)
+        .map(|span| span.to - span.from)
+        .collect();
+    assert_eq!(spans.len(), 1);
+    assert!((70.0..90.0).contains(&spans[0]), "{spans:?}");
+    // Neither the hill nor the ditch is touched.
+    let surface = map.tin_surfaces.iter().next().unwrap();
+    let ground = surface.tin.locator();
+    assert!((ground.height_at(0.0, 0.0).unwrap() - 40.0).abs() < 0.1);
+    assert!((ground.height_at(88.0, 0.0).unwrap() - 2.0).abs() < 0.1);
 }
 
 #[test]
