@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use roadgen_core::builder::{LaneRef, LaneSpec, MapBuilder, RoadSpec};
 use roadgen_core::error::ValidationIssue;
 use roadgen_core::geometry::plan::{around, bounds, grown, overlap};
-use roadgen_core::geometry::{Curve3, Grid as Places, Point3};
+use roadgen_core::geometry::{Curve3, Grid as Places, Point3, SamplingConfig};
 use roadgen_core::id::{JunctionId, RoadId};
 use roadgen_core::map::MapMetadata;
 use roadgen_core::semantics::{BoundaryMarking, LaneType, MarkingColor, RoadMarking, RoadType};
@@ -26,7 +26,9 @@ use crate::gml::{Road, Use};
 use crate::graph::{apart, length, place, stations, Graph, Plan, Stretch, SHORTEST};
 use crate::hill::{levelled, Crossing};
 use crate::levels::{self, Piece, Storey};
+use crate::raise::{raise, Aloft};
 use crate::surface::{Grid, Ring};
+use crate::things::{land_about, put_land};
 use crate::tunnel::{bore, bored_through, sink, tunnels, Above, TUNNEL};
 use crate::{ImportError, Notes};
 
@@ -134,6 +136,8 @@ pub struct Planned {
     /// The width of its carriageway, metres.
     pub width: f64,
     pub structures: Vec<Carried>,
+    /// Where the model says it is on a bridge.
+    pub aloft: Vec<Aloft>,
     /// What to make of it if the map does not hold with it as it is. With nothing here
     /// it is left out.
     pub otherwise: Option<Attempt>,
@@ -177,6 +181,7 @@ struct Floor {
 }
 
 /// Lays the roads out and joins them, into a builder whose map is known to generate.
+/// The second is where the model says they are on a bridge.
 #[allow(clippy::too_many_arguments)]
 pub fn lay_out(
     roads: &[Road],
@@ -187,13 +192,13 @@ pub fn lay_out(
     metadata: MapMetadata,
     notes: &mut Notes,
     trace: &mut Trace,
-) -> Result<MapBuilder, ImportError> {
+) -> Result<(MapBuilder, Vec<RoadSpan>), ImportError> {
     let builder = MapBuilder::new(metadata.clone());
     let locator = ground.map(Tin::locator);
     let land = locator.as_ref();
     let laid = place_surfaces(roads, frame, circle)?;
     let Some(bounds) = extent(&laid, circle) else {
-        return Ok(builder);
+        return Ok((builder, Vec::new()));
     };
     let (width, height) = (bounds[2] - bounds[0], bounds[3] - bounds[1]);
     if width / cell * (height / cell) > MOST_CELLS {
@@ -337,6 +342,7 @@ pub fn lay_out(
                 counts.shapeless += 1;
                 continue;
             };
+            plan.aloft = aloft(&plan.spec, &grid, &laid);
             let id = &laid[source].road.id;
             let held = names.entry(id.clone()).or_default();
             let mark = if tunnel { TUNNEL } else { "" };
@@ -345,6 +351,7 @@ pub fn lay_out(
             planned.push(plan);
         }
     }
+    raise(&mut planned, junctions, &above, &metadata, notes);
     // The ground for a tunnel is the survey's, for what is over it is not in a cutting.
     sink(&mut planned, &mut junctions, &above, &metadata, notes);
     tunnels(&mut planned, &mut junctions, &above, &metadata, notes);
@@ -352,15 +359,55 @@ pub fn lay_out(
     counts.say(notes, laid.iter().any(|road| road.lod >= 2));
 
     let builder = settled(&mut planned, &metadata, ground, notes)?;
+    let mut bridges = Vec::new();
     for plan in &planned {
         let name = plan.spec.name.as_deref().unwrap_or_default();
+        bridges.extend(
+            (plan.aloft.iter()).map(|it| RoadSpan::new(RoadId::new(name), it.span[0], it.span[1])),
+        );
         trace.link(
             RoadId::new(name),
             format!("road:{}", laid[plan.source].road.id),
             Relation::Part,
         );
     }
-    Ok(builder)
+    Ok((builder, bridges))
+}
+
+/// Where the surfaces a road lies on are said to be on a bridge.
+fn aloft(spec: &RoadSpec, grid: &Grid, laid: &[Laid<'_>]) -> Vec<Aloft> {
+    let Ok(line) = spec.reference_line.to_polyline(SamplingConfig::default()) else {
+        return Vec::new();
+    };
+    let plan: Vec<Plan> = line.points().iter().map(|at| [at.x, at.y]).collect();
+    let mut out: Vec<Aloft> = Vec::new();
+    let mut open = false;
+    for (at, station) in plan.iter().zip(stations(&plan)) {
+        let on = (grid.over(*at))
+            .map(|over| &laid[over])
+            .filter(|on| on.road.aloft);
+        let Some(on) = on else {
+            open = false;
+            continue;
+        };
+        let surveyed = on.surfaces.iter().any(|facet| facet.heights.is_some());
+        match out.last_mut() {
+            Some(last) if open && (last.surveyed, last.viaduct) == (surveyed, on.road.viaduct) => {
+                last.span[1] = station;
+            }
+            last => {
+                // From where the one before it ends, if there is one.
+                let from = last.filter(|_| open).map_or(station, |last| last.span[1]);
+                out.push(Aloft {
+                    span: [from, station],
+                    viaduct: on.road.viaduct,
+                    surveyed,
+                });
+            }
+        }
+        open = true;
+    }
+    out
 }
 
 /// Files the heights of every fourth cell each way, which is enough for a road's slope.
@@ -489,6 +536,9 @@ pub fn holds(spec: &RoadSpec, structures: &[Carried], metadata: &MapMetadata) ->
         && trial.finish().is_ok_and(|map| map.validate().is_ok())
 }
 
+/// How far from the middle of a road the land is looked at for what it is in, metres.
+pub const NEAR: f64 = 5.0;
+
 /// The roads with a structure that a map is not valid with, in order.
 fn spoilt(
     builder: &MapBuilder,
@@ -496,13 +546,9 @@ fn spoilt(
     ground: Option<&Tin>,
 ) -> Result<Vec<usize>, ImportError> {
     let mut map = (builder.clone().finish()).map_err(ImportError::invalid)?;
-    if let Some(tin) = ground {
-        crate::things::put_land(
-            map.as_map_mut(),
-            tin.clone(),
-            "dem",
-            &mut Trace::imported(""),
-        );
+    let carried = (map.as_map().structures.iter()).flat_map(|structure| &structure.carries);
+    if let Some(tin) = ground.and_then(|tin| land_about(tin, map.as_map(), carried, NEAR)) {
+        put_land(map.as_map_mut(), tin, "dem", &mut Trace::imported(""));
     }
     let mut wrong: HashSet<RoadId> = HashSet::new();
     for issue in map.issues(ValidationConfig::default()) {
@@ -1133,6 +1179,7 @@ fn plan(
         source,
         width,
         structures,
+        aloft: Vec::new(),
         otherwise,
     })
 }

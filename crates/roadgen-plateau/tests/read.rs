@@ -4,6 +4,7 @@ use roadgen_core::buildings::RoofShape;
 use roadgen_core::geometry::{Point3, SamplingConfig};
 use roadgen_core::map::{Map, Road};
 use roadgen_core::semantics::LaneType;
+use roadgen_core::structure::SupportKind;
 use roadgen_core::validation::ValidatedMap;
 use roadgen_plateau::{from_strings, read, Area, ImportError, Imported, ReadOptions};
 
@@ -345,13 +346,10 @@ fn a_road_with_no_height_lies_on_the_land() {
 fn the_land_is_brought_to_a_road_that_has_heights_of_its_own() {
     // The land climbs from six metres to twelve along it.
     let street = |z: f64| {
-        city(&member(&format!(
-            "<tran:Road gml:id=\"street\"><tran:trafficArea><tran:TrafficArea>\
-             <tran:function>1000</tran:function><tran:lod3MultiSurface><gml:MultiSurface>{}\
-             </gml:MultiSurface></tran:lod3MultiSurface></tran:TrafficArea></tran:trafficArea>\
-             </tran:Road>",
-            polygon("street_p", &rectangle([-80.0, 40.0], [-3.0, 3.0], z))
-        )))
+        city(&with_heights(
+            "street",
+            &rectangle([-80.0, 40.0], [-3.0, 3.0], z),
+        ))
     };
     let land = city(&land());
     let gaps = |z: f64| -> Vec<f64> {
@@ -382,6 +380,43 @@ fn tunnels(map: &Map) -> Vec<(String, f64)> {
             let line = line(road);
             (road.name.clone().unwrap(), line[line.len() / 2].z)
         })
+        .collect()
+}
+
+/// A road whose carriageway has heights of its own, as at LOD3.
+fn with_heights(id: &str, points: &[[f64; 3]]) -> String {
+    member(&format!(
+        "<tran:Road gml:id=\"{id}\"><tran:trafficArea><tran:TrafficArea>\
+         <tran:function>1000</tran:function><tran:lod3MultiSurface><gml:MultiSurface>{}\
+         </gml:MultiSurface></tran:lod3MultiSurface></tran:TrafficArea></tran:trafficArea>\
+         </tran:Road>",
+        polygon(&format!("{id}_p"), points)
+    ))
+}
+
+/// A road the model says is on a bridge or in a tunnel, by the code it has for that.
+fn on(id: &str, points: &[[f64; 3]], section: u8) -> String {
+    road(id, points).replace(
+        "</tran:Road>",
+        &format!(
+            "<uro:roadStructureAttribute><uro:RoadStructureAttribute>\
+             <uro:sectionType>{section}</uro:sectionType></uro:RoadStructureAttribute>\
+             </uro:roadStructureAttribute></tran:Road>"
+        ),
+    )
+}
+
+fn with_uro(roads: &[String]) -> String {
+    city(&roads.concat()).replace(
+        "xmlns:tran=",
+        "xmlns:uro=\"https://www.geospatial.jp/iur/uro/3.1\" xmlns:tran=",
+    )
+}
+
+/// The bridges: how long each is and how thick its deck.
+fn bridges(map: &Map) -> Vec<[f64; 2]> {
+    (map.structures.iter())
+        .filter_map(|it| Some([it.carries[0].length(), it.kind.bridge()?.deck_depth]))
         .collect()
 }
 
@@ -445,11 +480,62 @@ fn a_road_drawn_over_a_hill_goes_through_it_and_over_a_valley_on_a_bridge() {
         .collect();
     assert_eq!(spans.len(), 1);
     assert!((70.0..90.0).contains(&spans[0]), "{spans:?}");
+    let over = bridges(&map);
+    assert_eq!(over.len(), 1);
+    assert!((12.0..24.0).contains(&over[0][0]), "{over:?}");
     // Neither the hill nor the ditch is touched.
     let surface = map.tin_surfaces.iter().next().unwrap();
     let ground = surface.tin.locator();
     assert!((ground.height_at(0.0, 0.0).unwrap() - 40.0).abs() < 0.1);
     assert!((ground.height_at(88.0, 0.0).unwrap() - 2.0).abs() < 0.1);
+}
+
+#[test]
+fn a_road_said_to_be_on_a_bridge_goes_up_over_the_one_it_crosses() {
+    let long = [
+        road("west", &rectangle([-300.0, -140.0], [-4.0, 4.0], 0.0)),
+        on("over", &rectangle([-140.0, 140.0], [-4.0, 4.0], 0.0), 3),
+        road("east", &rectangle([140.0, 300.0], [-4.0, 4.0], 0.0)),
+    ];
+    let below = with_heights("below", &rectangle([-4.0, 4.0], [-80.0, 80.0], 10.0));
+    let level = ground(|_, _| 10.0);
+    let roads = with_uro(&[long.concat(), below]);
+    let imported = from_strings(&[&roads, &level], &around(400.0)).unwrap();
+    let map = valid(imported);
+    let over = bridges(&map);
+    assert_eq!(over.len(), 1, "{over:?}");
+    assert_eq!(map.grade_separations.len(), 1);
+    let line = (map.roads.iter().map(line))
+        .find(|line| line.iter().any(|at| at.z > 12.0))
+        .unwrap();
+    // Back on the ground at both ends, and nowhere steeper than a road is.
+    for at in [line[0], line[line.len() - 1]] {
+        assert!((at.z - 10.0).abs() < 0.3, "{at:?}");
+    }
+    let high = line.iter().map(|at| at.z).fold(0.0, f64::max);
+    assert!((16.0..17.5).contains(&high), "{high}");
+    let steep = (line.windows(2)).map(|p| (p[1].z - p[0].z).abs() / (p[1].x - p[0].x).abs());
+    assert!(steep.fold(0.0, f64::max) < 0.09);
+}
+
+#[test]
+fn a_road_a_little_over_the_land_is_on_a_bank_and_a_high_one_on_a_viaduct() {
+    let level = ground(|_, _| 10.0);
+    for (z, count) in [(13.5, 0), (18.0, 1)] {
+        let high = with_heights("high", &rectangle([-150.0, 150.0], [-4.0, 4.0], z));
+        let map = valid(from_strings(&[&city(&high), &level], &around(300.0)).unwrap());
+        assert_eq!(bridges(&map).len(), count, "at {z}");
+        let surface = map.tin_surfaces.iter().next().unwrap();
+        let under = surface.tin.locator().height_at(0.0, 0.0).unwrap();
+        let land = if count == 0 { z } else { 10.0 };
+        assert!((under - land).abs() < 0.1, "{under} at {z}");
+        // It goes on past the ends of what there is of it, and stands on nothing there.
+        let ends = (map.structures.iter())
+            .filter_map(|it| it.kind.bridge())
+            .flat_map(|it| &it.supports)
+            .filter(|support| support.kind == SupportKind::Abutment);
+        assert_eq!(ends.count(), 0);
+    }
 }
 
 #[test]
@@ -484,17 +570,9 @@ fn two_cuttings_in_line_have_a_tunnel_between_them() {
 
 #[test]
 fn a_road_said_to_be_in_a_tunnel_is_under_the_ground() {
-    let inside = road("inside", &rectangle([-60.0, 60.0], [-4.0, 4.0], 0.0)).replace(
-        "</tran:Road>",
-        "<uro:roadStructureAttribute><uro:RoadStructureAttribute>\
-         <uro:sectionType>6</uro:sectionType></uro:RoadStructureAttribute>\
-         </uro:roadStructureAttribute></tran:Road>",
-    );
+    let inside = on("inside", &rectangle([-60.0, 60.0], [-4.0, 4.0], 0.0), 6);
     let over = road("over", &rectangle([-4.0, 4.0], [-50.0, 50.0], 0.0));
-    let roads = city(&[inside, over].concat()).replace(
-        "xmlns:tran=",
-        "xmlns:uro=\"https://www.geospatial.jp/iur/uro/3.1\" xmlns:tran=",
-    );
+    let roads = with_uro(&[inside, over]);
     let map = valid(from_strings(&[&roads, &city(&land())], &around(300.0)).unwrap());
     let found = tunnels(&map);
     assert_eq!(found.len(), 1, "{found:?}");

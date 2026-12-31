@@ -3082,15 +3082,15 @@ real lane counts, one-way streets and banned turns have to come from elsewhere.
 none, or those of the roads it touches; the land is the terrain model's points, five
 metres apart, which lose the wall of a cutting. So the land gives way: under a road, and
 half a metre past its edge, it is the road's height less five centimetres; a strip up to
-6 m wide between two roads goes straight from one to the other; and a road
-more than 2.5 m above the land is taken to be on a bridge and leaves it alone. A
-building keeps the height it is surveyed at.
+6 m wide between two roads goes straight from one to the other; and where a road is in
+a tunnel or on a bridge the land is left alone. A building keeps the height it is
+surveyed at.
 
 LOD3 has the heights of the road, so a viaduct and the street under it are told apart,
 and are joined only where a ramp brings them together; so is a bridge without heights
 that `uro:sectionType` says is one. In a model with neither, two roads that cross are
 read as meeting. The survey is made from the air, and a road that stops at a bridge and
-goes on beyond it is joined up underneath. Openings, bridges, street furniture and
+goes on beyond it is joined up underneath. Openings, `brid:Bridge`, street furniture and
 vegetation are not read.
 
 **Tunnels** are not a kind of thing PLATEAU's catalogue has, so they are worked out, in
@@ -3102,9 +3102,18 @@ between the two, whatever the model says. And LOD1 and LOD2 draw a road that goe
 through a hill over the hill: where the ground along it rises or falls as no road does,
 the road goes straight from where the ground is even before to where it is even after,
 in a tunnel where the ground is over it and on a bridge where it is under it. The last
-two need the terrain. `Map.structures` has the tunnels, and `read_warnings()` says how
-many there are of each; **how deep they are, and where one that is only guessed runs, is
+two need the terrain. `Map.structures` has them all, and `read_warnings()` says how many
+there are of each; **how deep they are, and where one that is only guessed runs, is
 not data**.
+
+**Bridges** are found once the roads have their heights, all in one way: where a road is
+over another, or more than 4.5 m over the land, or more than a metre over it where
+`uro:sectionType` says it is a bridge. A road lower than that over the land is on a bank,
+and the land comes up to it. What is said to be a bridge and has no height, as at LOD1,
+goes straight from bank to bank, and up at 7 % to where it clears the roads it crosses.
+Each is a bridge of `Map.structures` with its deck, piers and parapets, and abutments
+only at the ends that come to the ground; its deck is as thick as leaves the road below
+its 4.5 m, and one there is no room for is left out. **The span is the model's; the deck and the piers are a guess.**
 
 PLATEAU's data is published under its own terms, which ask to be credited; what is
 made from it has to carry that credit on.

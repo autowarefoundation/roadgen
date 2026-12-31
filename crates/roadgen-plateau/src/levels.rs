@@ -49,7 +49,7 @@ struct Level {
     guessed: bool,
     /// Whether it lies on the land, which is never a storey over itself however steep.
     draped: bool,
-    /// For a bridge with no height, the height of what it is over.
+    /// For a bridge with no height, the height of what it is over at that place.
     under: Option<f32>,
     aloft: bool,
     value: u32,
@@ -157,21 +157,17 @@ fn levels(
     };
     let mut rest: Vec<Level> = Vec::new();
     for (piece, cells) in unknown {
-        // What a bridge is over is the lowest there is under it.
-        let mut below: Vec<f32> = cells
-            .iter()
-            .filter_map(|&cell| there(cell).next()?.height)
-            .collect();
-        below.sort_by(f32::total_cmp);
-        // A sliver of it is only the next road's edge lying over its own.
-        let crosses = piece.aloft && below.len() * 20 > cells.len();
-        let under = crosses.then(|| below[below.len() / 2]);
+        let under = match piece.aloft {
+            true => crossed(shape, &cells, &|cell| there(cell).next()?.height),
+            false => HashMap::new(),
+        };
         for cell in cells {
             let height = if piece.aloft {
                 None
             } else {
                 land(shape.centre(cell)).map(|z| z as f32)
             };
+            let under = under.get(&cell).copied();
             // Ground the model has twice, once with a height, is there already.
             let twice = there(cell).any(|level| match (height, under) {
                 (Some(z), _) => (level.height.unwrap() - z).abs() < CLEAR as f32,
@@ -202,6 +198,65 @@ fn levels(
             }
     });
     known
+}
+
+/// The height of what a bridge of these cells passes over, at the cells where it does and
+/// those that touch them. Elsewhere it may come down to meet a road as low as that.
+///
+/// `below` is the lowest road at a cell. Where that is only the edge or the end of the next
+/// road lying over the bridge's own, the bridge is not over it.
+fn crossed(
+    shape: &Grid,
+    cells: &[usize],
+    below: &dyn Fn(usize) -> Option<f32>,
+) -> HashMap<usize, f32> {
+    let beside = shape.window(1);
+    // Parts of a set of cells that hang together.
+    let parts = |mut left: HashSet<usize>| {
+        let mut parts: Vec<Vec<usize>> = Vec::new();
+        for start in cells {
+            if !left.remove(start) {
+                continue;
+            }
+            let mut part = vec![*start];
+            let mut next = 0;
+            while let Some(&at) = part.get(next) {
+                next += 1;
+                let around = beside
+                    .iter()
+                    .filter_map(|&step| at.checked_add_signed(step));
+                part.extend(around.filter(|cell| left.remove(cell)));
+            }
+            parts.push(part);
+        }
+        parts
+    };
+    // What is less than that of the bridge is a sliver.
+    let much = |part: &Vec<usize>| part.len() * 20 > cells.len();
+    let all: HashSet<usize> = cells.iter().copied().collect();
+    let lower = (cells.iter().copied()).filter(|&cell| below(cell).is_some());
+    let about = shape.window(REACH + 1);
+    let mut under = HashMap::new();
+    for part in parts(lower.collect()) {
+        let through = || {
+            let own: HashSet<usize> = part.iter().copied().collect();
+            let rest = all.difference(&own).copied();
+            parts(rest.collect()).iter().filter(|it| much(it)).count() > 1
+        };
+        if !much(&part) && !through() {
+            continue;
+        }
+        let mut heights: Vec<f32> = part.iter().filter_map(|&cell| below(cell)).collect();
+        heights.sort_by(f32::total_cmp);
+        let height = heights[heights.len() / 2];
+        for &cell in &part {
+            let around = about
+                .iter()
+                .filter_map(|&step| cell.checked_add_signed(step));
+            under.extend(around.map(|cell| (cell, height)));
+        }
+    }
+    under
 }
 
 /// Whether a road goes from one of two cells that touch to the other.
@@ -461,6 +516,22 @@ mod tests {
             laid(&[piece(&one, None, false, 1), piece(&other, None, false, 2)]).len(),
             1
         );
+        // It is over even a lane, and comes down to roads as low as that at its ends.
+        let lane = strip([-1.0, 1.0], [-40.0, 40.0]);
+        let (west, east) = (
+            strip([-48.0, -40.0], [-4.0, 4.0]),
+            strip([40.0, 48.0], [-4.0, 4.0]),
+        );
+        let bridged = laid(&[
+            piece(&one, None, true, 1),
+            piece(&lane, low, false, 2),
+            piece(&west, low, false, 3),
+            piece(&east, low, false, 4),
+        ]);
+        assert_eq!(bridged.len(), 2);
+        let on = |storey: &Storey, value| storey.grid.cells.contains(&value);
+        assert!([1, 3, 4].iter().all(|&value| on(&bridged[0], value)));
+        assert!(on(&bridged[1], 2) && !on(&bridged[1], 1));
     }
 
     #[test]

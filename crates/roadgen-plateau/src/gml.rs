@@ -52,6 +52,9 @@ pub struct Road {
     pub lanes: Option<u32>,
     /// Whether it is on a bridge or a viaduct, by `uro:sectionType`.
     pub aloft: bool,
+    /// Whether that is a viaduct, which passes over the ground and not only over a river
+    /// or a road.
+    pub viaduct: bool,
     /// Whether it is in a tunnel.
     pub tunnel: bool,
     pub surfaces: Vec<Surface>,
@@ -425,6 +428,7 @@ pub fn read(xml: &str, path: &str, wanted: &Wanted<'_>) -> Result<Document, Impo
                     "sectionType" => {
                         if let Some(road) = &mut road {
                             road.aloft |= matches!(value, "2" | "3" | "7");
+                            road.viaduct |= value == "2";
                             // トンネル.
                             road.tunnel |= value == "6";
                         }
