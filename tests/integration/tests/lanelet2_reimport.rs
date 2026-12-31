@@ -457,6 +457,93 @@ fn signalled() -> String {
     xml.replace("</osm>", &(extra + "</osm>"))
 }
 
+/// A light whose lanelets begin at its stop line with nothing leading into them,
+/// as a map drawn with a gap before the line has it (two of them, so that one
+/// carries the signal and the other a reference to it), and a road ahead of the
+/// gap that the light does not govern.
+fn signalled_past_a_gap() -> String {
+    let element =
+        |id: i32| format!("<member type='relation' ref='{id}' role='regulatory_element'/>");
+    let turn = |way: &str| format!("<tag k='turn_direction' v='{way}'/>");
+    let (a, b) = ((0.0, 4.0), (3.5, 4.0));
+    let xml = drawn(&[
+        (&[(0.0, -60.0), (0.0, 0.0)], &[(3.5, -60.0), (3.5, 0.0)], ""),
+        (
+            &[a, (0.0, 60.0)],
+            &[b, (3.5, 60.0)],
+            &(turn("straight") + &element(50)),
+        ),
+        (
+            &[a, (14.0, 30.0), (60.0, 36.0)],
+            &[b, (16.0, 27.0), (60.0, 32.5)],
+            &(turn("right") + &element(50)),
+        ),
+    ]);
+    let node = |id: i32, x: f64, y: f64, z: f64, tags: &str| {
+        let (lat, lon) =
+            ll2_projection::utmups::reverse(54, true, 500_000.0 + x, 3_900_000.0 + y).unwrap();
+        format!(
+            "<node id='{id}' lat='{lat:.11}' lon='{lon:.11}'><tag k='ele' v='{z}'/>{tags}</node>"
+        )
+    };
+    let extra = node(901, 0.2, 4.0, 0.0, "")
+        + &node(902, 3.3, 4.0, 0.0, "")
+        + &node(903, 1.0, 24.0, 5.0, "")
+        + &node(904, 2.2, 24.0, 5.0, "")
+        + "<way id='801'><nd ref='901'/><nd ref='902'/><tag k='type' v='stop_line'/></way>\
+           <way id='802'><nd ref='903'/><nd ref='904'/><tag k='type' v='traffic_light'/></way>\
+           <relation id='50'><member type='way' ref='802' role='refers'/>\
+           <member type='way' ref='801' role='ref_line'/>\
+           <tag k='type' v='regulatory_element'/><tag k='subtype' v='traffic_light'/></relation>";
+    xml.replace("</osm>", &(extra + "</osm>"))
+}
+
+#[test]
+fn a_light_on_lanes_that_begin_at_its_line_stops_them_there_in_the_opendrive() {
+    // CARLA stops a lane where the signal, or a reference to it, has its `s`.
+    // The light's lanes begin at the line, so that is where each is stopped:
+    // not where it leaves its road, beyond the junction.
+    let map = check_sound("signalled_past_a_gap", &read(&signalled_past_a_gap(), None));
+    let xml = roadgen_opendrive::to_xml(&map).unwrap();
+    let mut stops = 0;
+    for (length, orientation, s) in signal_stations(&xml) {
+        let start = if orientation == "-" { length } else { 0.0 };
+        assert!(
+            (s - start).abs() < 1.0,
+            "{orientation} {s} of {length}: {xml}"
+        );
+        stops += 1;
+    }
+    assert!(stops >= 2, "{xml}");
+}
+
+/// The road's length, the orientation and the `s` of every signal and signal
+/// reference in `xml`.
+fn signal_stations(xml: &str) -> Vec<(f64, String, f64)> {
+    let attribute = |tag: &str, key: &str| -> Option<String> {
+        let at = tag.find(&format!(" {key}=\""))? + key.len() + 3;
+        Some(tag[at..at + tag[at..].find('"')?].to_owned())
+    };
+    let mut found = Vec::new();
+    for (at, _) in xml.match_indices("<road ") {
+        let road = &xml[at..at + xml[at..].find("</road>").unwrap()];
+        let head = &road[..road.find('>').unwrap()];
+        let length: f64 = attribute(head, "length").unwrap().parse().unwrap();
+        for (at, _) in road.match_indices("<signal") {
+            let tag = &road[at..at + road[at..].find('>').unwrap()];
+            if !(tag.starts_with("<signal ") || tag.starts_with("<signalReference ")) {
+                continue;
+            }
+            if let (Some(orientation), Some(s)) =
+                (attribute(tag, "orientation"), attribute(tag, "s"))
+            {
+                found.push((length, orientation, s.parse().unwrap()));
+            }
+        }
+    }
+    found
+}
+
 #[test]
 fn a_light_for_one_movement_is_a_rule_about_that_movement() {
     let imported = read(&signalled(), None);

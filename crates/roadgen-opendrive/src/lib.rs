@@ -1700,7 +1700,34 @@ impl<'a> Exporter<'a> {
     }
 
     /// The signals on other roads that stop lanes of this one too, each where its
-    /// lanes leave the road.
+    /// lanes leave the road, or, for a light whose stop line is drawn across the
+    /// lane, where the line is on this road. A lane that only begins at the line,
+    /// because the map's lanelets for the light start there and nothing leads
+    /// into them, is stopped at its start, not where it leaves the road beyond
+    /// the junction.
+    /// The middle of the stop line of `light`'s rules that is drawn across `lane`.
+    fn stop_line_across(&self, light: &ObjectId, lane: &LaneId) -> Option<Point3> {
+        self.map
+            .rules
+            .iter()
+            .filter_map(|rule| match rule {
+                TrafficRule::TrafficLight {
+                    lights, stop_lines, ..
+                } if lights.contains(light) => Some(stop_lines),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|line| self.map.objects.get(line))
+            .find(|line| line.lanes.contains(lane))
+            .map(|line| match &line.geometry {
+                ObjectGeometry::Point(position) => *position,
+                ObjectGeometry::Line(curve) => curve.start_point().lerp(curve.end_point(), 0.5),
+                ObjectGeometry::Band { left, right } => {
+                    left.start_point().lerp(right.end_point(), 0.5)
+                }
+            })
+    }
+
     fn signal_references(&self, road: &Road) -> Result<Vec<SignalReference>, ExportError> {
         let mut references = Vec::new();
         for object in self.referred.get(&road.id).into_iter().flatten() {
@@ -1713,10 +1740,17 @@ impl<'a> Exporter<'a> {
                 continue;
             };
             let length = road.horizontal_length().map_err(ExportError::Geometry)?;
-            let (orientation, s) = match lane.direction {
+            let (orientation, end) = match lane.direction {
                 Direction::Backward => (Orientation::Minus, 0.0),
                 _ => (Orientation::Plus, length),
             };
+            let line = match object.kind {
+                MapObjectKind::TrafficLight { .. } => self.stop_line_across(&object.id, &lane.id),
+                _ => None,
+            };
+            let s = line
+                .and_then(|line| road_coordinates::locate(self.map, road, line))
+                .map_or(end, |at| at.s.clamp(0.0, length));
             references.push(SignalReference {
                 validity: self.validity(object, road)?,
                 id: self.object_id(&object.id)?.to_owned(),
