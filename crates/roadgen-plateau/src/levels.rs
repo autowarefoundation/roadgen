@@ -287,10 +287,8 @@ pub fn storeys(
     for index in 1..first.len() {
         first[index] += first[index - 1];
     }
-    let window: Vec<isize> = (-REACH..=REACH)
-        .flat_map(|dy| (-REACH..=REACH).map(move |dx| dy * shape.columns as isize + dx))
-        .filter(|&step| step != 0)
-        .collect();
+    let mut window = shape.window(REACH);
+    window.retain(|step| *step != 0);
 
     // A sheet spreads as far as it can without coming over itself, or up against
     // itself a storey away; what it could not take, a ramp that has wound round over

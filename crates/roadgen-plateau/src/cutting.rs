@@ -52,9 +52,7 @@ pub fn cuttings(
         slope(1.0, 0.0).hypot(slope(0.0, 1.0)) > STEEPEST
     };
     let reach = (NEAR / shape.cell).round() as isize;
-    let window: Vec<isize> = (-reach..=reach)
-        .flat_map(|dy| (-reach..=reach).map(move |dx| dy * shape.columns as isize + dx))
-        .collect();
+    let window = shape.window(reach);
 
     // Whether each cell the surveys do not agree on has been come to yet.
     let mut off: HashMap<usize, bool> = HashMap::new();

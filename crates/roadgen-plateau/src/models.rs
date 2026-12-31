@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use roadgen_core::asset::{Asset, AssetMode, Evidence, EvidenceKind, Note, Placement, Provenance};
+use roadgen_core::geometry::plan::ring_contains;
 use roadgen_core::geometry::Point3;
 use roadgen_core::id::{AssetId, BuildingId};
 use roadgen_core::map::Map;
@@ -310,19 +311,10 @@ fn triangles(rings: &[Vec<Point3>], facing: [f64; 3]) -> Vec<[Corner; 3]> {
             }
         }
     }
-    let inside = |[x, y]: [f64; 2]| {
-        let mut odd = false;
-        for ring in &outline {
-            for (index, a) in ring.iter().enumerate() {
-                let b = ring[(index + 1) % ring.len()];
-                if (a[1] <= y) != (b[1] <= y)
-                    && x < a[0] + (y - a[1]) / (b[1] - a[1]) * (b[0] - a[0])
-                {
-                    odd = !odd;
-                }
-            }
-        }
-        odd
+    // Even-odd, so that a hole is one whichever way round it is written.
+    let inside = |at: [f64; 2]| {
+        let round = outline.iter().filter(|ring| ring_contains(ring, at));
+        round.count() % 2 == 1
     };
     mesh.inner_faces()
         .filter(|face| {

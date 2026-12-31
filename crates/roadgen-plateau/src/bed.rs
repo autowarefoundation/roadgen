@@ -7,12 +7,16 @@
 //! so it is the land that gives: under a road it is the road's, a little lower, and past
 //! the road's edge it is the survey's again.
 
+use std::collections::HashMap;
+
+use roadgen_core::geometry::plan::{bounds, grown};
 use roadgen_core::geometry::Point3;
+use roadgen_core::id::RoadId;
 use roadgen_core::map::Map;
 use roadgen_core::terrain::Tin;
-use spade::{DelaunayTriangulation, Point2, Triangulation};
 
 use crate::surface::Grid;
+use crate::things::triangulated;
 use crate::{ImportError, Notes};
 
 /// How far under the road the land is, metres.
@@ -33,18 +37,20 @@ const MOST_CELLS: f64 = 4e7;
 pub fn bed(tin: Tin, map: &Map, notes: &mut Notes) -> Result<Tin, ImportError> {
     let sampling = map.metadata.sampling;
     let mut strips: Vec<[Point3; 4]> = Vec::new();
+    // Which parts of each road are in a tunnel, out of the whole of it.
+    let mut tunnels: HashMap<&RoadId, Vec<[f64; 2]>> = HashMap::new();
+    let dug = (map.structures.iter()).filter(|structure| structure.kind.tunnel().is_some());
+    for span in dug.flat_map(|structure| &structure.carries) {
+        let length = map
+            .road(&span.road)
+            .and_then(|road| road.reference_line.horizontal_length().ok());
+        if let Some(length) = length {
+            let parts = [span.from / length, span.to / length];
+            tunnels.entry(&span.road).or_default().push(parts);
+        }
+    }
     for lane in map.lanes.iter() {
-        // Which parts of the road are in a tunnel, out of the whole of it.
-        let buried: Vec<[f64; 2]> = (map.structures.iter())
-            .filter(|structure| structure.kind.tunnel().is_some())
-            .flat_map(|structure| &structure.carries)
-            .filter(|span| span.road == lane.road)
-            .filter_map(|span| {
-                let line = &map.road(&span.road)?.reference_line;
-                let length = line.horizontal_length().ok()?;
-                Some([span.from / length, span.to / length])
-            })
-            .collect();
+        let buried = tunnels.get(&lane.road).map_or(&[][..], Vec::as_slice);
         let sides = [&lane.left_boundary, &lane.right_boundary];
         let [Ok(left), Ok(right)] = sides.map(|side| side.to_polyline(sampling)) else {
             continue;
@@ -79,21 +85,8 @@ pub fn bed(tin: Tin, map: &Map, notes: &mut Notes) -> Result<Tin, ImportError> {
     if strips.is_empty() {
         return Ok(tin);
     }
-    let bounds = strips.iter().flatten().fold(
-        [
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-        ],
-        |b, p| [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)],
-    );
-    let bounds = [
-        bounds[0] - 4.0,
-        bounds[1] - 4.0,
-        bounds[2] + 4.0,
-        bounds[3] + 4.0,
-    ];
+    let corners: Vec<_> = strips.iter().flatten().map(|at| [at.x, at.y]).collect();
+    let bounds = grown(bounds(&corners), 4.0);
     let area = (bounds[2] - bounds[0]) * (bounds[3] - bounds[1]);
     let cell = CELL.max((area / MOST_CELLS).sqrt());
     let grid = Grid::new(bounds, cell);
@@ -127,17 +120,16 @@ pub fn bed(tin: Tin, map: &Map, notes: &mut Notes) -> Result<Tin, ImportError> {
     }
 
     // What the land is over each cell of the roads' and their shoulders'.
-    let steps = |reach: isize| {
-        (-reach..=reach).flat_map(move |dy| (-reach..=reach).map(move |dx| (dx, dy)))
-    };
-    let beside = |index: usize, (dx, dy): (isize, isize)| {
-        index.checked_add_signed(dy * grid.columns as isize + dx)
-    };
+    let (shoulder, wall, next) = (
+        grid.window(SHOULDER),
+        grid.window(SHOULDER + 1),
+        grid.window(1),
+    );
     let mut level = vec![f32::NAN; road.len()];
     let mut moved = 0usize;
     for index in 0..road.len() {
-        let lowest = steps(SHOULDER)
-            .filter_map(|step| road.get(beside(index, step)?).copied())
+        let lowest = (shoulder.iter())
+            .filter_map(|step| road.get(index.checked_add_signed(*step)?).copied())
             .fold(f32::NAN, f32::min);
         if !lowest.is_nan() {
             level[index] = lowest - DROP as f32;
@@ -149,23 +141,19 @@ pub fn bed(tin: Tin, map: &Map, notes: &mut Notes) -> Result<Tin, ImportError> {
         }
     }
 
-    let mut mesh: DelaunayTriangulation<Point2<f64>> = DelaunayTriangulation::new();
-    let mut heights: Vec<Point3> = Vec::new();
-    let mut put = |point: Point3| -> Result<(), ImportError> {
-        let handle = mesh
-            .insert(Point2::new(point.x, point.y))
-            .map_err(|error| ImportError::Invalid(error.to_string()))?;
-        if handle.index() == heights.len() {
-            heights.push(point);
-        }
-        Ok(())
+    // Whether any of the cells about one has a height that something is so of.
+    let any = |index: usize, window: &[isize], is: &dyn Fn(f32) -> bool| {
+        (window.iter())
+            .filter_map(|step| level.get(index.checked_add_signed(*step)?))
+            .any(|z| is(*z))
     };
     // Whether a cell off the road has a road close by on both sides of it.
     let between = |index: usize| {
         let reach = (STRIP / cell) as isize;
         let first = |(dx, dy): (isize, isize)| {
             (1..reach).find(|&far| {
-                (beside(index, (dx * far, dy * far)).and_then(|at| level.get(at)))
+                let step = (dy * grid.columns as isize + dx) * far;
+                (index.checked_add_signed(step).and_then(|at| level.get(at)))
                     .is_some_and(|z| !z.is_nan())
             })
         };
@@ -175,55 +163,26 @@ pub fn bed(tin: Tin, map: &Map, notes: &mut Notes) -> Result<Tin, ImportError> {
     };
     // The survey's own points, but for those a road or its wall is in the place of.
     let clear = |at: &Point3| {
-        grid.index_at([at.x, at.y]).is_none_or(|index| {
-            steps(SHOULDER + 1).all(|step| {
-                (beside(index, step).and_then(|at| level.get(at))).is_none_or(|z| z.is_nan())
-            }) && !between(index)
-        })
+        grid.index_at([at.x, at.y])
+            .is_none_or(|index| !any(index, &wall, &|z| !z.is_nan()) && !between(index))
     };
-    for node in tin.nodes().iter().filter(|node| clear(node)) {
-        put(*node)?;
-    }
-    for index in 0..level.len() {
+    let mut points: Vec<Point3> = tin.nodes().iter().copied().filter(clear).collect();
+    for (index, &own) in level.iter().enumerate() {
         let [x, y] = grid.centre(index);
-        let near = |value: &[f32]| {
-            steps(1).any(|step| {
-                (beside(index, step).and_then(|at| value.get(at))).is_some_and(|z| z.is_nan())
-            })
-        };
-        if !level[index].is_nan() {
+        if !own.is_nan() {
             // All of the edge, and inside it enough for the road's own slope.
             let (column, row) = (index % grid.columns, index / grid.columns);
             let inside = column % 4 == 0 && row % 4 == 0;
             // Where one road is under the edge of another there is a wall as well.
-            let step = steps(1).any(|step| {
-                (beside(index, step).and_then(|at| level.get(at)))
-                    .is_some_and(|z| (z - level[index]).abs() > 0.3)
-            });
-            if inside || step || near(&level) {
-                put(Point3::new(x, y, f64::from(level[index])))?;
+            let edge = |z: f32| z.is_nan() || (z - own).abs() > 0.3;
+            if inside || any(index, &next, &edge) {
+                points.push(Point3::new(x, y, f64::from(own)));
             }
-        } else if steps(1).any(|step| {
-            (beside(index, step).and_then(|at| level.get(at))).is_some_and(|z| !z.is_nan())
-        }) && !between(index)
-        {
+        } else if any(index, &next, &|z| !z.is_nan()) && !between(index) {
             // The top of the wall, or the foot of the bank.
-            if let Some(z) = land.height_at(x, y) {
-                put(Point3::new(x, y, z))?;
-            }
+            points.extend(land.height_at(x, y).map(|z| Point3::new(x, y, z)));
         }
     }
-    let triangles = mesh
-        .inner_faces()
-        .map(|face| face.vertices().map(|vertex| vertex.fix().index() as u32))
-        .filter(|triangle| {
-            let [a, b, c] = triangle.map(|at| heights[at as usize]);
-            // The survey's ragged edge is not filled out to a straight one.
-            let middle = [(a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0];
-            ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs() > 1e-4
-                && land.height_at(middle[0], middle[1]).is_some()
-        })
-        .collect();
     if moved > 0 {
         notes.note(format!(
             "the terrain and the roads are surveyed apart, and over {:.0} m2 of road differ by \
@@ -231,5 +190,9 @@ pub fn bed(tin: Tin, map: &Map, notes: &mut Notes) -> Result<Tin, ImportError> {
             moved as f64 * cell * cell
         ));
     }
-    Tin::new(heights, triangles).map_err(|error| ImportError::Invalid(error.to_string()))
+    // The survey's ragged edge is not filled out to a straight one.
+    triangulated(points, |[a, b, c]| {
+        let middle = [(a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0];
+        land.height_at(middle[0], middle[1]).is_some()
+    })
 }

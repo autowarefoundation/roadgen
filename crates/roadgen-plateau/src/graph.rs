@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::surface::Grid;
 
-type Plan = [f64; 2];
+pub type Plan = [f64; 2];
 
 pub fn apart(a: Plan, b: Plan) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
@@ -36,19 +36,22 @@ pub struct Edge {
     pub line: Vec<Plan>,
     /// Half the width of the surface at each point of the line.
     pub reach: Vec<f64>,
+    length: f64,
 }
 
 impl Edge {
-    pub fn stations(&self) -> Vec<f64> {
-        let mut out = vec![0.0];
-        for pair in self.line.windows(2) {
-            out.push(out[out.len() - 1] + apart(pair[0], pair[1]));
+    fn new(nodes: [usize; 2], line: Vec<Plan>, reach: Vec<f64>) -> Edge {
+        let length = length(&line);
+        Edge {
+            nodes,
+            line,
+            reach,
+            length,
         }
-        out
     }
 
-    fn length(&self) -> f64 {
-        self.line.windows(2).map(|p| apart(p[0], p[1])).sum()
+    pub fn stations(&self) -> Vec<f64> {
+        stations(&self.line)
     }
 
     fn reverse(&mut self) {
@@ -139,11 +142,7 @@ impl Graph {
                 };
                 line.push(graph.nodes[to]);
                 widths.push(reach_at(graph.nodes[to]));
-                graph.edges.push(Edge {
-                    nodes: [from, to],
-                    line,
-                    reach: widths,
-                });
+                graph.edges.push(Edge::new([from, to], line, widths));
             }
         }
         for &start in &set {
@@ -191,7 +190,7 @@ impl Graph {
                         (other, 1) if other > 1 => edge.reach[0],
                         _ => return None,
                     };
-                    let length = edge.length();
+                    let length = edge.length;
                     (length < root + STUB).then_some((length, index))
                 })
                 .min_by(|a, b| a.0.total_cmp(&b.0));
@@ -229,6 +228,7 @@ impl Graph {
         first.nodes[1] = second.nodes[1];
         first.line.extend(second.line.into_iter().skip(1));
         first.reach.extend(second.reach.into_iter().skip(1));
+        first.length = length(&first.line);
     }
 
     /// Divides the graph into roads and junctions. The second is how many junctions'
@@ -387,24 +387,39 @@ fn dead_end(edge: &Edge, stations: &[f64], end: usize, half: f64) -> f64 {
         .map_or(length, |step| (stations[at(step)] - stations[at(0)]).abs())
 }
 
+pub fn length(line: &[Plan]) -> f64 {
+    line.windows(2).map(|p| apart(p[0], p[1])).sum()
+}
+
+/// How far along a line each of its points is.
+pub fn stations(line: &[Plan]) -> Vec<f64> {
+    let mut out = vec![0.0];
+    for pair in line.windows(2) {
+        out.push(out[out.len() - 1] + apart(pair[0], pair[1]));
+    }
+    out
+}
+
+/// The place on a line at a station of it.
+pub fn place(line: &[Plan], stations: &[f64], station: f64) -> Plan {
+    let next = stations
+        .partition_point(|&held| held < station)
+        .clamp(1, line.len() - 1);
+    let (a, b) = (stations[next - 1], stations[next]);
+    let t = if b > a { (station - a) / (b - a) } else { 0.0 };
+    let (p, q) = (line[next - 1], line[next]);
+    [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]
+}
+
 /// The part of a line between two stations of it.
 pub fn between(line: &[Plan], stations: &[f64], from: f64, to: f64) -> Vec<Plan> {
-    let place = |station: f64| {
-        let next = stations
-            .partition_point(|&held| held < station)
-            .clamp(1, line.len() - 1);
-        let (a, b) = (stations[next - 1], stations[next]);
-        let t = if b > a { (station - a) / (b - a) } else { 0.0 };
-        let (p, q) = (line[next - 1], line[next]);
-        [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]
-    };
-    let mut out = vec![place(from)];
+    let mut out = vec![place(line, stations, from)];
     for (index, &station) in stations.iter().enumerate() {
         if station > from + 1e-6 && station < to - 1e-6 {
             out.push(line[index]);
         }
     }
-    out.push(place(to));
+    out.push(place(line, stations, to));
     out
 }
 

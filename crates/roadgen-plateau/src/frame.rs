@@ -49,10 +49,6 @@ pub fn around(latitude: f64, longitude: f64, radius: f64) -> Bounds {
     ]
 }
 
-pub fn meet(a: Bounds, b: Bounds) -> bool {
-    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
-}
-
 pub fn holds(bounds: Bounds, at: Position) -> bool {
     (bounds[0]..=bounds[2]).contains(&at[0]) && (bounds[1]..=bounds[3]).contains(&at[1])
 }

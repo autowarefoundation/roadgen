@@ -19,6 +19,12 @@ pub enum ImportError {
     Io(String),
 }
 
+impl ImportError {
+    pub(crate) fn invalid(error: impl fmt::Display) -> Self {
+        ImportError::Invalid(error.to_string())
+    }
+}
+
 impl fmt::Display for ImportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

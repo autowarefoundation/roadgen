@@ -3102,8 +3102,9 @@ between the two, whatever the model says. And LOD1 and LOD2 draw a road that goe
 through a hill over the hill: where the ground along it rises or falls as no road does,
 the road goes straight from where the ground is even before to where it is even after,
 in a tunnel where the ground is over it and on a bridge where it is under it. The last
-two need the terrain. `Map.structures` has the tunnels, and `read_warnings()` says how many there are of each; **how deep they
-are, and where one that is only guessed runs, is not data**.
+two need the terrain. `Map.structures` has the tunnels, and `read_warnings()` says how
+many there are of each; **how deep they are, and where one that is only guessed runs, is
+not data**.
 
 PLATEAU's data is published under its own terms, which ask to be credited; what is
 made from it has to carry that credit on.

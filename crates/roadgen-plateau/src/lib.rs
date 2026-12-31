@@ -26,6 +26,7 @@
 
 mod bed;
 mod cutting;
+mod ends;
 mod error;
 mod frame;
 mod gml;
@@ -36,6 +37,7 @@ mod models;
 mod network;
 mod surface;
 mod things;
+mod tunnel;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -177,7 +179,9 @@ pub fn read<P: AsRef<Path>>(paths: &[P], options: &ReadOptions) -> Result<Import
             .and_then(frame::square);
         asked
             && match (bounds, square) {
-                (Some(bounds), Some(square)) => frame::meet(bounds, square),
+                (Some(bounds), Some(square)) => {
+                    roadgen_core::geometry::plan::overlap(bounds, square)
+                }
                 _ => true,
             }
     });
@@ -233,8 +237,7 @@ fn area_bounds(options: &ReadOptions) -> Result<Option<frame::Bounds>, ImportErr
     let Some(area) = options.area else {
         return Ok(None);
     };
-    GeoOrigin::new(area.latitude, area.longitude, 0.0)
-        .map_err(|error| ImportError::Invalid(error.to_string()))?;
+    GeoOrigin::new(area.latitude, area.longitude, 0.0).map_err(ImportError::invalid)?;
     if !(area.radius.is_finite() && area.radius > 0.0) {
         return Err(ImportError::Invalid(format!(
             "an area {} m in radius",
@@ -341,8 +344,9 @@ fn assemble(mut held: gml::Document, options: &ReadOptions) -> Result<Imported, 
     let nothing = || ImportError::Empty("nothing that is read is in the area".to_owned());
     let origin = match (options.origin, options.area) {
         (Some(origin), _) => origin,
-        (None, Some(area)) => GeoOrigin::new(area.latitude, area.longitude, 0.0)
-            .map_err(|error| ImportError::Invalid(error.to_string()))?,
+        (None, Some(area)) => {
+            GeoOrigin::new(area.latitude, area.longitude, 0.0).map_err(ImportError::invalid)?
+        }
         (None, None) => middle(&held).ok_or_else(nothing)?,
     };
     let frame = Frame::about(origin)?;
@@ -377,9 +381,7 @@ fn assemble(mut held: gml::Document, options: &ReadOptions) -> Result<Imported, 
         &mut notes,
         &mut trace,
     )?;
-    let mut map = builder
-        .finish()
-        .map_err(|error| ImportError::Invalid(error.to_string()))?;
+    let mut map = builder.finish().map_err(ImportError::invalid)?;
     things::put_buildings(
         map.as_map_mut(),
         &held.buildings,

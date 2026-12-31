@@ -80,6 +80,13 @@ impl Grid {
         (index as isize + dy * self.columns as isize + dx) as usize
     }
 
+    /// How far on in the grid each cell within `reach` of another is from it, that one too.
+    pub fn window(&self, reach: isize) -> Vec<isize> {
+        (-reach..=reach)
+            .flat_map(|dy| (-reach..=reach).map(move |dx| dy * self.columns as isize + dx))
+            .collect()
+    }
+
     /// A grid of the same shape with nothing on it.
     pub fn empty(&self) -> Grid {
         Grid {
@@ -211,57 +218,61 @@ impl Grid {
     /// How far each set cell is from the nearest that is not, in metres, exactly
     /// (Felzenszwalb and Huttenlocher's lower envelope of parabolas).
     pub fn distances(&self) -> Vec<f32> {
-        let far = 1e12_f64;
-        let mut out: Vec<f64> = self
-            .cells
-            .iter()
-            .map(|&held| if held == 0 { 0.0 } else { far })
-            .collect();
-        let mut line = vec![0.0; self.columns.max(self.rows)];
-        let mut feet = vec![0usize; line.len()];
-        let mut bounds = vec![0.0; line.len() + 1];
-        let mut sweep = |out: &mut [f64], first: usize, step: usize, count: usize| {
-            for (at, held) in line[..count].iter_mut().enumerate() {
-                *held = out[first + at * step];
+        // Down and up each column first, in cells.
+        let mut out = vec![0f32; self.cells.len()];
+        let next = |held: Option<&f32>| held.map_or(1e6, |held| held + 1.0);
+        for index in 0..out.len() {
+            if self.cells[index] != 0 {
+                out[index] = next(index.checked_sub(self.columns).map(|above| &out[above]));
             }
-            let mut top = 0;
-            feet[0] = 0;
-            bounds[0] = f64::NEG_INFINITY;
-            bounds[1] = f64::INFINITY;
-            for at in 1..count {
-                loop {
-                    let foot = feet[top];
-                    let meets = ((line[at] + (at * at) as f64)
-                        - (line[foot] + (foot * foot) as f64))
-                        / (2 * (at - foot)) as f64;
-                    if meets > bounds[top] {
-                        top += 1;
-                        feet[top] = at;
-                        bounds[top] = meets;
-                        bounds[top + 1] = f64::INFINITY;
-                        break;
+        }
+        for index in (0..out.len()).rev() {
+            out[index] = out[index].min(next(out.get(index + self.columns)));
+        }
+        // Then along each row, from one empty cell to the next, past which nothing is nearer.
+        let mut line: Vec<f64> = Vec::new();
+        let mut feet = vec![0usize; self.columns];
+        let mut bounds = vec![0.0; self.columns + 1];
+        for row in out.chunks_mut(self.columns) {
+            let mut from = 0;
+            while let Some(set) = row[from..].iter().position(|held| *held > 0.0) {
+                let start = (from + set).saturating_sub(1);
+                let run = row[from + set..].iter().position(|held| *held == 0.0);
+                let end = run.map_or(row.len(), |run| from + set + run + 1);
+                from = end - usize::from(run.is_some());
+                line.clear();
+                line.extend(row[start..end].iter().map(|held| f64::from(*held).powi(2)));
+                let mut top = 0;
+                feet[0] = 0;
+                bounds[0] = f64::NEG_INFINITY;
+                bounds[1] = f64::INFINITY;
+                for at in 1..line.len() {
+                    loop {
+                        let foot = feet[top];
+                        let meets = ((line[at] + (at * at) as f64)
+                            - (line[foot] + (foot * foot) as f64))
+                            / (2 * (at - foot)) as f64;
+                        if meets > bounds[top] {
+                            top += 1;
+                            feet[top] = at;
+                            bounds[top] = meets;
+                            bounds[top + 1] = f64::INFINITY;
+                            break;
+                        }
+                        top -= 1;
                     }
-                    top -= 1;
+                }
+                let mut held = 0;
+                for (at, out) in row[start..end].iter_mut().enumerate() {
+                    while bounds[held + 1] < at as f64 {
+                        held += 1;
+                    }
+                    let apart = at as f64 - feet[held] as f64;
+                    *out = ((apart * apart + line[feet[held]]).sqrt() * self.cell) as f32;
                 }
             }
-            let mut held = 0;
-            for at in 0..count {
-                while bounds[held + 1] < at as f64 {
-                    held += 1;
-                }
-                let apart = at as f64 - feet[held] as f64;
-                out[first + at * step] = apart * apart + line[feet[held]];
-            }
-        };
-        for column in 0..self.columns {
-            sweep(&mut out, column, self.columns, self.rows);
         }
-        for row in 0..self.rows {
-            sweep(&mut out, row * self.columns, 1, self.columns);
-        }
-        out.into_iter()
-            .map(|squared| (squared.sqrt() * self.cell) as f32)
-            .collect()
+        out
     }
 
     /// The skeleton: cells taken off the outside in, nearest the edge first, as long as

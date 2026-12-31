@@ -10,6 +10,9 @@
 
 use std::ops::Range;
 
+use crate::graph::{Plan, SHORTEST};
+use crate::network::smoothed;
+
 /// What the ground rises or falls, metres, and in how many metres of road, where it is
 /// no road.
 const FACE: f64 = 5.0;
@@ -41,17 +44,109 @@ const LONGEST: f64 = 5000.0;
 const CUT_OFF: f64 = 150.0;
 const UNDER: f64 = 3.0;
 
+/// How far over the road of a tunnel the ground is where it goes in: its height and its
+/// lining.
+const ROOF: f64 = 5.7;
+/// How far over the ground a road is that is on a bridge, metres.
+const CLEAR_OF: f64 = 2.5;
+
+/// Where a road is under the ground or over it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Crossing {
+    /// From where to where, as parts of the road's length.
+    pub parts: [f64; 2],
+    /// Whether it is on a bridge, and not in a tunnel.
+    pub over: bool,
+}
+
+/// The heights of a road out of the ground's at points `step` metres apart, smoothed,
+/// for a road does not climb over what a survey point beside it stands on. With
+/// `through`, which says what ends of it are at another road, it goes through hills.
+pub fn levelled(
+    mut raw: Vec<Option<f64>>,
+    step: f64,
+    through: Option<[bool; 2]>,
+) -> (Vec<f64>, Vec<Crossing>) {
+    let ground = bridged(&raw);
+    let found = through.map_or_else(Vec::new, |joined| gaps(&ground, step, joined));
+    for gap in &found {
+        let ends = [gap.points.start, gap.points.end - 1];
+        let known = [0, 1].map(|end| gap.known[end].then(|| ground[ends[end]]));
+        raw[gap.points.clone()].fill(None);
+        for (end, at) in ends.into_iter().enumerate() {
+            raw[at] = known[end].or(known[1 - end]);
+        }
+    }
+    let as_plan: Vec<Plan> = bridged(&raw).iter().map(|&z| [z, 0.0]).collect();
+    let level: Vec<f64> = (smoothed(&as_plan, 10.0 / step).iter())
+        .map(|at| at[0])
+        .collect();
+    let last = (ground.len() - 1) as f64;
+    let mut crossings = Vec::new();
+    for gap in found {
+        let mut add = |run: Range<usize>, over| {
+            let parts = [run.start, run.end - 1].map(|at| at as f64 / last);
+            crossings.push(Crossing { parts, over });
+        };
+        for run in runs(gap.points.clone(), |at| level[at] - ground[at] > CLEAR_OF) {
+            add(run, true);
+        }
+        // In the open up to where there is room over it for a tunnel.
+        for run in runs(gap.points, |at| ground[at] >= level[at] + ROOF) {
+            if (run.len() - 1) as f64 * step >= SHORTEST {
+                add(run, false);
+            }
+        }
+    }
+    (level, crossings)
+}
+
+/// The runs of points that something is so of.
+fn runs(points: Range<usize>, is: impl Fn(usize) -> bool) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for at in points.filter(|&at| is(at)) {
+        match out.last_mut() {
+            Some(run) if run.end == at => run.end += 1,
+            _ => out.push(at..at + 1),
+        }
+    }
+    out
+}
+
+/// The heights with those between two that are known on a line from one to the other.
+fn bridged(raw: &[Option<f64>]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut before: Option<(usize, f64)> = None;
+    for (index, height) in raw.iter().enumerate() {
+        if let Some(z) = *height {
+            before = Some((index, z));
+            out.push(z);
+            continue;
+        }
+        let after = raw[index..].iter().position(Option::is_some);
+        let after = after.and_then(|away| Some((index + away, raw[index + away]?)));
+        out.push(match (before, after) {
+            (Some((from, a)), Some((to, b))) => {
+                a + (b - a) * (index - from) as f64 / (to - from) as f64
+            }
+            (Some((_, z)), None) | (None, Some((_, z))) => z,
+            (None, None) => 0.0,
+        });
+    }
+    out
+}
+
 /// The points of a road between which it does not lie on the ground, and whether its
 /// height at the first and the last of them is known.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Gap {
-    pub points: Range<usize>,
-    pub known: [bool; 2],
+struct Gap {
+    points: Range<usize>,
+    known: [bool; 2],
 }
 
 /// Where a road leaves the ground, by the height of the `ground` along it at points
 /// `step` metres apart. `joined` says which of its ends are at another road.
-pub fn gaps(ground: &[f64], step: f64, joined: [bool; 2]) -> Vec<Gap> {
+fn gaps(ground: &[f64], step: f64, joined: [bool; 2]) -> Vec<Gap> {
     let count = ground.len();
     let span = |metres: f64| ((metres / step).round() as usize).max(1);
     let within = span(WITHIN);

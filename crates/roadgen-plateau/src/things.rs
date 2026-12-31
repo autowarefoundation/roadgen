@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use roadgen_core::buildings::{
     ridge_direction, Building, BuildingPart, Footprint, Roof, RoofShape, Solid,
 };
+use roadgen_core::geometry::plan::bounds;
 use roadgen_core::geometry::Point3;
 use roadgen_core::id::{BuildingId, BuildingPartId, TinSurfaceId};
 use roadgen_core::map::Map;
@@ -55,42 +56,41 @@ pub fn land(
     if corners.is_empty() {
         return Ok(None);
     }
-    let bounds = nodes.iter().fold(
-        [
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-        ],
-        |b, p| [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)],
-    );
-    let refused = |error: roadgen_core::terrain::TinError| ImportError::Invalid(error.to_string());
-    let patch = Patch::new(bounds, nodes, corners).map_err(refused)?;
+    let bounds = bounds(&nodes.iter().map(|at| [at.x, at.y]).collect::<Vec<_>>());
+    let patch = Patch::new(bounds, nodes, corners).map_err(ImportError::invalid)?;
     if patch.flaws() == (0, 0) {
         return Tin::new(patch.nodes().to_vec(), patch.triangles().to_vec())
             .map(Some)
-            .map_err(refused);
+            .map_err(ImportError::invalid);
     }
     notes.note("the terrain's triangles overlap one another; its points are triangulated afresh");
+    triangulated(patch.nodes().iter().copied(), |_| true).map(Some)
+}
+
+/// The land through some points, with the triangles of it that `keep` has.
+pub fn triangulated(
+    points: impl IntoIterator<Item = Point3>,
+    keep: impl Fn([Point3; 3]) -> bool,
+) -> Result<Tin, ImportError> {
     let mut mesh: DelaunayTriangulation<Point2<f64>> = DelaunayTriangulation::new();
-    let mut heights: Vec<Point3> = Vec::new();
-    for node in patch.nodes() {
-        let handle = mesh
-            .insert(Point2::new(node.x, node.y))
-            .map_err(|error| ImportError::Invalid(error.to_string()))?;
-        if handle.index() == heights.len() {
-            heights.push(*node);
+    let mut nodes: Vec<Point3> = Vec::new();
+    for point in points {
+        let handle = (mesh.insert(Point2::new(point.x, point.y))).map_err(ImportError::invalid)?;
+        // One in the place of another is that other.
+        if handle.index() == nodes.len() {
+            nodes.push(point);
         }
     }
     let triangles = mesh
         .inner_faces()
         .map(|face| face.vertices().map(|vertex| vertex.fix().index() as u32))
         .filter(|triangle| {
-            let [a, b, c] = triangle.map(|at| heights[at as usize]);
-            ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs() > 1e-4
+            let corners = triangle.map(|at| nodes[at as usize]);
+            let [a, b, c] = corners;
+            ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs() > 1e-4 && keep(corners)
         })
         .collect();
-    Tin::new(heights, triangles).map(Some).map_err(refused)
+    Tin::new(nodes, triangles).map_err(ImportError::invalid)
 }
 
 pub fn put_land(map: &mut Map, tin: Tin, files: &str, trace: &mut Trace) {
