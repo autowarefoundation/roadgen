@@ -25,6 +25,7 @@ import os
 from . import evaluate as measures
 from . import lens as _lens
 from ._roadgen import semantic_classes
+from .driven import driven
 from .evaluate import _numpy, statistics
 from .frames import Camera, Transform
 from .scene import _read_json
@@ -51,6 +52,10 @@ METRICS = {
     "depth": ("m", "lower"),
     "ground_gap": ("m", "lower"),
     "cracks": ("count", "lower"),
+    # Where was driven
+    "wrong_way": ("share", "lower"),
+    "off_lane": ("share", "lower"),
+    "missing_connections": ("count", "lower"),
     # Appearance
     "psnr": ("dB", "higher"),
     "ssim": ("likeness", "higher"),
@@ -276,6 +281,7 @@ def against(
             out, road_map, surface, of("sign", "light", "stop_line", "crosswalk", "object"), reach
         )
         _markings(out, road_map, of("marking"))
+        _driven(out, road_map, of("pose"), observations.gap, tile_size)
         out.placed = of("elevation", "boundary", "sign", "light", "stop_line", "crosswalk")
         out.placed += [held for held in of("object", "marking") if held.element is not None]
         if out.placed:
@@ -480,6 +486,43 @@ def _boundaries(out, road_map, seen, reach):
     if errors:
         groups = [("element", *_repeated(names, errors))]
         out.errors_of("lane_boundary", numpy.concatenate(errors), used, groups)
+
+
+def _driven(out, road_map, seen, gap, tile_size):
+    """Whether the map has lanes where the vehicle drove, that go its way and are joined."""
+    numpy = _numpy()
+    # Of two poses at one time, the one that is surer.
+    at = {held.time: held for held in sorted(seen, key=lambda held: held.confidence)}
+    poses = [
+        (time, Transform(at[time].values["position"], at[time].values["orientation"]))
+        for time in sorted(at)
+    ]
+    found = driven(road_map, poses, gap)
+    if found["backward"] > 0.0:
+        what = "%.0f m were not driven the way the vehicle faced, and say nothing of the lanes"
+        out.warn("not-forward", None, what % found["backward"])
+    metres = found["metres"]
+    if not metres:
+        return
+    against = found["wrong_way"]
+    out.add("wrong_way", sum(against.values()) / metres, seen, metres=metres)
+    for lane, much in against.items():
+        both = much + found["lanes"].get(lane, 0.0)
+        out.add("wrong_way", much / both, seen, of={"element": lane}, metres=both)
+    outside = numpy.array([much for _, much in found["outside"]])
+    out.add("off_lane", outside.sum() / metres, seen, metres=metres)
+    if len(outside):
+        places = numpy.array([place for place, _ in found["outside"]])
+        for tile, where in _parts(*_tiles(places, tile_size)):
+            out.add("off_lane", outside[where].sum() / metres, seen, of={"tile": tile})
+    missing = {}
+    for held in found["missing"]:
+        missing.setdefault(held["from"], []).append(held)
+        what = "the vehicle went on to %s, and the map has no way there" % held["to"]
+        out.warn("no-connection", held["from"], what)
+    out.add("missing_connections", len(found["missing"]), seen, missing=found["missing"])
+    for lane, held in missing.items():
+        out.add("missing_connections", len(held), seen, of={"element": lane}, missing=held)
 
 
 #: What of the map each kind of thing that is seen is.

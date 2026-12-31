@@ -958,6 +958,10 @@ class Map:
     def successors(self, lane: str) -> list[str]: ...
     def lane_centerline(self, lane: str) -> list[Point]: ...
     def lane_road(self, lane: str) -> str: ...
+    def lane_type(self, lane: str) -> str:
+        """What a lane is for: `driving`, `shoulder`, `sidewalk`, ..."""
+    def road_junction(self, road: str) -> Optional[str]:
+        """The junction a road is a way through, or `None` for any other road."""
     def lane_boundaries(self, lane: str) -> tuple[list[Point], list[Point]]:
         """A lane's two edges, `(left, right)`, in travel order."""
     def reference_line(self, road: str) -> list[tuple[float, Point]]:
