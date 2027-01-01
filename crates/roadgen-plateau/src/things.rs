@@ -387,7 +387,10 @@ pub fn put_buildings(
         ));
     }
     if let Some(models) = models {
-        models.finish(notes);
+        models.finish(
+            "buildings have a model of their LOD2 faces drawn in their place",
+            notes,
+        );
     }
     if courts > 0 {
         notes.note(format!(

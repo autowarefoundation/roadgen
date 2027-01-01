@@ -89,7 +89,7 @@ jobs:
           # which is how a Cosmos reader reads it. sumolib reads the SUMO network.
           # protobuf and grpcio-tools (which bundles protoc) compile the IR schema
           # for the importer that reads a document knowing nothing of roadgen.
-          pip install maturin pytest pandas pyarrow sumolib protobuf grpcio-tools
+          pip install maturin pytest pandas pyarrow sumolib protobuf grpcio-tools rosbags
           maturin build --release --out dist
           # By its file: by name, pip takes the release on PyPI, whose version is higher
           # than the one the manifests hold between releases.

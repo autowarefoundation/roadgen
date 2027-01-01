@@ -23,7 +23,7 @@ roadgen-gpudrive.workspace = true
 roadgen-womd.workspace = true
 roadgen-commonroad.workspace = true
 roadgen-osm.workspace = true
-roadgen-plateau.workspace = true
+roadgen-plateau = { workspace = true, features = ["serde"] }
 roadgen-proto.workspace = true
 roadgen-rdshq.workspace = true
 roadgen-sumo.workspace = true

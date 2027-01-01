@@ -1870,6 +1870,7 @@ dependencies = [
  "roadgen-core",
  "roadgen-lanelet2",
  "roadgen-opendrive",
+ "serde",
  "serde_json",
  "spade",
  "tempfile",

@@ -2178,9 +2178,29 @@ class Scene(_Follower):
             scene.render.engine = next((k for k in kinds if "EEVEE" in k), "BLENDER_EEVEE")
             scene.eevee.taa_render_samples = samples
         try:
-            self.bpy.ops.render.render(write_still=True)
+            with self._apart():
+                self.bpy.ops.render.render(write_still=True)
         finally:
             scene.render.engine = "CYCLES"
+
+    @contextlib.contextmanager
+    def _apart(self):
+        """Has the road surfaces a little apart meanwhile. The ways through a junction lie
+        over each other at one height, and what is exactly in one plane is drawn black:
+        each is up to 4 mm higher, by its name."""
+        before = []
+        try:
+            for name in self._registry:
+                if self.state.objects[name]["class"] == "road":
+                    thing = self._object(name)
+                    before.append((thing, thing.location.z))
+                    thing.location.z += zlib.crc32(name.encode()) % 100 * 4e-5
+            yield
+        finally:
+            for thing, height in before:
+                thing.location.z = height
+            # So that whoever reads where they are next is told so.
+            self.bpy.context.view_layer.update()
 
     def _pixels(self, path):
         """A picture's values as they are in the file, its first row the top one."""

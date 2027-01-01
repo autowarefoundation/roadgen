@@ -9,9 +9,10 @@
 //! straight across all of them on a road of constant grade — comes back as the
 //! pieces it went out as.
 //!
-//! A `<paramPoly3>` is a cubic and cannot be cut, so it takes a straight grade
-//! from its start height to its end height; and a `<poly3>` is a shape the IR has
-//! no piece for, so it is walked into a polyline. Both are reported.
+//! A `<paramPoly3>` is a cubic and cannot be cut, so it takes the heights of the
+//! profile as near as one cubic has them; and a `<poly3>` is a shape the IR has
+//! no piece for, so it is walked into a polyline. Both are reported, the first where it
+//! is off.
 
 use opendrive::road::geometry::geometry_type::GeometryType;
 use opendrive::road::geometry::param_poly_3_p_range::ParamPoly3pRange;
@@ -36,6 +37,9 @@ pub const SNAP_TOLERANCE: f64 = 0.1;
 
 /// Heights closer than this are the same height.
 const HEIGHT_TOLERANCE: f64 = 1e-6;
+
+/// How far the heights of a cubic may be from the profile's and not be told of, metres.
+const CLIMB_TOLERANCE: f64 = 0.02;
 
 /// The road's reference line as one [`Curve3`], moved by `shift` from where the
 /// document puts it — which is nowhere, unless the road is moved onto a neighbour it
@@ -225,13 +229,6 @@ impl<'a> Piece<'a> {
                 Ok(pieces)
             }
             GeometryType::ParamPoly3(cubic) => {
-                if !elevation.is_linear_over(self.station, self.end_station()) {
-                    approximations.count(
-                        "a cubic reference-line piece cannot be cut, so the elevation along \
-                         {n} `<paramPoly3>` pieces is read as a straight grade between their \
-                         ends",
-                    );
-                }
                 let end_z = elevation.at(self.end_station());
                 let (sin, cos) = self.heading.sin_cos();
                 // The polynomial's parameter runs to 1 or to the piece's length;
@@ -268,10 +265,19 @@ impl<'a> Piece<'a> {
                         )
                     })
                     .collect();
-                Ok(vec![Curve3::Bezier(Bezier3::new(
-                    [control[0], control[1], control[2], control[3]],
-                    config,
-                )?)])
+                let straight =
+                    Bezier3::new([control[0], control[1], control[2], control[3]], config)?;
+                if elevation.is_linear_over(self.station, self.end_station()) {
+                    return Ok(vec![Curve3::Bezier(straight)]);
+                }
+                let (curve, off) = self.climbing(straight, elevation, config)?;
+                if off > CLIMB_TOLERANCE {
+                    approximations.count(
+                        "a cubic reference-line piece cannot be cut, so the elevation along \
+                         {n} `<paramPoly3>` pieces is read as the one cubic nearest to it",
+                    );
+                }
+                Ok(vec![Curve3::Bezier(curve)])
             }
             GeometryType::Poly3(poly) => {
                 approximations.count(
@@ -302,6 +308,52 @@ impl<'a> Piece<'a> {
                 Ok(vec![Curve3::Polyline(Polyline3::new(points)?)])
             }
         }
+    }
+
+    /// A cubic in plan with the heights of the profile, as near as a cubic has them: its
+    /// ends are kept, and the two control points between are fitted by least squares. Also
+    /// how far off it is at the worst, metres.
+    fn climbing(
+        &self,
+        curve: Bezier3,
+        elevation: &Elevation,
+        config: SamplingConfig,
+    ) -> Result<(Bezier3, f64), ImportError> {
+        let mut control = *curve.control();
+        let samples = Curve3::Bezier(curve).samples(config)?;
+        // The curve's vertices are at equal steps of its parameter.
+        let steps = (samples.len() - 1).max(1) as f64;
+        let over = samples.last().map_or(1.0, |last| last.station.max(1e-9));
+        let wanted: Vec<([f64; 4], f64)> = (samples.iter().enumerate())
+            .map(|(index, sample)| {
+                let t = index as f64 / steps;
+                let u = 1.0 - t;
+                let weights = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+                let station = self.station + self.length * sample.station / over;
+                (weights, elevation.at(station))
+            })
+            .collect();
+        let (mut aa, mut ab, mut bb, mut ar, mut br) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for ([w0, a, b, w3], z) in &wanted {
+            let rest = z - w0 * control[0].z - w3 * control[3].z;
+            aa += a * a;
+            ab += a * b;
+            bb += b * b;
+            ar += a * rest;
+            br += b * rest;
+        }
+        let by = aa * bb - ab * ab;
+        if by.abs() > 1e-12 {
+            control[1].z = (ar * bb - br * ab) / by;
+            control[2].z = (br * aa - ar * ab) / by;
+        }
+        let off = (wanted.iter())
+            .map(|(weights, z)| {
+                let at: f64 = weights.iter().zip(&control).map(|(w, p)| w * p.z).sum();
+                (at - z).abs()
+            })
+            .fold(0.0, f64::max);
+        Ok((Bezier3::new(control, config)?, off))
     }
 
     /// The spans this piece is cut into, each with a straight grade.

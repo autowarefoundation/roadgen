@@ -66,21 +66,22 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
-use roadgen_core::geometry::{Frame3, Point3, SamplingConfig, Vector3};
-use roadgen_core::id::RoadId;
+use roadgen_core::geometry::{Curve3, Frame3, Point3, SamplingConfig, Vector3};
+use roadgen_core::id::{JunctionId, LaneId, RoadId};
 use roadgen_core::map::{Map, Road};
 pub use roadgen_core::scene::SurfaceConfig;
-use roadgen_core::semantics::{LaneType, MarkingColor, RoadMarking};
+use roadgen_core::semantics::{LaneType, MapObject, MarkingColor, ObjectGeometry, RoadMarking};
 use roadgen_core::surface::Relief;
-use roadgen_core::topology::LateralSide;
+use roadgen_core::topology::{Direction, LateralSide, RoadLinkTarget};
+use roadgen_opendrive::road_coordinates::locate;
 
 use crate::blocks::{each, Key, Keyed, Wanted};
-use crate::depend::{read_by, Graph};
+use crate::depend::{crossed, read_by, Graph};
 use crate::facades;
 use crate::materials;
 use crate::mesh::Mesh;
 use crate::tags::{mesh_name, Role};
-use crate::terrain::{Land, Patchwork, Section};
+use crate::terrain::{gaps, Land, Patchwork, Section};
 
 /// Every mesh a map's surface is made of, in the order they are written.
 ///
@@ -145,6 +146,35 @@ struct Paint {
     sampling: SamplingConfig,
 }
 
+/// What is paved of a junction besides its roads, and what that was made from.
+#[derive(Debug, Default)]
+struct Gaps {
+    among: Vec<Arc<Section>>,
+    mesh: Option<Arc<Drawn>>,
+    sections: Vec<Arc<Section>>,
+}
+
+impl Gaps {
+    fn of(junction: &JunctionId, among: Vec<Arc<Section>>, material: usize) -> Gaps {
+        let gaps = gaps(&among);
+        let mut mesh = Mesh::new("", Role::Road, material);
+        for gap in &gaps {
+            mesh.sheet(&gap.positions, &gap.triangles, 0);
+        }
+        mesh.belongs_to(junction);
+        Gaps {
+            among,
+            mesh: (!gaps.is_empty()).then(|| Drawn::new(mesh)),
+            sections: gaps.into_iter().map(|gap| gap.section).collect(),
+        }
+    }
+
+    fn is_among(&self, sections: &[Arc<Section>]) -> bool {
+        self.among.len() == sections.len()
+            && (self.among.iter().zip(sections)).all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+}
+
 /// The roads as they were made last, and what each was made from: of the next map, those are
 /// made that something of that is different for.
 #[derive(Debug, Default)]
@@ -154,6 +184,7 @@ pub(crate) struct Paving {
     before: Option<Map>,
     graph: Graph,
     roads: HashMap<RoadId, Paved>,
+    gaps: HashMap<JunctionId, Gaps>,
     made: usize,
 }
 
@@ -170,6 +201,7 @@ impl Paving {
             lanes: map.lanes,
             surface_features: map.surface_features,
             marking_styles: map.marking_styles,
+            objects: map.objects,
             ..Map::new(map.metadata)
         });
     }
@@ -220,6 +252,7 @@ impl Paving {
             .filter(|road| self.roads[&road.id].facing != facing(road));
         stale.extend(turned.map(|road| road.id.clone()));
         let again = of(&stale);
+        let crossed = crossed(map);
         let made = each(&again, |road| {
             let own;
             let rungs = match rungs_of.get(&road.id) {
@@ -234,12 +267,52 @@ impl Paving {
                 road,
                 rungs.as_deref().unwrap_or(&[]),
                 facing(road),
+                crossed.get(&road.id).map_or(&[], Vec::as_slice),
                 &paint,
             )
         });
         self.made = again.len();
         for (road, made) in again.iter().zip(made) {
             self.roads.insert(road.id.clone(), made);
+        }
+        self.fill(map);
+    }
+
+    /// Has what is paved of each junction besides its roads, where those are not what they
+    /// were.
+    fn fill(&mut self, map: &Map) {
+        let mut among: HashMap<&JunctionId, Vec<Arc<Section>>> = HashMap::new();
+        for road in map.roads.iter() {
+            let ends = [&road.link.predecessor, &road.link.successor];
+            let arm = ends.into_iter().filter_map(|end| match end {
+                Some(RoadLinkTarget::Junction(junction)) => Some(junction),
+                _ => None,
+            });
+            let junctions: HashSet<&JunctionId> = road.junction.iter().chain(arm).collect();
+            for junction in junctions {
+                let sections = &self.roads[&road.id].sections;
+                among
+                    .entry(junction)
+                    .or_default()
+                    .extend(sections.iter().cloned());
+            }
+        }
+        self.gaps
+            .retain(|junction, held| among.get(junction).is_some_and(|it| held.is_among(it)));
+        among.retain(|junction, _| !self.gaps.contains_key(junction));
+        let among: Vec<(&JunctionId, Vec<Arc<Section>>)> = among.into_iter().collect();
+        let made = each(&among, |(junction, among)| {
+            // Of what the ways through it are.
+            let ways = map.junctions.get(junction).into_iter();
+            let mut meshes = (ways.flat_map(|junction| &junction.connecting_roads))
+                .filter_map(|road| self.roads.get(road))
+                .flat_map(|paved| &paved.meshes)
+                .filter(|drawn| drawn.mesh.role == Role::Road);
+            let material = (meshes.next()).map_or(materials::ASPHALT, |it| it.mesh.materials[0]);
+            Gaps::of(junction, among.clone(), material)
+        });
+        for ((junction, _), made) in among.iter().zip(made) {
+            self.gaps.insert((*junction).clone(), made);
         }
     }
 
@@ -267,6 +340,19 @@ impl Paving {
             }
             land.sections(&paved.sections);
         }
+        for junction in map.junctions.iter() {
+            let Some(gaps) = self.gaps.get_mut(&junction.id) else {
+                continue;
+            };
+            if let Some(drawn) = &mut gaps.mesh {
+                let name = mesh_name(map_name, Role::Road, ordinals.take(Role::Road));
+                if drawn.mesh.name != name {
+                    Arc::make_mut(drawn).mesh.name = name;
+                }
+                out.push(drawn.clone());
+            }
+            land.sections(&gaps.sections);
+        }
         out
     }
 }
@@ -276,12 +362,20 @@ fn middle_of(rungs: &[Rung]) -> Option<Point3> {
 }
 
 /// One road: every band, line and flank of it.
-fn pave(map: &Map, road: &Road, rungs: &[Rung], facing: Option<Point3>, paint: &Paint) -> Paved {
+fn pave(
+    map: &Map,
+    road: &Road,
+    rungs: &[Rung],
+    facing: Option<Point3>,
+    crossed: &[&MapObject],
+    paint: &Paint,
+) -> Paved {
     let (mut meshes, mut sections) = (Vec::new(), Vec::new());
     // The numbers they have among all the map's are given them later.
     let mut ordinal = Ordinals::default();
     // Once per road: every section of it reads the same features.
     let relief = Relief::of(map, &road.id);
+    let bare = Bare::of(map, road, crossed);
     for section in 0..road.sections.len() {
         let Some(layout) = Layout::of(map, road, section, &paint.config)
             .map(|layout| layout.with_relief(relief.clone()))
@@ -309,7 +403,7 @@ fn pave(map: &Map, road: &Road, rungs: &[Rung], facing: Option<Point3>, paint: &
         let surface: &[Cross] = refined.as_deref().unwrap_or(&within);
         let first = meshes.len();
         layout.surfaces(surface, "", &mut ordinal, &mut meshes);
-        layout.markings(map, surface, "", &mut ordinal, &mut meshes);
+        layout.markings(map, surface, &bare, "", &mut ordinal, &mut meshes);
         for mesh in &mut meshes[first..] {
             mesh.also(&road.id);
         }
@@ -1276,10 +1370,12 @@ impl<'a> Layout<'a> {
         &self,
         map: &Map,
         rungs: &[Cross],
+        bare: &[Bare],
         map_name: &str,
         ordinals: &mut Ordinals,
         out: &mut Vec<Mesh>,
     ) {
+        let stations: Vec<f64> = rungs.iter().map(|cross| cross.rung.station).collect();
         let mut mesh = Mesh::new(
             mesh_name(map_name, Role::Marking, ordinals.take(Role::Marking)),
             Role::Marking,
@@ -1321,6 +1417,22 @@ impl<'a> Layout<'a> {
                     &[1.0, -1.0]
                 }
             };
+            // A line between two lanes is not painted over a crosswalk, nor past where
+            // one of them stops.
+            let beside = [cut.checked_sub(1), Some(cut)].map(|index| {
+                self.lanes
+                    .get(index?)
+                    .filter(|it| it.lane_type.is_drivable())
+            });
+            let gaps: Vec<(f64, f64)> = match beside {
+                [Some(left), Some(right)] => (bare.iter())
+                    .filter(|bare| {
+                        (bare.lane.as_ref()).is_none_or(|it| *it == left.id || *it == right.id)
+                    })
+                    .map(|bare| bare.range)
+                    .collect(),
+                _ => Vec::new(),
+            };
             let slot = mesh.slot_for(match boundary.color {
                 MarkingColor::White => materials::MARKING_WHITE,
                 MarkingColor::Yellow => materials::MARKING_YELLOW,
@@ -1345,7 +1457,10 @@ impl<'a> Layout<'a> {
                     RoadMarking::SolidBroken => index == 1,
                     _ => false,
                 };
-                paint(&mut mesh, &rail, &config, broken, phase, slot);
+                for (before, run) in clear_of(&rail, &stations, &gaps) {
+                    let phase = phase.map(|phase| phase - before);
+                    paint(&mut mesh, &run, &config, broken, phase, slot);
+                }
             }
         }
         out.push(mesh);
@@ -1599,6 +1714,118 @@ fn share(inner: f64, outer: f64) -> (f64, f64) {
 enum Neighbour {
     Left,
     Right,
+}
+
+/// A stretch of a road where no line is painted between lanes.
+struct Bare {
+    range: (f64, f64),
+    /// The one lane whose lines they are, or those of all.
+    lane: Option<LaneId>,
+}
+
+impl Bare {
+    /// Each crosswalk, and from each stop line on to the crosswalk or the end of the road
+    /// that it is there for.
+    fn of(map: &Map, road: &Road, crossed: &[&MapObject]) -> Vec<Bare> {
+        /// How far past a stop line that may be, metres.
+        const AHEAD: f64 = 15.0;
+        let Ok(length) = road.horizontal_length() else {
+            return Vec::new();
+        };
+        let reach = |curves: &[&Curve3]| {
+            let ends = (curves.iter()).flat_map(|it| [it.start_point(), it.end_point()]);
+            let at = ends.filter_map(|end| Some(locate(map, road, end)?.s));
+            at.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), s| {
+                (low.min(s), high.max(s))
+            })
+        };
+        let mut out: Vec<Bare> = (crossed.iter())
+            .filter_map(|object| match &object.geometry {
+                ObjectGeometry::Band { left, right } => Some(Bare {
+                    range: reach(&[left, right]),
+                    lane: None,
+                }),
+                _ => None,
+            })
+            .collect();
+        for object in crossed {
+            let ObjectGeometry::Line(line) = &object.geometry else {
+                continue;
+            };
+            let (low, high) = reach(&[line]);
+            let at = (low + high) / 2.0;
+            for lane in object.lanes.iter().filter_map(|lane| map.lanes.get(lane)) {
+                let forward = lane.direction == Direction::Forward;
+                let crossings = (out.iter().filter(|bare| bare.lane.is_none())).map(|bare| {
+                    if forward {
+                        bare.range.0
+                    } else {
+                        bare.range.1
+                    }
+                });
+                let to = crossings
+                    .chain([if forward { length } else { 0.0 }])
+                    .filter(|to| (0.0..AHEAD).contains(&if forward { to - at } else { at - to }))
+                    .min_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()));
+                if let Some(to) = to {
+                    out.push(Bare {
+                        range: (at.min(to), at.max(to)),
+                        lane: Some(lane.id.clone()),
+                    });
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A point of a painted line, and the way across it there.
+type Painted = (Point3, Vector3);
+
+/// What is left of a line with the stretches in `gaps` taken out of it, each with how far
+/// along the line it begins. `stations` are those of the line's vertices.
+fn clear_of(rail: &[Painted], stations: &[f64], gaps: &[(f64, f64)]) -> Vec<(f64, Vec<Painted>)> {
+    let (Some(&first), Some(&last)) = (stations.first(), stations.last()) else {
+        return Vec::new();
+    };
+    let mut gaps = gaps.to_vec();
+    gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut runs, mut from) = (Vec::new(), first);
+    for (start, end) in gaps {
+        runs.push((from, start.min(last)));
+        from = from.max(end);
+    }
+    runs.push((from, last));
+    let at = |station: f64| {
+        let index = (stations.partition_point(|&it| it <= station)).clamp(1, stations.len() - 1);
+        let (a, b) = (stations[index - 1], stations[index]);
+        let t = if b > a { (station - a) / (b - a) } else { 0.0 };
+        let (p, q) = (rail[index - 1], rail[index]);
+        (p.0.lerp(q.0, t), p.1 + (q.1 - p.1) * t)
+    };
+    let length = |line: &[Painted]| -> f64 {
+        let pairs = line.windows(2);
+        pairs.map(|pair| pair[0].0.distance_to(pair[1].0)).sum()
+    };
+    let between = |from: f64, to: f64| -> Vec<Painted> {
+        let within = (stations.iter().zip(rail))
+            .filter(|(&it, _)| it > from + 1e-6 && it < to - 1e-6)
+            .map(|(_, painted)| *painted);
+        [at(from)]
+            .into_iter()
+            .chain(within)
+            .chain([at(to)])
+            .collect()
+    };
+    if let [(from, to)] = runs[..] {
+        if from <= first && to >= last {
+            return vec![(0.0, rail.to_vec())];
+        }
+    }
+    (runs.into_iter())
+        .filter(|(from, to)| to - from > 0.05)
+        .map(|(from, to)| (length(&between(first, from)), between(from, to)))
+        .collect()
 }
 
 /// Lays a painted line along `rail`, whole or in dashes.
@@ -1860,6 +2087,57 @@ mod tests {
             builder.connect_via(&junction, from, to).unwrap();
         }
         builder.finish().unwrap().validate().unwrap()
+    }
+
+    #[test]
+    fn lines_between_lanes_end_at_the_stop_line_and_leave_a_crosswalk_bare() {
+        use roadgen_core::prelude::*;
+        use roadgen_core::semantics::BoundaryMarking;
+        let solid = BoundaryMarking {
+            marking: RoadMarking::Solid,
+            color: MarkingColor::White,
+        };
+        let mut builder = MapBuilder::default();
+        let lanes = [Direction::Backward, Direction::Forward]
+            .map(|way| {
+                LaneSpec::new(PositiveWidth::new(3.5).unwrap(), way).with_markings(solid, solid)
+            })
+            .into();
+        let ends = [Point3::new(0.0, 0.0, 0.0), Point3::new(100.0, 0.0, 0.0)];
+        let road = builder
+            .add_road(RoadSpec::line(ends[0], ends[1], lanes).unwrap())
+            .unwrap();
+        builder.add_crosswalk(&road, 0.5, 4.0).unwrap();
+        let forward = LaneRef::new(road.clone(), 1);
+        builder
+            .add_stop_line_at(&forward, LaneEnd::End, 54.0)
+            .unwrap();
+        let map = builder.finish().unwrap().validate().unwrap();
+        let config = SurfaceConfig::default();
+        let meshes = build(&map, "t", &config);
+        // The road's own paint, which goes from one end of it to the other.
+        let along = |mesh: &Mesh| {
+            let xs = mesh.positions.iter().map(|at| at.x);
+            xs.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), x| {
+                (low.min(x), high.max(x))
+            })
+        };
+        let lines = meshes
+            .iter()
+            .find(|mesh| mesh.role == Role::Marking && along(mesh) == (0.0, 100.0))
+            .expect("the lines of the road");
+        let of = |middle: bool| -> Vec<f64> {
+            let at = lines.positions.iter();
+            let at = at.filter(|at| (at.y.abs() < 1.0) == middle);
+            at.map(|at| at.x).collect()
+        };
+        // It stops at the stop line at 46 and goes on after the crossing, at 52.
+        let middle = of(true);
+        assert!(middle.iter().all(|&x| x < 46.01 || x > 51.99), "{middle:?}");
+        assert!(middle.iter().any(|&x| (x - 46.0).abs() < 0.01));
+        assert!(middle.iter().any(|&x| (x - 52.0).abs() < 0.01));
+        // The edges of the road go on.
+        assert!(!of(false).iter().any(|&x| (x - 46.0).abs() < 0.01));
     }
 
     /// A straight road 300 m long, on a bridge from 100 m to 200 m if `bridged`.

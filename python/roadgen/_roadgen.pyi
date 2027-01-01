@@ -225,6 +225,18 @@ class Map:
     def add_traffic_light(
         self, lane: LaneRef, end: str = "end", height: float = 5.0, setback: float = 0.0
     ) -> str: ...
+    def add_traffic_light_seen(
+        self, name: str, left: Point, right: Point, height: float, lanes: Sequence[LaneRef]
+    ) -> str:
+        """A light where one was seen, for the traffic of `lanes`: the ends of its
+        housing's lower edge as those who look at it have them, and the housing's own
+        height. It stays there whatever becomes of the road."""
+    def add_crosswalk_seen(
+        self, name: str, left: Sequence[Point], right: Sequence[Point]
+    ) -> str:
+        """A crossing where one was seen, in a junction as well as on a road: its two edges,
+        both from the same kerb to the other. It is over whatever lanes and turns go across
+        it, and stays there whatever becomes of the roads."""
     def add_traffic_sign(
         self, lane: LaneRef, code: str, end: str = "end", height: float = 2.5, setback: float = 0.0
     ) -> str: ...
@@ -237,6 +249,19 @@ class Map:
         lanes: Sequence[LaneRef],
         stop_line: Optional[str] = None,
     ) -> None: ...
+    def set_traffic_lights(
+        self, lane: LaneRef, lights: Sequence[str], stop_line: Optional[str] = None
+    ) -> None:
+        """Says which lights and which stop line a lane is under, instead of whatever it was
+        under before; with no lights it is under none."""
+    def lanes_across(self, from_: Point, to: Point) -> list[tuple[LaneRef, str, float]]:
+        """The driving lanes a line painted from one point to the other is across, each with
+        the `end` it leaves its road by and the `setback` of the line from there: what
+        `add_stop_line` takes. A line in a junction is of the lane that ends before it."""
+    def lanes_facing(self, position: Point, looks: tuple[float, float]) -> list[LaneRef]:
+        """The driving lanes a traffic light is for, by the middle of its housing's lower
+        edge and the way it looks in plan: those of the road it looks at that stop nearest
+        before it. None for a light as low as those for people on foot are."""
     def add_right_of_way(
         self,
         right_of_way: Sequence[LaneRef],
@@ -490,8 +515,10 @@ class Map:
         setback: Optional[float] = None,
         station: Optional[float] = None,
         width: Optional[float] = None,
+        position: Optional[Point] = None,
     ) -> None:
-        """Changes a stop line, light, sign, crossing or barrier where it is."""
+        """Changes a stop line, light, sign, crossing or barrier where it is. `position`
+        is of a light or a crossing that was put where it was seen."""
     def remove_object(self, object_id: str) -> None: ...
     def remove_building(self, building: str) -> None: ...
     def remove_surface_feature(self, feature: str) -> None: ...
@@ -952,12 +979,17 @@ class Map:
     def road_ids(self) -> list[str]: ...
     def objects(self) -> list[dict[str, Any]]:
         """The stop lines, crosswalks, signs, lights and barriers: `id`, `kind`, `code`,
-        `lanes`, and `lines`, of points: one point, one line, or a crosswalk's two edges."""
+        `lanes`, and `lines`, of points: one point, one line, or a crosswalk's two edges. A light has the
+        `height` of its housing, whose lower edge the line is."""
     def lane_ids(self) -> list[str]: ...
     def connections(self) -> list[tuple[str, str]]: ...
     def successors(self, lane: str) -> list[str]: ...
     def lane_centerline(self, lane: str) -> list[Point]: ...
     def lane_road(self, lane: str) -> str: ...
+    def lane_type(self, lane: str) -> str:
+        """What a lane is for: `driving`, `shoulder`, `sidewalk`, ..."""
+    def road_junction(self, road: str) -> Optional[str]:
+        """The junction a road is a way through, or `None` for any other road."""
     def lane_boundaries(self, lane: str) -> tuple[list[Point], list[Point]]:
         """A lane's two edges, `(left, right)`, in travel order."""
     def reference_line(self, road: str) -> list[tuple[float, Point]]:
@@ -1119,9 +1151,11 @@ def read_plateau(
     buildings: bool = True,
     terrain: bool = True,
     models: Optional[str] = None,
+    furniture: bool = True,
+    vegetation: bool = True,
 ) -> Map:
-    """Project PLATEAU CityGML, read as a map that exports like any other and cannot
-    be added to. `paths` is a file or a folder, or several; of a folder only the files
+    """Project PLATEAU CityGML, read as a map that exports like any other and can be
+    edited as one that was built here. `paths` is a file or a folder, or several; of a folder only the files
     `area`, `(latitude, longitude, radius in metres)`, is in are opened.
 
     Buildings and land are copied. The model says which ground is road and nothing of
@@ -1130,7 +1164,16 @@ def read_plateau(
 
     With `models`, a folder, each building's LOD2 faces and the pictures on them are
     written there as a glTF file that is drawn in place of the map's own block, and the
-    folder becomes the map's `asset_root`."""
+    folder becomes the map's `asset_root`. So is each piece of street furniture, tree and
+    bed of plants, where a city has them in the model.
+
+    Of the furniture, stop lines and crossings are put on the lanes they are drawn across,
+    and each traffic light for vehicles is hung where it is for the lanes it looks at,
+    with or without `models`. Signs are models only: the model does not say what is on them.
+
+    After an edit the land is brought to the roads again and they are given their bridges
+    again. The land itself is the survey's: `set_ground_points`, `generate_land` and what
+    else shapes it are refused, unless `terrain` was false."""
 
 def read_proto(path: str) -> Map:
     """The IR document at `path`, as written by `Map.export_proto` or by any other

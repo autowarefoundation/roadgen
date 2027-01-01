@@ -2,7 +2,7 @@
 //!
 //! PLATEAU is the 3D city model Japan's Ministry of Land, Infrastructure, Transport
 //! and Tourism publishes, one folder of CityGML files per municipality. Three of its
-//! themes say something the IR holds:
+//! themes, and two more where a city has made them, say something the IR holds:
 //!
 //! | PLATEAU | IR |
 //! | --- | --- |
@@ -31,6 +31,7 @@ mod cutting;
 mod ends;
 mod error;
 mod frame;
+mod furniture;
 mod gml;
 mod graph;
 mod hill;
@@ -39,6 +40,7 @@ mod models;
 mod network;
 mod raise;
 mod surface;
+mod surroundings;
 mod things;
 mod tunnel;
 
@@ -46,14 +48,17 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub use error::ImportError;
+use roadgen_core::asset::Note;
+use roadgen_core::builder::MapBuilder;
 use roadgen_core::geometry::SamplingConfig;
-use roadgen_core::map::{MapMetadata, Projection, TrafficHandedness};
+use roadgen_core::map::{Map, MapMetadata, Projection, TrafficHandedness};
 use roadgen_core::trace::Trace;
 use roadgen_core::units::GeoOrigin;
 use roadgen_core::validation::UnvalidatedMap;
 
 use frame::Frame;
 use network::Circle;
+pub use surroundings::Surroundings;
 
 /// The part of a city to read: everything within `radius` metres of a place.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -81,9 +86,14 @@ pub struct ReadOptions {
     pub roads: bool,
     pub buildings: bool,
     pub terrain: bool,
-    /// A folder to write the buildings' LOD2 shapes in, with the pictures on them, as
-    /// glTF models. Each goes on the map as an [`Asset`](roadgen_core::asset::Asset)
-    /// drawn in place of the building it is of, by its path in this folder. Nothing is
+    /// The lights, signs, poles, fences and paint of the road.
+    pub furniture: bool,
+    /// The trees and the planted ground.
+    pub vegetation: bool,
+    /// A folder to write the shapes of the buildings at LOD2, and of the furniture and
+    /// the plants, in, with the pictures on them, as glTF models. Each goes on the map as
+    /// an [`Asset`](roadgen_core::asset::Asset), by its path in this folder; a building's
+    /// and a traffic light's are drawn in place of the one the map has. Nothing is
     /// written, and the map has no models, when it is left out.
     pub models: Option<PathBuf>,
 }
@@ -99,6 +109,8 @@ impl Default for ReadOptions {
             roads: true,
             buildings: true,
             terrain: true,
+            furniture: true,
+            vegetation: true,
             models: None,
         }
     }
@@ -112,6 +124,10 @@ pub struct Imported {
     pub approximations: Vec<String>,
     /// Which feature each road, building and surface was read from, by `gml:id`.
     pub trace: Trace,
+    /// The roads and buildings as the map was asked to have them. Change them, and
+    /// `surroundings.make` is the map again.
+    pub builder: MapBuilder,
+    pub surroundings: Surroundings,
 }
 
 /// What the reading could not keep, collected as it goes.
@@ -128,7 +144,7 @@ impl Notes {
 fn theme(path: &Path) -> Option<&'static str> {
     let name = path.file_name()?.to_str()?;
     let folder = path.parent().and_then(Path::file_name)?.to_str();
-    ["tran", "bldg", "dem"]
+    ["tran", "bldg", "dem", "frn", "veg"]
         .into_iter()
         .find(|theme| folder == Some(*theme) || name.split('_').any(|part| part == *theme))
 }
@@ -174,6 +190,8 @@ pub fn read<P: AsRef<Path>>(paths: &[P], options: &ReadOptions) -> Result<Import
             Some("tran") => options.roads,
             Some("bldg") => options.buildings,
             Some("dem") => options.terrain,
+            Some("frn") => options.furniture,
+            Some("veg") => options.vegetation,
             _ => true,
         };
         let square = path
@@ -190,7 +208,7 @@ pub fn read<P: AsRef<Path>>(paths: &[P], options: &ReadOptions) -> Result<Import
     });
     if files.is_empty() {
         return Err(ImportError::Empty(
-            "no CityGML file of roads, buildings or terrain covers the area".to_owned(),
+            "no CityGML file of a theme that is read covers the area".to_owned(),
         ));
     }
     let mut held = gml::Document::default();
@@ -271,6 +289,8 @@ fn absorb(
             roads: options.roads,
             buildings: options.buildings,
             terrain: options.terrain,
+            furniture: options.furniture,
+            vegetation: options.vegetation,
             pictures: options.models.is_some(),
             keep: &keep,
         },
@@ -283,18 +303,14 @@ fn absorb(
         polygons.any(|polygon| polygon.exterior.iter().any(|&at| keep(at)))
     });
     // The pictures are counted on from those of the documents before.
-    let faces = read
-        .buildings
-        .iter_mut()
-        .flat_map(|building| &mut building.volumes)
-        .flat_map(|volume| &mut volume.faces);
-    for (picture, _) in faces.filter_map(|face| face.picture.as_mut()) {
+    for (picture, _) in read.faces_mut().filter_map(|face| face.picture.as_mut()) {
         *picture += pictures;
     }
     let named = read.pictures.into_iter().map(|path| folder.join(path));
     held.pictures.extend(named);
     held.roads.extend(read.roads);
     held.buildings.extend(read.buildings);
+    held.things.extend(read.things);
     held.triangles.extend(read.triangles);
     for (kind, count) in read.unread {
         *held.unread.entry(kind).or_default() += count;
@@ -316,19 +332,21 @@ fn middle(held: &gml::Document) -> Option<GeoOrigin> {
         .flat_map(|volume| volume.solid.iter().chain(&volume.outline))
         .flat_map(|polygon| &polygon.exterior);
     let land = held.triangles.iter().flatten();
-    let bounds =
-        roads
-            .chain(buildings)
-            .chain(land)
-            .fold(None, |bounds: Option<frame::Bounds>, at| {
-                let b = bounds.unwrap_or([at[0], at[1], at[0], at[1]]);
-                Some([
-                    b[0].min(at[0]),
-                    b[1].min(at[1]),
-                    b[2].max(at[0]),
-                    b[3].max(at[1]),
-                ])
-            })?;
+    let things = (held.things.iter())
+        .flat_map(|thing| &thing.faces)
+        .flat_map(|face| &face.polygon.exterior);
+    let bounds = roads.chain(buildings).chain(land).chain(things).fold(
+        None,
+        |bounds: Option<frame::Bounds>, at| {
+            let b = bounds.unwrap_or([at[0], at[1], at[0], at[1]]);
+            Some([
+                b[0].min(at[0]),
+                b[1].min(at[1]),
+                b[2].max(at[0]),
+                b[3].max(at[1]),
+            ])
+        },
+    )?;
     GeoOrigin::new(
         (bounds[0] + bounds[2]) / 2.0,
         (bounds[1] + bounds[3]) / 2.0,
@@ -343,6 +361,7 @@ fn assemble(mut held: gml::Document, options: &ReadOptions) -> Result<Imported, 
     // The files round the edge of a municipality repeat its neighbour's features.
     let mut seen = std::collections::HashSet::new();
     held.roads.retain(|road| seen.insert(road.id.clone()));
+    held.things.retain(|thing| seen.insert(thing.id.clone()));
 
     let nothing = || ImportError::Empty("nothing that is read is in the area".to_owned());
     let origin = match (options.origin, options.area) {
@@ -374,7 +393,7 @@ fn assemble(mut held: gml::Document, options: &ReadOptions) -> Result<Imported, 
     let land = things::land(&held.triangles, &frame, &mut notes)?;
     held.triangles = Vec::new();
     let locator = land.as_ref().map(|tin| tin.locator());
-    let (builder, said) = network::lay_out(
+    let (mut builder, said) = network::lay_out(
         &held.roads,
         &frame,
         circle,
@@ -384,9 +403,9 @@ fn assemble(mut held: gml::Document, options: &ReadOptions) -> Result<Imported, 
         &mut notes,
         &mut trace,
     )?;
-    let mut map = builder.finish().map_err(ImportError::invalid)?;
+    let mut town = Map::new(builder.metadata().clone());
     things::put_buildings(
-        map.as_map_mut(),
+        &mut town,
         &held.buildings,
         &frame,
         circle,
@@ -394,19 +413,30 @@ fn assemble(mut held: gml::Document, options: &ReadOptions) -> Result<Imported, 
         options
             .models
             .as_deref()
-            .map(|folder| models::Models::new(folder, &held.pictures)),
+            .map(|folder| models::Models::new(folder, "buildings", &held.pictures)),
         &mut notes,
         &mut trace,
     )?;
-    let wanted = bridge::wanted(map.as_map(), locator.as_ref(), &said);
     drop(locator);
-    if let Some(tin) = land {
-        let tin = bed::bed(tin, map.as_map(), &wanted, &mut notes)?;
-        things::put_land(map.as_map_mut(), tin, "dem", &mut trace);
-    }
-    let map = bridge::bridges(map, wanted, &mut notes);
+    furniture::put_things(
+        &mut builder,
+        &mut town,
+        &held,
+        &frame,
+        circle,
+        options.models.as_deref(),
+        &mut notes,
+        &mut trace,
+    )?;
+    move_in(&mut builder, town)?;
+    let surroundings = Surroundings { land, said };
+    let map = surroundings.finish(builder.clone(), &mut notes, &mut trace)?;
     let it = map.as_map();
-    if it.roads.is_empty() && it.buildings.is_empty() && it.tin_surfaces.is_empty() {
+    if it.roads.is_empty()
+        && it.buildings.is_empty()
+        && it.tin_surfaces.is_empty()
+        && it.assets.is_empty()
+    {
         return Err(nothing());
     }
     say_unread(&held.unread, &mut notes);
@@ -414,7 +444,26 @@ fn assemble(mut held: gml::Document, options: &ReadOptions) -> Result<Imported, 
         map,
         approximations: notes.0,
         trace,
+        builder,
+        surroundings,
     })
+}
+
+/// Has a builder put the buildings and models of a map on its own.
+fn move_in(builder: &mut MapBuilder, town: Map) -> Result<(), ImportError> {
+    for building in town.buildings.iter() {
+        let parts = (building.parts.iter())
+            .filter_map(|id| town.building_parts.get(id).cloned())
+            .collect();
+        (builder.add_building_of(building.clone(), parts)).map_err(ImportError::invalid)?;
+    }
+    for asset in town.assets.iter() {
+        builder.note(Note::Asset(Box::new(asset.clone())));
+    }
+    for evidence in town.evidence {
+        builder.note(Note::Evidence(evidence));
+    }
+    Ok(())
 }
 
 fn say_unread(unread: &BTreeMap<String, usize>, notes: &mut Notes) {

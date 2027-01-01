@@ -207,6 +207,35 @@ def test_the_hd_maps_and_the_scene_are_of_one_map(town):
     json.dumps(found, allow_nan=False)
 
 
+def test_pavements_lead_both_ways_and_a_lane_may_turn_right_round():
+    road_map = roadgen.Map("turns")
+    junction = road_map.add_junction("x")
+    lanes = [
+        roadgen.Lane(3.5, "backward"),
+        roadgen.Lane(2, "backward", type_="sidewalk"),
+        roadgen.Lane(3.5, "forward"),
+        roadgen.Lane(2, "forward", type_="sidewalk"),
+    ]
+    # Every arm runs out of the junction, so that each pavement meets the next at its start.
+    ends = {"w": (-1, 0), "e": (1, 0), "n": (0, 1)}
+    arms = {
+        name: road_map.add_road(
+            name=name, start=(12 * x, 12 * y, 0), end=(60 * x, 60 * y, 0), lanes=lanes
+        )
+        for name, (x, y) in ends.items()
+    }
+    for a, b in ("we", "wn", "en"):
+        road_map.connect(arms[a], arms[b], junction=junction, ends=("start", "start"))
+    # And one that goes back farther than it came.
+    one_way = [roadgen.Lane(3.5, "forward")]
+    there = road_map.add_road(name="there", start=(-60, 40, 0), end=(-12, 40, 0), lanes=one_way)
+    back = road_map.add_road(name="back", start=(-18, 52, 0), end=(-60, 52, 0), lanes=one_way)
+    road_map.connect(there, back, junction=road_map.add_junction("round"))
+    walked = [a for a, _ in road_map.connections() if road_map.lane_type(a) == "sidewalk"]
+    assert len(walked) == 6
+    assert evaluate.hd_map(road_map)["problems"] == []
+
+
 def test_a_map_that_disagrees_is_found_out(town, monkeypatch):
     """The checks compare with what the map says, so one that says otherwise is caught."""
 

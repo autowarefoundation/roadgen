@@ -159,9 +159,11 @@ class Observations:
         """The middle of a traffic sign, and what it says in the map's own `code`s."""
         return self._thing("sign", position, where, {"code": code})
 
-    def light(self, position, **where):
-        """The middle of a traffic light."""
-        return self._thing("light", position, where, {})
+    def light(self, position, size=None, **where):
+        """The middle of a traffic light's housing; as a `Transform`, whose `x` is the way it
+        looks, if that is known. `size` is how wide and how high the housing is."""
+        size = None if size is None else [float(side) for side in size]
+        return self._thing("light", position, where, {"size": size})
 
     def object(self, pose, label=None, size=None, **where):
         """Anything else that stands there: a `Transform`, or a position alone. `element`

@@ -14,6 +14,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
+use roadgen_core::approach::Approaches;
 use roadgen_core::builder::{LaneRef, LaneSpec, MapBuilder, RoadSpec};
 use roadgen_core::geometry::{
     Alignment, Curve3, LaneHeight, Point3, Poly3Profile, SamplingConfig, Taper, WidthProfile,
@@ -568,6 +569,9 @@ impl PyAlignment {
 #[derive(Clone)]
 pub struct PyMap {
     source: Source,
+    /// The city model it was read from, if it was, without the roads and buildings that
+    /// `source` has.
+    city: Option<Arc<City>>,
     built: Option<Arc<ValidatedMap>>,
     /// The IR fingerprint of `built`, once a trace has needed it, and cleared with it.
     /// Every export records it in its trace, and it is a digest of the whole map, so
@@ -618,6 +622,15 @@ enum Source {
     },
 }
 
+/// What a map that was read from a city model has besides what it was asked to be.
+struct City {
+    surroundings: roadgen_plateau::Surroundings,
+    /// What the reading decided, and what each element was read from. A map that was
+    /// taken up again has neither.
+    notes: Vec<String>,
+    trace: Option<roadgen_core::trace::Trace>,
+}
+
 impl PyMap {
     /// A map read from a file rather than built here: it exports, and cannot be
     /// added to.
@@ -639,6 +652,7 @@ impl PyMap {
     fn of(source: Source) -> PyMap {
         PyMap {
             source,
+            city: None,
             built: None,
             fingerprint: None,
             buildings: None,
@@ -816,6 +830,9 @@ impl PyMap {
                 )))
             }
         };
+        if structured {
+            self.without_land()?;
+        }
         let reference_line = edit::reference_line(start, end, points, alignment)?
             .ok_or_else(|| PyValueError::new_err(edit::ONE_SHAPE))?;
         let mut spec = RoadSpec::new(
@@ -958,6 +975,47 @@ impl PyMap {
         Ok(id.to_string())
     }
 
+    /// Hangs a traffic light where one was seen, for the traffic of `lanes`: `left` and
+    /// `right` are the ends of its housing's lower edge as those who look at it have them,
+    /// and `height` is the housing's own. It stays there whatever becomes of the road;
+    /// `update_object(id, position=...)` moves it.
+    fn add_traffic_light_seen(
+        &mut self,
+        name: &str,
+        left: (f64, f64, f64),
+        right: (f64, f64, f64),
+        height: f64,
+        lanes: Vec<PyRef<'_, PyLaneRef>>,
+    ) -> PyResult<String> {
+        let bar = [left, right].map(|(x, y, z)| Point3::new(x, y, z));
+        let lanes = lanes.iter().map(|lane| lane.reference.clone()).collect();
+        let id = self
+            .builder_mut()?
+            .add_traffic_light_seen(name, bar, height, lanes)
+            .map_err(value_error)?;
+        self.invalidate();
+        Ok(id.to_string())
+    }
+
+    /// Marks a crossing where one was seen, in a junction as well as on a road: `left` and
+    /// `right` are its two edges, both from the same kerb to the other, each as two
+    /// points. It is over whatever lanes and turns go across it, and stays there whatever
+    /// becomes of the roads; `update_object(id, position=...)` moves it.
+    fn add_crosswalk_seen(
+        &mut self,
+        name: &str,
+        left: [(f64, f64, f64); 2],
+        right: [(f64, f64, f64); 2],
+    ) -> PyResult<String> {
+        let [left, right] = [left, right].map(|edge| edge.map(|(x, y, z)| Point3::new(x, y, z)));
+        let id = self
+            .builder_mut()?
+            .add_crosswalk_seen(name, left, right)
+            .map_err(value_error)?;
+        self.invalidate();
+        Ok(id.to_string())
+    }
+
     /// Adds a traffic sign beside a lane, `setback` metres back from the end named.
     /// `code` becomes the sign's subtype.
     #[pyo3(signature = (lane, code, end = "end", height = 2.5, setback = 0.0))]
@@ -1003,6 +1061,67 @@ impl PyMap {
         );
         self.invalidate();
         Ok(())
+    }
+
+    /// Says which lights and which stop line a lane is under, instead of whatever it was
+    /// under before; with no lights it is under none.
+    #[pyo3(signature = (lane, lights, stop_line = None))]
+    fn set_traffic_lights(
+        &mut self,
+        lane: PyLaneRef,
+        lights: Vec<String>,
+        stop_line: Option<String>,
+    ) -> PyResult<()> {
+        let lights = lights.into_iter().map(ObjectId::from_raw).collect();
+        self.builder_mut()?
+            .set_traffic_lights(&lane.reference, lights, stop_line.map(ObjectId::from_raw))
+            .map_err(value_error)?;
+        self.invalidate();
+        Ok(())
+    }
+
+    /// The driving lanes a line painted from one point to the other is across, each with
+    /// the end it leaves its road by and how far back from it the line is: what
+    /// `add_stop_line` takes. A line in a junction is of the lane that ends before it.
+    fn lanes_across(
+        &mut self,
+        from_: (f64, f64, f64),
+        to: (f64, f64, f64),
+    ) -> PyResult<Vec<(PyLaneRef, &'static str, f64)>> {
+        let ways = self.approaches()?;
+        let line = [from_, to].map(|(x, y, z)| Point3::new(x, y, z));
+        let across = ways.across(line).into_iter().map(|(index, station)| {
+            let way = &ways.0[index];
+            let reference = way.lane.clone();
+            (
+                PyLaneRef { reference },
+                way.end.as_str(),
+                way.setback(station),
+            )
+        });
+        Ok(across.collect())
+    }
+
+    /// The driving lanes a traffic light is for, by where it is and the way it looks: those
+    /// of the road it looks at that stop nearest before it. `position` is the middle of its
+    /// housing's lower edge, and `looks` a direction in plan. There are none for a light as
+    /// low as those for people on foot are.
+    fn lanes_facing(
+        &mut self,
+        position: (f64, f64, f64),
+        looks: (f64, f64),
+    ) -> PyResult<Vec<PyLaneRef>> {
+        let long = looks.0.hypot(looks.1);
+        if !(long.is_finite() && long > 0.0) {
+            return Err(PyValueError::new_err("a light looks somewhere"));
+        }
+        let ways = self.approaches()?;
+        let foot = Point3::new(position.0, position.1, position.2);
+        let of = ways.before(foot, &[[looks.0 / long, looks.1 / long]]);
+        let lane = |index: usize| PyLaneRef {
+            reference: ways.0[index].lane.clone(),
+        };
+        Ok(of.into_iter().map(lane).collect())
     }
 
     /// Records that `yielding` gives way to `right_of_way`.
@@ -1115,6 +1234,7 @@ impl PyMap {
             ..environment::GroundSpec::default()
         };
         ground.check().map_err(PyValueError::new_err)?;
+        self.without_land()?;
         self.land = Some((ground, seed));
         Ok(())
     }
@@ -1258,7 +1378,9 @@ impl PyMap {
     fn read_warnings(&self) -> Vec<String> {
         match &self.source {
             Source::Read { notes, .. } => notes.clone(),
-            Source::Built(_) => Vec::new(),
+            Source::Built(_) => (self.city.as_ref())
+                .map(|city| city.notes.clone())
+                .unwrap_or_default(),
         }
     }
 
@@ -1286,9 +1408,11 @@ impl PyMap {
     /// ```
     #[pyo3(signature = (path = None))]
     fn write_read_trace(&mut self, path: Option<PathBuf>) -> PyResult<PathBuf> {
-        let trace = match &self.source {
-            Source::Read { trace, .. } => (**trace).clone(),
-            Source::Built(_) => {
+        let read = self.city.as_ref().and_then(|city| city.trace.as_ref());
+        let trace = match (&self.source, read) {
+            (Source::Read { trace, .. }, _) => (**trace).clone(),
+            (Source::Built(_), Some(trace)) => trace.clone(),
+            (Source::Built(_), None) => {
                 return Err(PyValueError::new_err(
                     "this map was built here, not read from a file, so nothing was read",
                 ))
@@ -2538,7 +2662,7 @@ impl PyMap {
         };
         spec.check().map_err(PyValueError::new_err)?;
         part_name(&spec.name)?;
-        self.builder_mut()?;
+        self.landscape_mut()?;
         self.places.pits.push(spec.clone());
         self.invalidate();
         Ok(PyPit { spec })
@@ -2572,7 +2696,7 @@ impl PyMap {
         };
         spec.check().map_err(PyValueError::new_err)?;
         part_name(&spec.name)?;
-        self.builder_mut()?;
+        self.landscape_mut()?;
         let id = land_cover_of(&spec.name);
         self.places.heaps.push(spec);
         self.invalidate();
@@ -2610,7 +2734,7 @@ impl PyMap {
         };
         spec.check().map_err(PyValueError::new_err)?;
         part_name(&spec.name)?;
-        self.builder_mut()?;
+        self.landscape_mut()?;
         let id = land_cover_of(&spec.name);
         self.places.pads.push(spec);
         self.invalidate();
@@ -2904,7 +3028,7 @@ impl PyMap {
             height,
         };
         spec.check().map_err(PyValueError::new_err)?;
-        self.builder_mut()?;
+        self.landscape_mut()?;
         self.places.hills.push(spec);
         self.invalidate();
         Ok(())
@@ -2933,7 +3057,7 @@ impl PyMap {
         };
         spec.check().map_err(PyValueError::new_err)?;
         part_name(&spec.name)?;
-        self.builder_mut()?;
+        self.landscape_mut()?;
         let id = land_cover_of(&spec.name);
         self.places.rivers.push(spec);
         self.invalidate();
@@ -3030,7 +3154,7 @@ impl PyMap {
             )));
         }
         let mut places = self.places.clone();
-        let builder = self.builder_mut()?;
+        let builder = self.landscape_mut()?;
         // Applied to copies, so a plan that fails half way leaves the map as it was.
         let mut trial = builder.clone();
         let ids = plan
@@ -3351,6 +3475,9 @@ impl PyMap {
                 held.set_item("code", code)?;
                 held.set_item("lanes", lanes)?;
                 held.set_item("lines", lines)?;
+                if let MapObjectKind::TrafficLight { head } = &object.kind {
+                    held.set_item("height", head.height)?;
+                }
                 Ok(held)
             })
             .collect()
@@ -3407,6 +3534,24 @@ impl PyMap {
         map.lane(&LaneId::parse_printed(lane))
             .map(|held| held.road.to_string())
             .ok_or_else(|| PyValueError::new_err(format!("no such lane: {lane}")))
+    }
+
+    /// What a lane is for: `driving`, `shoulder`, `sidewalk`, ...
+    fn lane_type(&mut self, lane: &str) -> PyResult<String> {
+        self.ensure_built()?;
+        let map = self.built.as_ref().expect("just built");
+        map.lane(&LaneId::parse_printed(lane))
+            .map(|held| held.lane_type.as_str().to_owned())
+            .ok_or_else(|| PyValueError::new_err(format!("no such lane: {lane}")))
+    }
+
+    /// The ID of the junction a road is a way through, or `None` for any other road.
+    fn road_junction(&mut self, road: &str) -> PyResult<Option<String>> {
+        self.ensure_built()?;
+        let map = self.built.as_ref().expect("just built");
+        map.road(&RoadId::parse_printed(road))
+            .map(|held| held.junction.as_ref().map(ToString::to_string))
+            .ok_or_else(|| PyValueError::new_err(format!("no such road: {road}")))
     }
 
     /// The vertices of a lane's two edges, `(left, right)`, in travel order.
@@ -3479,6 +3624,11 @@ impl PyMap {
 }
 
 impl PyMap {
+    fn approaches(&mut self) -> PyResult<Approaches> {
+        self.ensure_built()?;
+        Approaches::of(self.built.as_ref().expect("just built")).map_err(value_error)
+    }
+
     fn invalidate(&mut self) {
         self.built = None;
         self.fingerprint = None;
@@ -3499,6 +3649,23 @@ impl PyMap {
             Source::Built(builder) => Ok(Arc::make_mut(builder)),
             Source::Read { .. } => Err(PyValueError::new_err(AS_READ)),
         }
+    }
+
+    /// Refuses to have land generated on a map that was read with the land there is.
+    fn without_land(&self) -> PyResult<()> {
+        if (self.city.as_ref()).is_some_and(|city| city.surroundings.has_land()) {
+            return Err(PyValueError::new_err(
+                "this map has the land of the city model it was read from, and a map states \
+                 its land once: read it with terrain=False to have the land generated",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The builder, for a method that shapes the land.
+    fn landscape_mut(&mut self) -> PyResult<&mut MapBuilder> {
+        self.without_land()?;
+        self.builder_mut()
     }
 
     /// The builder, for a method that asks what the map was asked to be.
@@ -3545,12 +3712,19 @@ impl PyMap {
 
     /// The map built and generated, and what generating it came to.
     fn generate(&self) -> PyResult<(UnvalidatedMap, Vec<String>)> {
-        let mut map = match &self.source {
-            Source::Built(builder) => self
+        let mut notes = Vec::new();
+        let mut map = match (&self.source, &self.city) {
+            (Source::Built(builder), Some(city)) => {
+                let make = || city.surroundings.make((**builder).clone());
+                let (map, decided) = self.kept.time("roads", make).map_err(value_error)?;
+                notes = decided;
+                map
+            }
+            (Source::Built(builder), None) => self
                 .kept
                 .time("roads", || (**builder).clone().finish())
                 .map_err(value_error)?,
-            Source::Read { map, .. } => (**map).clone(),
+            (Source::Read { map, .. }, _) => (**map).clone(),
         };
         map.as_map_mut().scene = self.drawing.clone();
         // After the roads and before validation, which is the only moment buildings
@@ -3562,18 +3736,14 @@ impl PyMap {
             seed: self.land.as_ref().map_or(0, |&(_, seed)| seed),
             ..self.places.clone()
         };
-        let mut notes = Vec::new();
         if places != environment::Places::default() {
             let places = environment::Places {
                 fixed_ground: self.drawing.surface.ground_fixed,
                 ..places
             };
             let generate = || environment::generate_with(&mut map, &places, &self.kept);
-            notes = self
-                .kept
-                .time("places", generate)
-                .map_err(value_error)?
-                .notes;
+            let places = self.kept.time("places", generate).map_err(value_error)?;
+            notes.extend(places.notes);
         }
         Ok((map, notes))
     }
@@ -3954,14 +4124,17 @@ enum Paths {
 ///
 /// The model has the ground that is road and no lanes, so the lanes, the junctions and
 /// the turns are worked out from the shape of it; `Map.read_warnings()` says what was
-/// decided. With `models`, a folder, the buildings' LOD2 faces and the pictures on
-/// them are written there as glTF files, which the map draws in place of its own
-/// blocks, and the map's `asset_root` is that folder.
+/// decided. Where a city has its street furniture in the model, the traffic lights, stop
+/// lines and crossings are put on the lanes they are for. With `models`, a folder, the
+/// buildings' LOD2 faces, the furniture and the plants, and the pictures on them, are
+/// written there as glTF files; a building's and a light's are drawn in place of the map's
+/// own, the rest stand beside it, and the map's `asset_root` is that folder.
 #[pyfunction]
 #[pyo3(name = "read_plateau")]
 #[pyo3(signature = (
     paths, area = None, sampling = 2.0, resolution = 0.5, origin = None,
     projection = "utm", roads = true, buildings = true, terrain = true, models = None,
+    furniture = true, vegetation = true,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn read_plateau(
@@ -3976,6 +4149,8 @@ fn read_plateau(
     buildings: bool,
     terrain: bool,
     models: Option<PathBuf>,
+    furniture: bool,
+    vegetation: bool,
 ) -> PyResult<PyMap> {
     let options = roadgen_plateau::ReadOptions {
         area: area.map(|(latitude, longitude, radius)| roadgen_plateau::Area {
@@ -3995,6 +4170,8 @@ fn read_plateau(
         roads,
         buildings,
         terrain,
+        furniture,
+        vegetation,
         models,
     };
     let paths = match paths {
@@ -4004,7 +4181,12 @@ fn read_plateau(
     let imported = py
         .detach(|| roadgen_plateau::read(&paths, &options))
         .map_err(value_error)?;
-    let mut read = PyMap::from_read(imported.map, imported.approximations, imported.trace);
+    let mut read = PyMap::of(Source::Built(Arc::new(imported.builder)));
+    read.city = Some(Arc::new(City {
+        surroundings: imported.surroundings,
+        notes: imported.approximations,
+        trace: Some(imported.trace),
+    }));
     read.asset_root = options.models.unwrap_or_default();
     Ok(read)
 }

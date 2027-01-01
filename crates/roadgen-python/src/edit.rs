@@ -6,7 +6,7 @@ use pyo3::types::PyDict;
 
 use roadgen_core::builder::{CrossSectionSpec, ObjectEdit, RoadSpec};
 use roadgen_core::error::BuildError;
-use roadgen_core::geometry::{Curve3, Poly3Profile, VerticalProfile, WidthProfile};
+use roadgen_core::geometry::{Curve3, Point3, Poly3Profile, VerticalProfile, WidthProfile};
 use roadgen_core::id::{BuildingId, JunctionId, LaneId, ObjectId, RoadId, SurfaceFeatureId};
 use roadgen_core::semantics::{Pavement, PavementProfile};
 use roadgen_core::units::{PositiveWidth, SpeedLimit};
@@ -291,8 +291,11 @@ impl PyMap {
     /// Changes a stop line, light, sign, crossing or barrier where it is, by its ID,
     /// which stays: `height` of a light's or sign's lower edge or of a barrier's top;
     /// `setback` from its lane's end; `station` of a crossing along its road and its
-    /// `width`. In metres.
-    #[pyo3(signature = (object_id, height = None, setback = None, station = None, width = None))]
+    /// `width`; and the `position` of the middle of a crossing, or of a light's lower edge,
+    /// that was put where it was seen, which has none of the others. In metres.
+    #[pyo3(signature = (
+        object_id, height = None, setback = None, station = None, width = None, position = None,
+    ))]
     fn update_object(
         &mut self,
         object_id: &str,
@@ -300,8 +303,10 @@ impl PyMap {
         setback: Option<f64>,
         station: Option<f64>,
         width: Option<f64>,
+        position: Option<(f64, f64, f64)>,
     ) -> PyResult<()> {
         let edit = ObjectEdit {
+            position: position.map(|(x, y, z)| Point3::new(x, y, z)),
             height,
             setback,
             station,
@@ -358,7 +363,7 @@ impl PyMap {
         points: Vec<Point>,
         breaklines: Option<Vec<Vec<Point>>>,
     ) -> PyResult<()> {
-        self.builder_mut()?;
+        self.landscape_mut()?;
         let finite = |held: &Point| held.0.is_finite() && held.1.is_finite() && held.2.is_finite();
         let breaklines = breaklines.unwrap_or_default();
         if !points.iter().chain(breaklines.iter().flatten()).all(finite) {
@@ -431,7 +436,8 @@ impl PyMap {
     }
 
     /// Whether the map can be edited: one read from a file is what came out of an
-    /// asking, and not the asking. Its assets, evidence and marking styles still can.
+    /// asking, and not the asking, but for a city model, whose roads were asked for in
+    /// reading it. Its assets, evidence and marking styles still can.
     #[getter]
     fn editable(&self) -> bool {
         matches!(self.source, Source::Built(_))

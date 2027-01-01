@@ -12,6 +12,7 @@ use crate::arena::Arena;
 use crate::asset::{Asset, Evidence, MarkingStyle, Note};
 use crate::buildings::{Building, BuildingPart, Frontage, Solid};
 use crate::error::{BuildError, GeometryError};
+use crate::geometry::plan::{ring_contains, segments_cross, PlanPoint};
 use crate::geometry::{
     Arc3, Bezier3, Curve3, LaneHeight, Point3, Poly3Piece, Poly3Profile, Polyline3, SamplingConfig,
     Taper, UnitVector3, Vector3, VerticalProfile, WidthProfile,
@@ -40,6 +41,9 @@ use crate::validation::UnvalidatedMap;
 
 mod edit;
 pub use edit::ObjectEdit;
+
+/// How far above or below a crossing that was seen a lane it is over is at most, metres.
+const CROSSING_HEIGHT: f64 = 2.5;
 
 /// How far a crossing reaches onto the pavement each side of the carriageway, so
 /// that it meets the walkways rather than stopping short of them.
@@ -281,7 +285,7 @@ impl LaneRef {
         LaneRef { road, index }
     }
 
-    fn lane_id(&self) -> LaneId {
+    pub fn lane_id(&self) -> LaneId {
         LaneId::of_road(&self.road, self.index)
     }
 }
@@ -361,6 +365,17 @@ enum ObjectSpec {
         width: f64,
         lanes: Vec<LaneRef>,
     },
+    /// Where it was seen, wherever that is from the lanes it is for: a light on the far
+    /// side of a junction.
+    Seen {
+        kind: MapObjectKind,
+        /// Its lower edge, from left to right as those who look at it have them.
+        bar: [Point3; 2],
+        lanes: Vec<LaneRef>,
+    },
+    /// A crossing where it was seen, on a road or in a junction: its two edges, each from
+    /// one kerb to the other, over whatever lanes turn out to be there.
+    CrossingSeen { edges: [[Point3; 2]; 2] },
 }
 
 #[derive(Debug, Clone)]
@@ -951,6 +966,44 @@ impl MapBuilder {
         )
     }
 
+    /// Hangs a traffic light where one was seen, for the traffic of `lanes`: a housing
+    /// whose bottom edge goes from `left` to `right`, as those who look at it have them,
+    /// and which is `height` high. `name` tells it from the others.
+    ///
+    /// It is no place along a lane, so it stays there whatever becomes of the road.
+    pub fn add_traffic_light_seen(
+        &mut self,
+        name: &str,
+        [left, right]: [Point3; 2],
+        height: f64,
+        lanes: Vec<LaneRef>,
+    ) -> Result<ObjectId, BuildError> {
+        for lane in &lanes {
+            self.lane_spec(lane)?;
+        }
+        let id = format!("trafficlight/{name}");
+        let wrong = |detail: &str| BuildError::Object {
+            id: ObjectId::new(id.clone()),
+            detail: detail.to_owned(),
+        };
+        if lanes.is_empty() {
+            return Err(wrong("is for the traffic of no lane"));
+        }
+        if !(height.is_finite() && height > 0.0) {
+            return Err(wrong("has a housing that is not so many metres high"));
+        }
+        Curve3::polyline([left, right])?;
+        let head = LightHead::seen(left, right, height, self.metadata.handedness);
+        self.push_object(
+            id,
+            ObjectSpec::Seen {
+                kind: MapObjectKind::TrafficLight { head },
+                bar: [left, right],
+                lanes,
+            },
+        )
+    }
+
     /// Adds a traffic sign beside `lane` at one of its ends.
     pub fn add_traffic_sign(
         &mut self,
@@ -1015,6 +1068,28 @@ impl MapBuilder {
                 station,
                 width,
                 lanes,
+            },
+        )
+    }
+
+    /// Marks a crossing where one was seen, wherever that is: in a junction, past the end
+    /// of the roads, most of all. `left` and `right` are its two edges, both from the same
+    /// kerb to the other. It is over the lanes and the turns that go across it, whichever
+    /// those are when the map is made, and stays there whatever becomes of the roads.
+    /// `name` tells it from the others.
+    pub fn add_crosswalk_seen(
+        &mut self,
+        name: &str,
+        left: [Point3; 2],
+        right: [Point3; 2],
+    ) -> Result<ObjectId, BuildError> {
+        for [from, to] in [left, right, [left[0], right[0]], [left[1], right[1]]] {
+            Curve3::polyline([from, to])?;
+        }
+        self.push_object(
+            format!("crosswalk/{name}"),
+            ObjectSpec::CrossingSeen {
+                edges: [left, right],
             },
         )
     }
@@ -1157,6 +1232,23 @@ impl MapBuilder {
         Ok(id)
     }
 
+    /// Stands a building of any number of parts on the map, as it is.
+    pub fn add_building_of(
+        &mut self,
+        building: Building,
+        parts: Vec<BuildingPart>,
+    ) -> Result<(), BuildError> {
+        if self
+            .buildings
+            .iter()
+            .any(|(held, _)| held.id == building.id)
+        {
+            return Err(BuildError::DuplicateId(building.id.to_string()));
+        }
+        self.buildings.push((building, parts));
+        Ok(())
+    }
+
     /// Takes a note of an asset, of evidence or of a line's paint. What it names is
     /// checked when the map is validated, since a building may not have been generated
     /// yet.
@@ -1195,6 +1287,40 @@ impl MapBuilder {
             stop_line,
             lanes,
         });
+    }
+
+    /// Says which lights and which stop line a lane is under, instead of whatever it was
+    /// under before; with no lights it is under none. Lanes that are under the same with no
+    /// line of their own share a rule.
+    pub fn set_traffic_lights(
+        &mut self,
+        lane: &LaneRef,
+        lights: Vec<ObjectId>,
+        stop_line: Option<ObjectId>,
+    ) -> Result<(), BuildError> {
+        self.lane_spec(lane)?;
+        for rule in &mut self.rules {
+            if let RuleSpec::TrafficLight { lanes, .. } = rule {
+                lanes.retain(|held| held != lane);
+            }
+        }
+        self.drop_empty_rules();
+        if lights.is_empty() {
+            return Ok(());
+        }
+        let shared = self.rules.iter_mut().find_map(|rule| match rule {
+            RuleSpec::TrafficLight {
+                lights: held,
+                stop_line: None,
+                lanes,
+            } if stop_line.is_none() && *held == lights => Some(lanes),
+            _ => None,
+        });
+        match shared {
+            Some(lanes) => lanes.push(lane.clone()),
+            None => self.add_traffic_light_rule(lights, stop_line, vec![lane.clone()]),
+        }
+        Ok(())
     }
 
     /// Records that `yielding` gives way to `right_of_way`.
@@ -2178,20 +2304,32 @@ impl Generator {
     /// pedestrian walks round rather than the road they cross. An arm with no
     /// sidewalk on that side gets no pavement there, and a junction of one arm
     /// has no corners.
+    ///
+    /// The order is that of where the arms end, seen from the middle of them, and not
+    /// of the ways they head: the two halves of a divided road head the same way.
+    /// Where the arms are not round a middle at all, what would be laid over a
+    /// movement through the junction is left out.
     fn pave_corners(&mut self) -> Result<(), BuildError> {
-        // Every road end that arrives at each junction, with the heading it points
-        // away from it.
-        let mut arms_of: HashMap<JunctionId, Vec<(RoadId, RoadEnd, f64)>> = HashMap::new();
+        // Every road end that arrives at each junction, with the middle of the road
+        // there.
+        let mut arms_of: HashMap<JunctionId, Vec<(RoadId, RoadEnd, PlanPoint)>> = HashMap::new();
         for draft in &self.builder.roads {
             for end in [RoadEnd::Start, RoadEnd::End] {
                 let Some(RoadLinkTarget::Junction(junction)) = draft.link.at(end) else {
                     continue;
                 };
-                let outward = -into_joint(&draft.spec.reference_line, end)?;
+                let section = self.builder.section_at_end(&draft.id, end)?;
+                let (mut middle, mut count) = ([0.0, 0.0], 0.0);
+                for index in self.builder.lanes_of_section(&draft.id, section)? {
+                    let lane = self.lane(&LaneRef::new(draft.id.clone(), index))?;
+                    let at = lane.endpoint(end.as_lane_end());
+                    middle = [middle[0] + at.x, middle[1] + at.y];
+                    count += 1.0;
+                }
                 arms_of.entry(junction.clone()).or_default().push((
                     draft.id.clone(),
                     end,
-                    outward.y.atan2(outward.x),
+                    middle.map(|sum| sum / count),
                 ));
             }
         }
@@ -2209,7 +2347,27 @@ impl Generator {
             if arms.len() < 2 {
                 continue;
             }
-            arms.sort_by(|a, b| a.2.total_cmp(&b.2));
+            let count = arms.len() as f64;
+            let centre = [0, 1].map(|axis| arms.iter().map(|arm| arm.2[axis]).sum::<f64>() / count);
+            let round = |arm: &(RoadId, RoadEnd, PlanPoint)| {
+                (arm.2[1] - centre[1]).atan2(arm.2[0] - centre[0])
+            };
+            arms.sort_by(|a, b| round(a).total_cmp(&round(b)));
+            let mut movements = Vec::new();
+            for operation in &self.builder.operations {
+                let ConnectOp::ViaJunction {
+                    junction: of,
+                    from,
+                    to,
+                } = operation
+                else {
+                    continue;
+                };
+                if *of == junction.id {
+                    let (from, to) = (self.lane(from)?.exit_point(), self.lane(to)?.entry_point());
+                    movements.push([[from.x, from.y], [to.x, to.y]]);
+                }
+            }
             for index in 0..arms.len() {
                 let (a_road, a_end, _) = &arms[index];
                 let (b_road, b_end, _) = &arms[(index + 1) % arms.len()];
@@ -2231,6 +2389,14 @@ impl Generator {
                 ) else {
                     continue;
                 };
+                let foot = |lane: &LaneRef, end: RoadEnd| -> Result<PlanPoint, BuildError> {
+                    let at = self.lane(lane)?.endpoint(end.as_lane_end());
+                    Ok([at.x, at.y])
+                };
+                let (here, there) = (foot(&from, *a_end)?, foot(&to, *b_end)?);
+                if (movements.iter()).any(|[p, q]| segments_cross(here, there, *p, *q)) {
+                    continue;
+                }
                 walkways.push(ConnectOp::Walkway {
                     junction: junction.id.clone(),
                     from: (from, *a_end),
@@ -2325,6 +2491,73 @@ impl Generator {
         self.build_junction_road(junction, &from_lane, from_end, &to_lane, to_end)
     }
 
+    /// The way a lane goes through a junction from one end to the other.
+    ///
+    /// It is the usual cubic, unless the lane is too wide for how tightly that turns, so
+    /// that its inner edge would run back on itself, or is a pavement that would lie over
+    /// the traffic's lanes. Then it holds to the one end or the other for longer or less,
+    /// as little different from the usual as is best.
+    fn turn(
+        &self,
+        junction: &JunctionId,
+        [(start, leaving), (end, arriving)]: [(Point3, UnitVector3); 2],
+        widths: (f64, f64),
+        lane_type: LaneType,
+    ) -> Result<Bezier3, BuildError> {
+        /// What a pavement may reach over a lane's edge, metres.
+        const OVER: f64 = 0.1;
+        let config = self.config();
+        let usual = Bezier3::hermite(start, leaving, end, arriving, config)?;
+        let driven: Vec<Vec<PlanPoint>> = if lane_type == LaneType::Sidewalk {
+            let roads = (self.map.roads.iter()).filter(|it| it.junction.as_ref() == Some(junction));
+            let lanes = roads.flat_map(|road| &road.lanes);
+            (lanes.filter_map(|lane| self.map.lanes.get(lane)))
+                .filter(|lane| lane.lane_type != LaneType::Sidewalk)
+                .map(|lane| -> Result<Vec<PlanPoint>, GeometryError> {
+                    let edges = [&lane.left_boundary, &lane.right_boundary];
+                    let [left, right] = edges.map(|edge| edge.to_polyline(config));
+                    let (left, right) = (left?, right?);
+                    let ring = left.points().iter().chain(right.points().iter().rev());
+                    Ok(ring.map(|at| [at.x, at.y]).collect())
+                })
+                .collect::<Result<_, _>>()?
+        } else {
+            Vec::new()
+        };
+        let faults = |curve: &Bezier3| -> (f64, usize) {
+            let (_, back) = curve.band(widths);
+            let (edges, _) = if driven.is_empty() {
+                (Vec::new(), 0.0)
+            } else {
+                curve.band((widths.0 - 2.0 * OVER, widths.1 - 2.0 * OVER))
+            };
+            let over = (edges.iter().flatten())
+                .filter(|at| driven.iter().any(|ring| ring_contains(ring, **at)));
+            (back, over.count())
+        };
+        let mut least = faults(&usual);
+        let mut best = usual;
+        if least.0 < 1e-6 && least.1 == 0 {
+            return Ok(best);
+        }
+        let third = 1.0 / 3.0;
+        let mut shares: Vec<[f64; 2]> = (3..=16)
+            .flat_map(|a| (3..=16).map(move |b| [a, b].map(|it| f64::from(it) * 0.05)))
+            .collect();
+        let off = |it: &[f64; 2]| (it[0] - third).abs() + (it[1] - third).abs();
+        shares.sort_by(|a, b| off(a).total_cmp(&off(b)));
+        for held in shares {
+            let curve = Bezier3::with_handles(start, leaving, end, arriving, held, config)?;
+            let found = faults(&curve);
+            let better =
+                found.0 < least.0 - 1e-6 || (found.0 <= least.0 + 1e-6 && found.1 < least.1);
+            if better {
+                (least, best) = (found, curve);
+            }
+        }
+        Ok(best)
+    }
+
     /// Draws a road through a junction, out of the `from_end` end of one lane and
     /// into the `to_end` end of another.
     ///
@@ -2384,12 +2617,11 @@ impl Generator {
         // The connector is realised at the map's resolution, which is fixed into the
         // curve: a Bézier's length is its vertices walked end to end, so the
         // resolution has to be settled before anything asks how long it is.
-        let reference_line = Curve3::Bezier(Bezier3::hermite(
-            start,
-            start_tangent,
-            end,
-            end_tangent,
-            config,
+        let reference_line = Curve3::Bezier(self.turn(
+            junction,
+            [(start, start_tangent), (end, end_tangent)],
+            (start_width, end_width),
+            from_lane.lane_type,
         )?);
 
         let road_id = RoadId::new(format!(
@@ -2647,6 +2879,27 @@ impl Generator {
                         lanes: self.lane_ids(&lanes)?,
                     }
                 }
+                ObjectSpec::Seen { kind, bar, lanes } => MapObject {
+                    id: id.clone(),
+                    kind,
+                    geometry: ObjectGeometry::Line(Curve3::polyline(bar)?),
+                    lanes: self.lane_ids(&lanes)?,
+                },
+                ObjectSpec::CrossingSeen { edges } => {
+                    let [left, right] = edges;
+                    MapObject {
+                        id: id.clone(),
+                        kind: MapObjectKind::Crosswalk,
+                        geometry: ObjectGeometry::Band {
+                            left: Curve3::polyline(left)?,
+                            right: Curve3::polyline(right)?,
+                        },
+                        lanes: self.lanes_across([
+                            left[0].lerp(right[0], 0.5),
+                            left[1].lerp(right[1], 0.5),
+                        ])?,
+                    }
+                }
             };
             self.map
                 .objects
@@ -2654,6 +2907,30 @@ impl Generator {
                 .map_err(|duplicate| BuildError::DuplicateId(duplicate.0.to_string()))?;
         }
         Ok(())
+    }
+
+    /// The driving lanes that go across a line from one kerb to the other: those of roads
+    /// before those of junctions, and the most square to it first.
+    fn lanes_across(&self, [a, b]: [Point3; 2]) -> Result<Vec<LaneId>, BuildError> {
+        let config = self.config();
+        let plan = |at: Point3| [at.x, at.y];
+        let mut found: Vec<(bool, f64, LaneId)> = Vec::new();
+        for lane in (self.map.lanes.iter()).filter(|it| it.lane_type == LaneType::Driving) {
+            let line = lane.centerline.to_polyline(config)?;
+            let over = line.points().windows(2).find(|pair| {
+                let near = pair[0].lerp(pair[1], 0.5).z - a.lerp(b, 0.5).z;
+                near.abs() < CROSSING_HEIGHT
+                    && segments_cross(plan(pair[0]), plan(pair[1]), plan(a), plan(b))
+            });
+            if let Some([from, to]) = over {
+                let (going, across) = (*to - *from, b - a);
+                let along = (going.x * across.x + going.y * across.y).abs()
+                    / (going.x.hypot(going.y) * across.x.hypot(across.y));
+                found.push((self.map.is_connector_lane(&lane.id), along, lane.id.clone()));
+            }
+        }
+        found.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        Ok(found.into_iter().map(|(.., lane)| lane).collect())
     }
 
     /// The lateral span a crossing at `station` covers: the carriageway (every
@@ -3468,6 +3745,89 @@ mod tests {
             8,
             "two carriageways × four movements"
         );
+    }
+
+    #[test]
+    fn the_halves_of_a_divided_road_get_no_pavement_across_the_junction() {
+        // Each half is a road of its own, with a pavement on its outside, and both halves
+        // of an arm head the same way, or as good as: by their headings alone either may
+        // come first. A street joins from the south.
+        for lean in [-0.5, 0.0, 0.5] {
+            let mut builder = MapBuilder::default();
+            let junction = builder.add_junction(Some("x"));
+            let pavement = |way| LaneSpec::new(width(2.0), way).with_type(LaneType::Sidewalk);
+            let half = || {
+                vec![
+                    LaneSpec::new(width(3.5), Direction::Forward),
+                    pavement(Direction::Forward),
+                ]
+            };
+            let mut arm = |from: (f64, f64), to: (f64, f64), lanes| {
+                let [from, to] = [from, to].map(|(x, y)| Point3::new(x, y, 0.0));
+                let spec = RoadSpec::line(from, to, lanes).unwrap();
+                builder.add_road(spec).unwrap()
+            };
+            let east_in = arm((-60.0, -6.0 + lean), (-15.0, -6.0), half());
+            let east_out = arm((15.0, -6.0), (60.0, -6.0 - lean), half());
+            let west_in = arm((60.0, 6.0 + lean), (15.0, 6.0), half());
+            let west_out = arm((-15.0, 6.0), (-60.0, 6.0 - lean), half());
+            let street = vec![
+                LaneSpec::new(width(3.5), Direction::Backward),
+                pavement(Direction::Backward),
+                LaneSpec::new(width(3.5), Direction::Forward),
+                pavement(Direction::Forward),
+            ];
+            let south = arm((0.0, -60.0), (0.0, -22.0), street);
+            for (from, to) in [
+                (&east_in, &east_out),
+                (&west_in, &west_out),
+                (&south, &east_out),
+                (&south, &west_out),
+            ] {
+                builder.connect_via(&junction, from, to).unwrap();
+            }
+            let map = builder.finish().unwrap().validate().unwrap();
+            let mut found = 0;
+            for lane in map.lanes.iter() {
+                let through = map.road(&lane.road).unwrap().is_connector();
+                if !through || lane.lane_type != LaneType::Sidewalk {
+                    continue;
+                }
+                found += 1;
+                let (from, to) = (lane.centerline.start_point(), lane.centerline.end_point());
+                // Of the one side of the big road, and not between its halves.
+                assert!(from.y * to.y > 0.0, "{} from {from:?} to {to:?}", lane.id);
+            }
+            assert_eq!(found, 3, "two corners and the side with no street");
+        }
+    }
+
+    #[test]
+    fn a_lane_that_turns_tightly_keeps_its_inner_edge_from_running_back() {
+        // Down and then off to the left, its middle three metres lower and eight across.
+        let mut builder = MapBuilder::default();
+        let junction = builder.add_junction(Some("x"));
+        let mut arm = |from: (f64, f64), to: (f64, f64)| {
+            let [from, to] = [from, to].map(|(x, y)| Point3::new(x, y, 0.0));
+            let lanes = vec![LaneSpec::new(width(5.0), Direction::Forward)];
+            let road = builder.add_road(RoadSpec::line(from, to, lanes).unwrap());
+            road.unwrap()
+        };
+        let there = arm((0.0, 60.0), (0.0, 0.0));
+        let back = arm((5.5, -0.5), (60.0, -0.5));
+        builder.connect_via(&junction, &there, &back).unwrap();
+        let map = builder.finish().unwrap().validate().unwrap();
+        let round = map.roads.iter().find(|road| road.is_connector()).unwrap();
+        let Curve3::Bezier(curve) = &round.reference_line else {
+            panic!("{:?}", round.reference_line)
+        };
+        let ends = (curve.control()[0], curve.control()[3]);
+        let along = |x, y| Vector3::new(x, y, 0.0).normalize().unwrap();
+        let (down, off) = (along(0.0, -1.0), along(1.0, 0.0));
+        let usual = Bezier3::hermite(ends.0, down, ends.1, off, SamplingConfig::default()).unwrap();
+        let back = |curve: &Bezier3| curve.band((5.0, 5.0)).1;
+        assert!(back(&usual) > 0.1, "{}", back(&usual));
+        assert!(back(curve) < 1e-6, "{}", back(curve));
     }
 
     #[test]

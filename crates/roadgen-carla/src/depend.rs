@@ -11,6 +11,7 @@ use std::hash::Hash;
 use roadgen_core::arena::Arena;
 use roadgen_core::id::{LaneId, RoadId};
 use roadgen_core::map::{Map, Road};
+use roadgen_core::semantics::{MapObject, MapObjectKind};
 use roadgen_core::topology::RoadLinkTarget;
 
 /// Something of the map that something else is made from.
@@ -21,6 +22,8 @@ pub(crate) enum Element {
     Lane(LaneId),
     /// All the ruts, humps and holes of a road: whether there are any, too.
     Relief(RoadId),
+    /// The crosswalks and stop lines of a road, which its own lines stop for.
+    Crossed(RoadId),
 }
 
 /// What each road was made from, and the other way round.
@@ -64,6 +67,7 @@ pub(crate) fn read_by(road: &Road) -> Vec<Element> {
     let mut out = vec![
         Element::Road(road.id.clone()),
         Element::Relief(road.id.clone()),
+        Element::Crossed(road.id.clone()),
     ];
     out.extend(road.lanes.iter().cloned().map(Element::Lane));
     if road.is_connector() {
@@ -90,6 +94,25 @@ pub(crate) fn changed(before: &Map, after: &Map) -> HashSet<Element> {
     out.extend(moved(&was, &is).map(Element::Relief));
     let [was, is] = [before, after].map(|map| by(&map.marking_styles, |held| &held.lane));
     out.extend(moved(&was, &is).map(Element::Lane));
+    let [was, is] = [before, after].map(crossed);
+    out.extend(moved(&was, &is).map(Element::Crossed));
+    out
+}
+
+/// The crosswalks and stop lines by the road each is painted on: its first lane's.
+pub(crate) fn crossed(map: &Map) -> HashMap<&RoadId, Vec<&MapObject>> {
+    let mut out: HashMap<&RoadId, Vec<&MapObject>> = HashMap::new();
+    for object in map.objects.iter() {
+        if !matches!(
+            object.kind,
+            MapObjectKind::Crosswalk | MapObjectKind::StopLine
+        ) {
+            continue;
+        }
+        if let Some(lane) = object.lanes.first().and_then(|lane| map.lanes.get(lane)) {
+            out.entry(&lane.road).or_default().push(object);
+        }
+    }
     out
 }
 

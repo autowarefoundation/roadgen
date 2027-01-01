@@ -23,6 +23,8 @@ pub struct ObjectEdit {
     pub station: Option<f64>,
     /// How wide a crossing is along the road, metres.
     pub width: Option<f64>,
+    /// Where the middle of a light or a crossing is that was put where it was seen.
+    pub position: Option<Point3>,
 }
 
 impl MapBuilder {
@@ -87,7 +89,8 @@ impl MapBuilder {
                 std::iter::once(lane).chain(lanes).collect::<Vec<_>>()
             }
             ObjectSpec::AlongLane { lane, .. } => vec![lane],
-            ObjectSpec::AcrossRoad { .. } => Vec::new(),
+            ObjectSpec::AcrossRoad { .. } | ObjectSpec::CrossingSeen { .. } => Vec::new(),
+            ObjectSpec::Seen { lanes, .. } => lanes.iter().collect(),
         });
         let rules = self.rules.iter().flat_map(RuleSpec::lanes).flatten();
         joined.chain(objects).chain(rules)
@@ -124,6 +127,8 @@ impl MapBuilder {
                     lane.road == *road
                 }
                 ObjectSpec::AcrossRoad { road: on, .. } => on == road,
+                ObjectSpec::Seen { lanes, .. } => lanes.iter().all(|lane| lane.road == *road),
+                ObjectSpec::CrossingSeen { .. } => false,
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -131,7 +136,7 @@ impl MapBuilder {
             self.remove_object(id);
         }
         for (_, object) in &mut self.objects {
-            if let ObjectSpec::AcrossLane { lanes, .. } = object {
+            if let ObjectSpec::AcrossLane { lanes, .. } | ObjectSpec::Seen { lanes, .. } = object {
                 lanes.retain(|lane| lane.road != *road);
             }
         }
@@ -222,7 +227,7 @@ impl MapBuilder {
         self.evidence.retain(|held| !gone(&held.element));
     }
 
-    fn drop_empty_rules(&mut self) {
+    pub(super) fn drop_empty_rules(&mut self) {
         self.rules.retain(|rule| {
             let unlit = matches!(rule, RuleSpec::TrafficLight { lights, .. } if lights.is_empty());
             !unlit && rule.lanes().iter().all(|lanes| !lanes.is_empty())
@@ -249,6 +254,24 @@ impl MapBuilder {
             .get(id)
             .ok_or_else(|| wrong("is not one that was put on the map"))?;
         let mut spec = self.objects[index].1.clone();
+        let seen = matches!(
+            spec,
+            ObjectSpec::Seen { .. } | ObjectSpec::CrossingSeen { .. }
+        );
+        if seen && numbers.iter().any(Option::is_some) {
+            return Err(wrong("is where it was seen, and has only a position"));
+        }
+        if !seen && edit.position.is_some() {
+            return Err(wrong(
+                "is where its road is, and has no position of its own",
+            ));
+        }
+        if edit
+            .position
+            .is_some_and(|to| !(to.x.is_finite() && to.y.is_finite() && to.z.is_finite()))
+        {
+            return Err(wrong("has a position that is not finite"));
+        }
         match &mut spec {
             ObjectSpec::AcrossLane {
                 kind,
@@ -279,6 +302,23 @@ impl MapBuilder {
                 }
                 *station = edit.station.unwrap_or(*station);
                 *width = edit.width.unwrap_or(*width);
+            }
+            ObjectSpec::Seen { kind, bar, .. } => {
+                if let Some(to) = edit.position {
+                    let by = to - bar[0].lerp(bar[1], 0.5);
+                    *bar = bar.map(|end| end + by);
+                    if let MapObjectKind::TrafficLight { head } = kind {
+                        for bulb in &mut head.bulbs {
+                            bulb.position = bulb.position + by;
+                        }
+                    }
+                }
+            }
+            ObjectSpec::CrossingSeen { edges } => {
+                if let Some(to) = edit.position {
+                    let by = to - edges[0][0].lerp(edges[1][1], 0.5);
+                    *edges = edges.map(|edge| edge.map(|end| end + by));
+                }
             }
         }
         self.objects[index].1 = spec;
@@ -408,6 +448,91 @@ mod tests {
         assert!((height(&light) - 6.0).abs() < 1e-9);
         assert!(b.remove_object(&light) && !b.remove_object(&light));
         assert!(built(&b).rules.is_empty());
+    }
+
+    #[test]
+    fn a_lane_is_under_the_lights_it_was_last_said_to_be() {
+        let (mut b, roads, ..) = builder();
+        let lanes = [0, 1].map(|index| LaneRef::new(roads[1].clone(), index));
+        let lights = [0.0, 3.0].map(|y| {
+            let bar = [Point3::new(130.0, y + 0.6, 5.0), Point3::new(130.0, y, 5.0)];
+            (b.add_traffic_light_seen(&format!("{y}"), bar, 0.4, lanes.to_vec())).unwrap()
+        });
+        let held = |b: &MapBuilder| {
+            let mut out = Vec::new();
+            for rule in &b.rules {
+                if let super::super::RuleSpec::TrafficLight {
+                    lights,
+                    lanes,
+                    stop_line,
+                } = rule
+                {
+                    out.push((lights.len(), lanes.len(), stop_line.is_some()));
+                }
+            }
+            out
+        };
+        let before = held(&b);
+        let said = |now: &[(usize, usize, bool)]| [&before[..], now].concat();
+        b.add_traffic_light_rule(vec![lights[0].clone()], None, lanes.to_vec());
+        b.set_traffic_lights(&lanes[0], lights.to_vec(), None)
+            .unwrap();
+        assert_eq!(held(&b), said(&[(1, 1, false), (2, 1, false)]));
+        b.set_traffic_lights(&lanes[1], lights.to_vec(), None)
+            .unwrap();
+        assert_eq!(held(&b), said(&[(2, 2, false)]));
+        let line = b.add_stop_line_at(&lanes[0], LaneEnd::End, 1.0).unwrap();
+        b.set_traffic_lights(&lanes[0], lights.to_vec(), Some(line))
+            .unwrap();
+        assert_eq!(held(&b), said(&[(2, 1, false), (2, 1, true)]));
+        b.set_traffic_lights(&lanes[1], Vec::new(), None).unwrap();
+        assert_eq!(held(&b), said(&[(2, 1, true)]));
+    }
+
+    #[test]
+    fn what_was_seen_stays_where_it_was_until_it_is_moved() {
+        let (mut b, roads, ..) = builder();
+        let lane = LaneRef::new(roads[1].clone(), 0);
+        let across = |y: f64| [Point3::new(130.0, y, 5.0), Point3::new(130.0, y - 1.2, 5.0)];
+        assert!((b.add_traffic_light_seen("x", across(0.6), 0.4, Vec::new())).is_err());
+        let light = (b.add_traffic_light_seen("x", across(0.6), 0.4, vec![lane])).unwrap();
+        let edge = |x: f64| [Point3::new(x, 4.0, 0.0), Point3::new(x, -4.0, 0.0)];
+        let crossing = b.add_crosswalk_seen("y", edge(20.0), edge(24.0)).unwrap();
+
+        let map = built(&b);
+        let over = &map.objects.get(&crossing).unwrap().lanes;
+        assert_eq!(over.len(), 2);
+        assert!(over.iter().all(|lane| lane.is_of(&roads[0])));
+        let red = |map: &Map| match &map.objects.get(&light).unwrap().kind {
+            MapObjectKind::TrafficLight { head } => {
+                let red = head.bulbs.iter();
+                let mut red = red.filter(|it| it.color == crate::semantics::LightColor::Red);
+                red.next().unwrap().position
+            }
+            other => panic!("{other:?}"),
+        };
+        // Right-hand traffic: red is on the left, over the middle of the road.
+        assert!((red(&map) - Point3::new(130.0, 0.4, 5.2)).norm() < 1e-9);
+
+        let to = |x: f64, y: f64, z: f64| ObjectEdit {
+            position: Some(Point3::new(x, y, z)),
+            ..ObjectEdit::default()
+        };
+        b.update_object(&light, &to(131.0, 0.0, 6.0)).unwrap();
+        b.update_object(&crossing, &to(222.0, 0.0, 0.0)).unwrap();
+        let higher = ObjectEdit {
+            height: Some(7.0),
+            ..ObjectEdit::default()
+        };
+        assert!(b.update_object(&light, &higher).is_err());
+        let map = built(&b);
+        assert!((red(&map) - Point3::new(131.0, 0.4, 6.2)).norm() < 1e-9);
+        let over = &map.objects.get(&crossing).unwrap().lanes;
+        assert!(over.iter().all(|lane| lane.is_of(&roads[2])));
+        // The one goes with the lanes it is for; the other is over none, and stays.
+        assert!(b.remove_road(&roads[1]).unwrap().contains(&light));
+        b.remove_road(&roads[2]).unwrap();
+        assert!(built(&b).objects.get(&crossing).unwrap().lanes.is_empty());
     }
 
     #[test]

@@ -276,6 +276,7 @@ carry identifiers, not state: there is one model of the map and it is in Rust.
 | `connect(a, b, junction=None, ends=("end", "start"))` | joins two roads by the named ends, pairing lanes |
 | `connect_lanes(from_lane, to_lane, junction=None)` | one specific movement |
 | `add_stop_line`, `add_traffic_light`, `add_traffic_sign`, `add_crosswalk` | road furniture; the first three take `setback=` metres back from the lane end |
+| `add_traffic_light_seen`, `add_crosswalk_seen` | a light or a crossing at the place it was observed, the far side of a junction or the inside of one, for the lanes named or the lanes under it |
 | `generate_buildings(enabled=True, rules=None, seed=0)` | a town beside the roads, on or off, by the rules you give it |
 | `building_ids()`, `building_kind(id)`, `building_frontage(id)`, `building_parts(id)` | what it generated |
 | `building_footprint(part)`, `building_part_shape(part)`, `building_part_kind(part)`, `building_shell(part)` | one part's outline, its heights and roof, what it is, and the faces that bound it |
@@ -320,7 +321,7 @@ carry identifiers, not state: there is one model of the map and it is in Rust.
 | `road_ids()`, `lane_ids()`, `connections()`, `successors(lane)`, `lane_centerline(lane)` | inspect the built map |
 | `render_opendrive(path)` / `render_sumo(directory)` / `render_carla(path)` / `render_clipgt(directory)` / `render_gpudrive(path)` | read a written export back and draw it, as an SVG document |
 | `read_opendrive(path, sampling=, origin=, projection=)` | read an OpenDRIVE file as a `Map` — one that exports like any other and cannot be added to |
-| `read_plateau(paths, area=, models=, ...)` | read Project PLATEAU CityGML as a `Map`: its buildings and land, and roads worked out from the ground that is road |
+| `read_plateau(paths, area=, models=, ...)` | read Project PLATEAU CityGML as a `Map`: its buildings and land, and roads worked out from the ground that is road, to go on editing |
 | `read_lanelet2(path, sampling=, handedness=)` | read an Autoware Lanelet2 file as a `Map`: its lanes, how they join, and their lights, stop lines and right of way |
 | `read_warnings()` | what the file a map was read from said that the map could not keep |
 | `building_presets()` / `building_rules(name=None)` | the built-in rule sets, and one of them as text to edit |
@@ -618,7 +619,9 @@ either: a pedestrian does not walk across a crossroads the way a car drives acro
 it. Instead, at every junction, each
 pair of arms that are neighbours round the junction gets a connector between their
 outer sidewalks — a **pavement round the corner**, a single sidewalk lane drawn as
-the same tangent-pinned curve a traffic connector is. A crossroads with pavements on
+the same tangent-pinned curve a traffic connector is. Neighbours are told by where the
+arms end, not by where they head, for the halves of a divided road head the same way; and
+none is laid over a movement through the junction. A crossroads with pavements on
 all four arms comes out with eight traffic connectors and four corner pavements, and
 the only ways across the carriageway are the crosswalks the caller put down. The
 corner pavements are ordinary roads in the junction — connecting roads in OpenDRIVE,
@@ -670,7 +673,9 @@ into its pedestrian navigation; a crossing it cannot read is one nobody crosses 
 A light that stands where its road's `(s, t)` do not reach — on the far side of the
 junction, usually — is written with its place on the map as a `<positionInertial>`
 as well, and one that stops lanes of several roads is on the first of them, with a
-`<signalReference>` on each of the others.
+`<signalReference>` on each of the others. One that its road does reach has the `s` of
+its stop line, and where it stands itself in a `<userData code="standsAt">`, which
+RoadGen reads back.
 
 A signal's `type` is a code from a *country's* catalogue rather than a name of its own,
 so a traffic sign passes the caller's code straight through (the CARLA package is the
@@ -2029,7 +2034,8 @@ road off from its pavements for all of them.
 
 Crosswalks *are* painted, too — a bar and a gap of half a metre each, across the
 carriageway, from the crossing objects in the IR — and so are stop lines, as a bar
-across the lane on the traffic's side of the line. Both are tagged `RoadLines` like
+across the lane on the traffic's side of the line. The line between two lanes ends at
+the stop line of either and is not painted over a crossing. Both are tagged `RoadLines` like
 every other marking, so the walkers cross, and the vehicles halt, on something the
 cameras can see.
 
@@ -2130,7 +2136,9 @@ So the furniture is built, and it is built to the road: a pole on the pavement,
 `kerb_setback` in from the kerb on the side the governed traffic keeps to; a mast arm
 from there, perpendicular to the road, long enough to reach `arm_overhang` past the
 middle of the farthest lane the light governs; a head hung from it over the middle
-of every governed lane, facing the traffic. The head is the IR's: its housing stands
+of every governed lane, facing the traffic. A light whose bar is over none of the lanes
+it governs was seen where it is, across the junction as a rule: it is the one head, and
+its pole stands off the carriageways where that is nearest to it. The head is the IR's: its housing stands
 on the light's bar (the bar is the housing's bottom edge), as wide as the bar and as
 tall as the head's `height`, with a lamp at each of its bulbs, and the arm runs just
 above it. So the housing and lamps CARLA shows are the `traffic_light` and
@@ -2390,7 +2398,8 @@ trade the town was exported under:
 - **A junction is written once per movement through it.** A junction in the IR is a
   connector road per turn, and each carries its own carriageway, so the middle of a
   junction is coplanar with itself and will z-fight. CARLA's own maps have a single
-  junction surface, which a road network has no way to describe.
+  junction surface, which a road network has no way to describe. Gaps of up to 12 m²
+  between the movements are paved with them; a larger one is taken for an island.
 - **The furniture is placed by the script, not by the import.** Until
   `carla_furniture` has run, the level has the signals and none of the meshes; and
   the sign codes CARLA has no meaning for stand, segment as signs and govern nothing.
@@ -3052,7 +3061,7 @@ per municipality. Unpack one and name a place in it:
 m = roadgen.read_plateau(
     "13100_tokyo23-ku_citygml/udx",
     area=(35.6274, 139.7787, 400.0),    # latitude, longitude, radius in metres
-    models="odaiba",                    # where the textured buildings go
+    models="odaiba",                    # where the models go, buildings, lights and trees
 )
 for note in m.read_warnings():
     print(note)
@@ -3072,6 +3081,8 @@ from PLATEAU's catalogue and does all of this.
 | its LOD2 faces and `app:ParameterizedTexture` | with `models`, a glTF file with the pictures on it, drawn in place of the block |
 | `dem:ReliefFeature` | the land, one surface of triangles |
 | `tran:Road` | roads, lanes and junctions, **worked out** |
+| `frn:CityFurniture` | traffic lights, stop lines and crossings; with `models`, a glTF file of each thing that stands |
+| `veg:SolitaryVegetationObject`, `veg:PlantCover` | with `models`, a glTF file of each |
 
 The buildings and the land are copied. The roads cannot be, for the model has none in
 the sense a map has: LOD1 says which ground is road and no more, and LOD2 and LOD3 tell
@@ -3096,8 +3107,26 @@ LOD3 has the heights of the road, so a viaduct and the street under it are told 
 and are joined only where a ramp brings them together; so is a bridge without heights
 that `uro:sectionType` says is one. In a model with neither, two roads that cross are
 read as meeting. The survey is made from the air, and a road that stops at a bridge and
-goes on beyond it is joined up underneath. Openings, `brid:Bridge`, street furniture and
-vegetation are not read.
+goes on beyond it is joined up underneath. Openings and `brid:Bridge` are not read.
+
+**Street furniture and plants** are in the model where a city has had them surveyed, a few
+of them so far; Odaiba has none. Each has a shape, at LOD3 as a rule, and a code for what it
+is. Everything that stands becomes a model in `furniture/` or `plants/`, with its pictures,
+or a plain colour where the city gives it none: posts, lamps, fences, signs, trees. Three
+kinds go on the lanes as well, with or without `models`:
+
+- a **stop line** goes on the lanes it is drawn across, as far back from their end as it is;
+- a **crossing** goes on the road its bars are across, or, past the end of the roads, in the
+  junction where it is (`add_crosswalk_seen`);
+- a **traffic light for vehicles** hangs where it is (`add_traffic_light_seen`), and is for
+  the lanes it looks at that stop nearest before it, at their stop line where they have one.
+  Its front is told from its back by the lamps and visors. Lights that hang low are for
+  people on foot, and are only models.
+
+What it does not say is what a sign means, so signs are seen and not in force; nor which
+arrows a light has. Paint of other kinds, manholes and gutters are left out, for the road is
+drawn over them. `furniture=False` and `vegetation=False` leave them unread.
+`update_object(id, position=...)` moves a light or a crossing that is not where it should be.
 
 **Tunnels** are not a kind of thing PLATEAU's catalogue has, so they are worked out, in
 three ways. A road that `uro:sectionType` says is in a tunnel is made one: it is put far
@@ -3120,6 +3149,23 @@ goes straight from bank to bank, and up at 7 % to where it clears the roads it c
 Each is a bridge of `Map.structures` with its deck, piers and parapets, and abutments
 only at the ends that come to the ground; its deck is as thick as leaves the road below
 its 4.5 m, and one there is no room for is left out. **The span is the model's; the deck and the piers are a guess.**
+
+**The map can be edited**, which one read from OpenDRIVE or Lanelet2 cannot: its roads were
+worked out here, so what they were asked to be is known. `update_road`, `update_lane`,
+`connect`, `add_crosswalk` and the rest work as on a map that was built, and a
+[`Project`](docs/digital-twin.md#keeping-it) keeps it:
+
+```python
+road = max(m.roads(), key=lambda road: road.lane_count)
+m.update_road(road, elevation=[(0, 4.1), (60, 4.6), (120, 4.2)])
+m.add_crosswalk(road, 0.3)
+```
+
+After an edit the land is brought to the roads again and they are given their bridges
+again, so a road that is raised gets a bank or a bridge. The land as it was surveyed is
+kept, and `set_ground_points`, `generate_land` and what else shapes the land are refused;
+read with `terrain=False` to have it generated. In Rust, change `Imported::builder` and
+`Imported::surroundings.make` it.
 
 PLATEAU's data is published under its own terms, which ask to be credited; what is
 made from it has to carry that credit on.
@@ -3165,7 +3211,7 @@ Python, one line per thing the map now says less exactly than the file did:
   cannot reach zero;
 - an `<elevation>` that curves inside one plan-view piece is cut into straight
   grades at the sampling length, since every piece of the IR climbs at one grade;
-  a `<paramPoly3>` cannot be cut and takes one grade end to end;
+  a `<paramPoly3>` cannot be cut and takes the one cubic nearest to the profile;
 - a lane type the IR does not have — `stop`, `median`, `bus`, the ramps — lands on
   the nearest it does, and a road type likewise;
 - a building's roof is flat, because an outline has one height per corner;
@@ -3229,7 +3275,7 @@ latitude 0, longitude 0 and says so; `origin=` overrides it.
 Roads and junctions are named after the file's ids, so the file's road 12 is
 `road/12`; a signal, object or building whose `name` is one of the IR's own
 identifiers gets it back, which is what makes a map that goes out and comes in keep
-its object names. A map read from a file cannot be added to — `add_road` and the
+its object names. A map read from OpenDRIVE cannot be added to — `add_road` and the
 rest refuse — because it has no builder behind it: roadgen generates maps and reads
 them, it does not edit them.
 

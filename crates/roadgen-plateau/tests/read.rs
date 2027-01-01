@@ -1,10 +1,16 @@
 //! Small cities written as PLATEAU writes them, and what they are read as.
 
+use roadgen_core::asset::AssetMode;
+use roadgen_core::builder::RoadSpec;
 use roadgen_core::buildings::RoofShape;
-use roadgen_core::geometry::{Point3, SamplingConfig};
+use roadgen_core::geometry::{Curve3, Point3, SamplingConfig};
+use roadgen_core::id::{AssetId, LaneId};
 use roadgen_core::map::{Map, Road};
-use roadgen_core::semantics::LaneType;
+use roadgen_core::semantics::{
+    LaneType, MapObject, MapObjectKind, ObjectGeometry, SemanticClass, TrafficRule,
+};
 use roadgen_core::structure::SupportKind;
+use roadgen_core::trace::IrRef;
 use roadgen_core::validation::ValidatedMap;
 use roadgen_plateau::{from_strings, read, Area, ImportError, Imported, ReadOptions};
 
@@ -539,6 +545,41 @@ fn a_road_a_little_over_the_land_is_on_a_bank_and_a_high_one_on_a_viaduct() {
 }
 
 #[test]
+fn a_road_that_is_changed_has_land_and_bridges_that_fit_it() {
+    let street = with_heights("street", &rectangle([-150.0, 150.0], [-4.0, 4.0], 10.0));
+    let level = ground(|_, _| 10.0);
+    let read = from_strings(&[&city(&street), &level], &around(300.0)).unwrap();
+    let (same, _) = read.surroundings.make(read.builder.clone()).unwrap();
+    assert_eq!(same.as_map(), read.map.as_map());
+    let raised = |to: f64| {
+        let mut builder = read.builder.clone();
+        let (id, spec) = builder.roads().next().unwrap();
+        let (id, mut spec) = (id.clone(), spec.clone());
+        let line = spec.reference_line.to_polyline(SamplingConfig::default());
+        let line = line.unwrap().points().to_vec();
+        spec.reference_line =
+            Curve3::polyline(line.into_iter().map(|at| Point3::new(at.x, at.y, to))).unwrap();
+        let change = |held: &mut RoadSpec| {
+            *held = spec;
+            Ok(())
+        };
+        builder.update_road(&id, change).unwrap();
+        let (map, _) = read.surroundings.make(builder).unwrap();
+        let map = map.validate().unwrap();
+        let surface = map.tin_surfaces.iter().next().unwrap();
+        let under = surface.tin.locator().height_at(0.0, 0.0).unwrap();
+        (bridges(&map).len(), under)
+    };
+    let (count, under) = raised(11.5);
+    assert!(
+        count == 0 && (under - 11.45).abs() < 0.05,
+        "{count} {under}"
+    );
+    let (count, under) = raised(18.0);
+    assert!(count == 1 && (under - 10.0).abs() < 0.05, "{count} {under}");
+}
+
+#[test]
 fn two_cuttings_in_line_have_a_tunnel_between_them() {
     let roads = city(
         &[
@@ -627,6 +668,225 @@ fn a_building_has_its_walls_its_roof_and_its_pictures() {
     let plain = valid(from_strings(&[&house()], &around(100.0)).unwrap());
     assert!(plain.assets.is_empty());
     assert!(plain.building_parts.iter().next().unwrap().solid.roof.shape == RoofShape::Gabled);
+}
+
+/// A thing beside the road: what it is called, its code and the polygons it is made of.
+type Thing<'a> = (&'a str, u32, Vec<Vec<[f64; 3]>>);
+
+fn furniture(things: &[Thing<'_>]) -> String {
+    let one = |(id, code, faces): &Thing<'_>| {
+        let faces: String = (faces.iter().enumerate())
+            .map(|(index, face)| polygon(&format!("{id}_{index}"), face))
+            .collect();
+        member(&format!(
+            "<frn:CityFurniture gml:id=\"{id}\"><frn:function>{code}</frn:function>\
+             <frn:lod3Geometry><gml:MultiSurface>{faces}</gml:MultiSurface>\
+             </frn:lod3Geometry></frn:CityFurniture>"
+        ))
+    };
+    things.iter().map(one).collect()
+}
+
+/// The four sides of a box, that to the west in `lamps` strips.
+fn sides(x: [f64; 2], y: [f64; 2], z: [f64; 2], lamps: usize) -> Vec<Vec<[f64; 3]>> {
+    let wall = |a: [f64; 2], b: [f64; 2]| {
+        vec![
+            [a[0], a[1], z[0]],
+            [b[0], b[1], z[0]],
+            [b[0], b[1], z[1]],
+            [a[0], a[1], z[1]],
+        ]
+    };
+    let step = (y[1] - y[0]) / lamps as f64;
+    let mut out = vec![
+        wall([x[0], y[0]], [x[1], y[0]]),
+        wall([x[1], y[0]], [x[1], y[1]]),
+        wall([x[1], y[1]], [x[0], y[1]]),
+    ];
+    out.extend((0..lamps).map(|lamp| {
+        let high = y[1] - step * lamp as f64;
+        wall([x[0], high], [x[0], high - step])
+    }));
+    out
+}
+
+/// The bars of a crossing over a road that runs east, 3 m long.
+fn bars(x: f64) -> Vec<Vec<[f64; 3]>> {
+    (0..8)
+        .map(|bar| {
+            let y = -3.4 + 0.9 * f64::from(bar);
+            rectangle([x, x + 3.0], [y, y + 0.45], 0.0)
+        })
+        .collect()
+}
+
+fn furnished() -> String {
+    let north: Vec<_> = (bars(1.0).into_iter())
+        .map(|bar| bar.into_iter().map(|[x, y, z]| [-y, x, z]).collect())
+        .collect();
+    let things = furniture(&[
+        (
+            "line",
+            1120,
+            vec![rectangle([-12.4, -12.0], [0.2, 3.8], 0.0)],
+        ),
+        (
+            "far_line",
+            1120,
+            vec![rectangle([-12.4, -12.0], [60.2, 63.8], 0.0)],
+        ),
+        ("zebra", 1110, bars(-40.0)),
+        ("north_zebra", 1110, north),
+        (
+            "lid",
+            5610,
+            vec![rectangle([-30.0, -29.4], [1.0, 1.6], 0.0)],
+        ),
+        (
+            "light",
+            4900,
+            sides([12.0, 12.3], [2.0, 3.2], [5.0, 5.4], 9),
+        ),
+        (
+            "walkers",
+            4900,
+            sides([12.0, 12.2], [6.0, 6.4], [2.5, 3.2], 4),
+        ),
+        (
+            "post",
+            4810,
+            sides([12.0, 12.2], [5.0, 5.2], [-0.4, 6.0], 1),
+        ),
+        (
+            "sign",
+            3130,
+            sides([-20.0, -19.9], [5.0, 5.6], [2.0, 2.6], 1),
+        ),
+    ]);
+    let tree = member(&format!(
+        "<veg:SolitaryVegetationObject gml:id=\"tree\"><veg:lod1Geometry><gml:MultiSurface>{}\
+         </gml:MultiSurface></veg:lod1Geometry><veg:lod3Geometry><gml:MultiSurface>{}\
+         </gml:MultiSurface></veg:lod3Geometry></veg:SolitaryVegetationObject>",
+        polygon("block", &rectangle([20.0, 22.0], [8.0, 10.0], 0.0)),
+        sides([20.0, 21.0], [8.0, 9.0], [0.0, 4.0], 1)
+            .iter()
+            .enumerate()
+            .map(|(index, side)| polygon(&format!("leaf_{index}"), side))
+            .collect::<String>(),
+    ));
+    let red = "<app:appearanceMember><app:Appearance><app:surfaceDataMember><app:X3DMaterial>\
+               <app:diffuseColor>1 0 0</app:diffuseColor><app:target>#post_0</app:target>\
+               </app:X3DMaterial></app:surfaceDataMember></app:Appearance></app:appearanceMember>";
+    let roads = crossing().replace("</core:CityModel>", "").replace(
+        "<core:CityModel ",
+        "<core:CityModel xmlns:frn=\"http://www.opengis.net/citygml/cityfurniture/2.0\" \
+         xmlns:veg=\"http://www.opengis.net/citygml/vegetation/2.0\" ",
+    );
+    format!("{roads}{things}{tree}{red}</core:CityModel>")
+}
+
+#[test]
+fn lights_lines_and_crossings_are_put_on_the_lanes_they_are_for() {
+    let imported = from_strings(&[&furnished()], &around(100.0)).unwrap();
+    let said = imported.approximations.join("\n");
+    let map = valid(imported);
+    let of = |kind: fn(&MapObjectKind) -> bool| -> Vec<&MapObject> {
+        map.objects.iter().filter(|it| kind(&it.kind)).collect()
+    };
+    let lines = of(|kind| matches!(kind, MapObjectKind::StopLine));
+    let lights = of(|kind| matches!(kind, MapObjectKind::TrafficLight { .. }));
+    let crossings = of(|kind| matches!(kind, MapObjectKind::Crosswalk));
+    let ([line], [light]) = (&lines[..], &lights[..]) else {
+        panic!("{} lines and {} lights: {said}", lines.len(), lights.len());
+    };
+    // The lane that comes from the west, which drives on the left.
+    let lane = map.lane(&line.lanes[0]).unwrap();
+    assert!(lane.road.as_str().contains("west"));
+    let ObjectGeometry::Line(across) = &line.geometry else {
+        panic!("a stop line is a line");
+    };
+    assert!((across.start_point().x + 12.2).abs() < 0.3 && across.end_point().y > -0.3);
+    assert_eq!(light.lanes, line.lanes);
+    let ObjectGeometry::Line(bar) = &light.geometry else {
+        panic!("a light has a bar");
+    };
+    // Who comes from the west has the north on their left.
+    let (left, right) = (bar.start_point(), bar.end_point());
+    assert!(
+        (left.y - 3.2).abs() < 0.3 && (right.y - 2.0).abs() < 0.3,
+        "{left:?} {right:?}"
+    );
+    assert!((left.x - 12.15).abs() < 0.1 && (left.z - 5.0).abs() < 1e-6);
+    let [TrafficRule::TrafficLight { stop_lines, .. }] = &map.rules[..] else {
+        panic!("{:?}", map.rules);
+    };
+    assert_eq!(stop_lines[..], std::slice::from_ref(&line.id)[..]);
+
+    assert_eq!(crossings.len(), 2, "{said}");
+    let within = |lane: &LaneId| map.is_connector_lane(lane);
+    let (inside, outside): (Vec<&MapObject>, Vec<&MapObject>) = crossings
+        .iter()
+        .copied()
+        .partition(|it| it.lanes.iter().all(within));
+    assert_eq!((inside.len(), outside.len()), (1, 1), "{said}");
+    assert!(outside[0]
+        .lanes
+        .iter()
+        .all(|lane| lane.to_string().contains("west")));
+
+    // Every format has a place for them where they are, the far side of the junction and all.
+    let xodr = roadgen_opendrive::to_xml(&map).unwrap();
+    assert_eq!(xodr.matches("type=\"crosswalk\"").count(), 2);
+    assert_eq!(xodr.matches("<signal ").count(), 1);
+    assert!(
+        map.assets.is_empty() && said.contains("only models"),
+        "{said}"
+    );
+    assert!(said.contains("1 things that are flat"), "{said}");
+
+    let none = ReadOptions {
+        furniture: false,
+        vegetation: false,
+        ..around(100.0)
+    };
+    let bare = valid(from_strings(&[&furnished()], &none).unwrap());
+    assert!(bare.objects.is_empty());
+}
+
+#[test]
+fn what_stands_beside_the_road_is_a_model_where_it_stands() {
+    let folder = tempfile::tempdir().unwrap();
+    let options = ReadOptions {
+        models: Some(folder.path().to_owned()),
+        ..around(100.0)
+    };
+    let map = valid(from_strings(&[&furnished()], &options).unwrap());
+    let of = |id: &str| map.assets.get(&AssetId::new(id)).unwrap();
+    assert_eq!(map.assets.len(), 5);
+    for (id, class) in [
+        ("post", SemanticClass::Pole),
+        ("sign", SemanticClass::TrafficSign),
+        ("walkers", SemanticClass::TrafficLight),
+        ("tree", SemanticClass::Vegetation),
+    ] {
+        assert_eq!((of(id).class, of(id).mode), (class, AssetMode::Add), "{id}");
+        assert!(roadgen_carla::assets::load(&folder.path().join(&of(id).uri)).is_ok());
+    }
+    // The light's is in place of the one the map would have.
+    assert_eq!(of("light").mode, AssetMode::Replace);
+    assert!(matches!(&of("light").elements[..], [IrRef::Object(_)]));
+    let look = |id: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(folder.path().join(&of(id).uri)).unwrap()).unwrap()
+    };
+    let colours = look("post")["materials"].clone();
+    let colour = |it: &serde_json::Value| it["pbrMetallicRoughness"]["baseColorFactor"].clone();
+    let red = colours.as_array().unwrap().iter().map(colour);
+    assert!(red
+        .clone()
+        .any(|it| it == serde_json::json!([1.0, 0.0, 0.0, 1.0])));
+    assert_eq!(red.count(), 2);
+    // Its finest level of detail and no other: four sides, and no block.
+    assert_eq!(look("tree")["accessors"][0]["count"], 24);
 }
 
 #[test]

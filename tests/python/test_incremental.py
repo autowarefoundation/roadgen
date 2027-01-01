@@ -84,7 +84,12 @@ def rut(road_map, name, station):
 # crossing's: a movement each way between a street from the south or the west and one to the
 # north or the east, and the pavement round the one corner that has one on both its sides.
 REACHES = {
-    "nothing of the roads": (lambda m: m.add_stop_line(m.road("road/far").lane(0)) and None, 0),
+    "nothing of the roads": (
+        lambda m: m.add_traffic_sign(m.road("road/far").lane(0), "stop") and None,
+        0,
+    ),
+    # Which the line between its lanes stops at.
+    "a stop line": (lambda m: m.add_stop_line(m.road("road/far").lane(0)) and None, 1),
     "a lane of a road by itself": (lambda m: m.update_lane("lane/far/0", width=3.9), 1),
     "how a line is painted": (lambda m: m.set_marking_style("lane/far/0", "left", width=0.3), 1),
     "how it is painted again": (lambda m: m.set_marking_style("lane/far/0", "left", width=0.2), 1),

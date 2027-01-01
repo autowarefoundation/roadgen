@@ -35,6 +35,8 @@ two, and what an agent needs to go round the loop of *look, change, look again*.
 | `roadgen.renders` | pictures that are not made twice | numpy |
 | `roadgen.blender` | that scene in Blender, and rendered | the `bpy` package, or a `blender` |
 | `roadgen.evaluate`, `roadgen.fitting` | numbers from observations, and back | numpy |
+| `roadgen.mending` | lights, stop lines and crossings put where a log saw them | numpy |
+| `roadgen.sighting` | where on the map things are that were found in pictures | numpy |
 | `roadgen.observations`, `roadgen.evaluation` | what a log saw, and a map against all of it | numpy, Pillow for files |
 | `roadgen.appearance` | photographs, laid on the scene | numpy, Pillow |
 | `roadgen.project` | all of it as a folder | nothing |
@@ -154,6 +156,8 @@ m.update_lane("lane/main/0", width=[(0, 3.5), (60, 4.2), (100, 3.5)])
 m.set_marking_style("lane/main/0", "left", width=0.12, dash=(6, 9), phase=2.0)
 m.set_ground_points(points, breaklines=[ridge])
 m.update_object(light, setback=0.8); m.remove_road("road/old")
+m.add_traffic_light_seen("n1", left, right, 0.4, [road.lane(0)])  # where a camera has it
+m.update_object("object/trafficlight/n1", position=(12.0, 3.1, 5.2))
 m.issues()                                     # what is wrong with it now, if anything
 ```
 
@@ -165,7 +169,10 @@ A map read from a file of another format, or from its IR, can be given other ass
 and skies. Its roads cannot be edited: such a file has the result, and not what it was asked
 to be. `m.construction()` is that — every curve, height, bank, width, junction, rule and
 place, as JSON — and `roadgen.read_construction(text)` is the same map again, to go on
-editing. `m.roads()`, `m.road(id)` and `m.junction(id)` are what `connect` and the rest
+editing. A map of Project PLATEAU's city model is an exception: its roads were worked out in
+reading it, so they were asked for, and it is edited and kept as a map that was built here. After each
+edit its land is brought to the roads and they are given their bridges again; the land as it
+was surveyed cannot be changed. `m.roads()`, `m.road(id)` and `m.junction(id)` are what `connect` and the rest
 take, for a map whose script is not the one that is running. A `Project` does all this.
 
 `m.snapshot()` and `m.restore(state)` go back to a moment in the same process, with what was
@@ -683,6 +690,115 @@ What is given is in a `frame`: `map`, `autoware`, `wgs84`, `unreal`, `vehicle` w
 and the sensor's `mount`, or any other by its `Transform`. What is kept is in the map's, and
 says what it came in. Between two poses more than a second apart nothing is placed.
 
+### What stands at the road, from what was detected
+
+A map that has no lights, stop lines or crossings, or has them elsewhere, is given them from
+the detections of a log:
+
+```python
+from roadgen.mending import mend
+
+seen.light(Transform.from_rpy(place, yaw=the_way_it_looks), time=t, source="camera")
+seen.stop_line([a, b], time=t, source="camera")
+seen.crosswalk(outline, time=t, source="camera")
+
+with project.transaction():
+    report = mend(project.map, seen)
+```
+
+Detections are brought together first. A thing is what was seen at `sightings` moments, three
+if nothing is said, and from a `share` of the places it was in view from; two that are seen
+at one moment are two things. The nearest of the map within `reach` is what it is, and is
+moved if it is off by more than `tolerance`, with the model that stands for it. What the map
+has not is added: a stop line for the lanes it is across, and a light for the lanes it looks
+at, by the rules that a survey is read by. `Map.lanes_across` and `Map.lanes_facing` are those
+by themselves, and `Map.set_traffic_lights` says what a lane is under.
+
+Each of `report["changes"]` says what was done and on how many sightings: `added`, `moved`,
+`kept`, `left` with the reason, or `unseen` for what the vehicle had before it again and again
+and saw nothing of. That is told and never taken away, for something may have been in the
+way. `report["shift"]` is there when everything is off the same way: then it is as likely the
+log that is off, and the poses are to be looked at before the map is.
+
+Give the way a light looks if the detector knows it. If not, it is worked out from where it was
+seen from and where not, for one that looks straight at a lane, and is now and then wrong
+where the lights of a junction are seen from the side. A light as low as those for people on
+foot is left out. Signs are not mended. A crossing that is of a road is only moved along it.
+
+Tried on two places of 250 m as PLATEAU has them, a third of the things taken away and a third
+moved by 1 to 3 m, with made-up detections of those same things (0.1 m and more of noise, 3 in
+10 missed, false ones between), eight drives of each kind. Of what was seen three times or
+more this many are within 0.6 m of where they were, and how many there are too many:
+
+| | the way it looks is told | not told | not told, and 4 in 10 things hidden from each pass |
+| --- | --- | --- | --- |
+| Lights | 172 of 172, 1 | 168 of 172, 4 | 150 of 169, 14 |
+| Stop lines | 231 of 231, 0 | 231 of 231, 1 | 207 of 207, 0 |
+| Crossings | 162 of 165, 0 | 164 of 165, 0 | 147 of 148, 0 |
+
+The lights and stop lines that are where they were are all for the lanes they were for. No
+real log has been tried.
+
+### From boxes in pictures
+
+What looks at a picture, a detector or a large model that is asked for the corners of what it
+sees, says where in it a light is, and not how far off. `roadgen.sighting` has the place from the boxes of many pictures, and what is painted from the road of the map:
+
+```python
+from roadgen.sighting import lights, on_the_road
+
+[camera] = front.along([(t, seen.ego(t))], mount=camera_on_the_vehicle)
+for light in lights([(camera, (left, top, right, bottom), confidence), ...]):
+    ...                                   # position, size, error, boxes: the indices of its own
+[points] = on_the_road(Surface(project.map.meshes(classes=("road",))), [(camera, pixels)])
+```
+
+Which boxes are of one light is worked out from whether their ways meet, one of each picture.
+A light that is known no better than to half a metre, for the vehicle did not come near or
+came straight at it, is not told.
+
+### Round and round, from rosbags
+
+```python
+from roadgen.mending import improve
+
+for step in improve(project, seen, held_out):
+    step["kind"], step["kept"], step["why"], step["before"], step["after"]
+```
+
+`improve` mends one kind of thing at a time by what some drives saw, holds the map against
+what others did, and commits it or takes it back. It is kept if the held out observations of
+that kind are nearer to the map than they were, in metres, and nothing that can be said of
+the map by itself is worse; `worse` has the problems that are new. What every drive has wrong
+in the same way, a camera that is mounted otherwise than is said or a road at the wrong
+height, the held out ones have wrong too, and they do not show it.
+
+`python examples/rosbag_loop.py out/` does it from rosbag2 files that it makes up, with
+Autoware's topics for the pose, `/tf_static` and the cameras; `--map project/ BAG BAG ...` is
+for your own. RoadGen itself reads no bag: the example does, with the `rosbags` package, and
+is there to be changed. What a vehicle records is enough: its pictures, the cameras, where they
+are on it and its pose. The boxes and the corners on the road are of whatever is given the
+pictures afterwards, and are put in a bag beside them. That is not part of RoadGen. It has to
+be given the whole picture, for what the map has not is what is looked for.
+
+Tried on two places as PLATEAU has them, a third of the things taken away and a third moved by
+1 to 3 m, with three made-up bags, one of them held out: every lane near them driven once in each, the
+pose off by 0.1 m, the boxes by a pixel and what is on the road by two, 3 in 10 missed. Four
+times each, how many are within 0.6 m of where they were:
+
+| | before | after | too many |
+| --- | --- | --- | --- |
+| Lights | 15 of 56 | 52 of 56 | 2 |
+| Stop lines | 25 of 88 | 88 of 88 | 0 |
+| Crossings, where the map has the terrain | 8 of 32 | 20 of 32 | 0 |
+| Crossings, where it has not | 7 of 20 | 10 of 20 | 12 |
+
+All 24 edits were kept, the last row's too: with no terrain the roads there are a metre above
+the crossings, and every drive has them wrong alike. Boxes off by 20 pixels and not by one
+still gave 5 of 8 lights, with 3 too many, and all of 12 stop lines, in two goes at the first
+place. Nothing was in the way of anything, which
+on a road it is. No real bag has been tried.
+
 ### All of it at once
 
 ```python
@@ -701,6 +817,7 @@ spread, and the observations it comes from. `METRICS` lists them:
 | --- | --- |
 | Scan | `point_to_surface`, `point_to_plane`, `point_to_point`, `chamfer`, `surface_normal`, `unexplained_points` |
 | Survey and detections | `elevation`, `lane_boundary`, `stop_line`, `crosswalk`, `object_position`, `object_angle`, `unmatched_observations` |
+| Where was driven | `wrong_way`, `off_lane`, `missing_connections` |
 | Pictures | `psnr`, `ssim`, `lpips`, `color_difference`, `depth`, `semantic_iou`, `instance_iou`, `marking_alignment`, `texture_coverage` |
 | The map by itself | `hd_map_problems`, `map_issues`, `cracks`, `ground_gap` |
 
@@ -709,6 +826,21 @@ A sign or a line that does not say what it is of is taken for the nearest of its
 What could not be compared is in `warnings`, and what is wrong in `errors`, each with a
 `code`: a photograph with no render, a render from another scene or from another place, a sign
 the map does not have.
+
+The poses by themselves say whether the map has lanes where the vehicle drove, that go its
+way and are joined. `wrong_way` is the share of what was driven that was against a lane,
+`off_lane` the share that was in none, and `missing_connections` how many pairs of lanes it
+went from one to the other of that the map does not join, in `missing`: `from`, `to`, the
+`position` and the `times`. At a junction a vehicle is over several lanes at once, so the
+drive is explained as a whole, and what is told is what no account of it could do without;
+`roadgen.driven` is that by itself. The way a vehicle faces is needed: what it did not drive
+forward is left out, with a warning. It says nothing of ways nobody took, and nor does a map
+that has fewer lanes come out better, for then more was driven in none. To turn a lane of a
+road that goes one way, give `update_road` its `lanes` with the other `direction` and its
+ends moved by the width, for traffic keeps to its side of the reference line.
+`connect_lanes` joins the two lanes that are `missing`. In a junction whose ways lie over
+each other one more may add to its `cracks`, so an edit of what is joined is judged by the
+`metrics` that it is about.
 
 `is_improved` is that something is better by a hundredth or more and nothing is worse, among
 all the numbers or the `metrics` that are given. A number that is gone counts as worse, and
