@@ -38,8 +38,8 @@ use std::path::Path;
 use ll2_io::osm::Document;
 use roadgen_core::builder::LaneSpec;
 use roadgen_core::geometry::{
-    Bezier3, Curve3, Frame3, Point3, Poly3Profile, SamplingConfig, Taper, UnitVector3, Vector3,
-    WidthProfile,
+    Bezier3, Curve3, Frame3, LaneHeight, Point3, Poly3Profile, SamplingConfig, Taper, UnitVector3,
+    Vector3, WidthProfile,
 };
 use roadgen_core::id::{ConnectionId, JunctionId, LaneId, RoadId};
 use roadgen_core::layout::{self, RoadGeometry, SectionLayout};
@@ -1032,23 +1032,38 @@ impl<'a> Reader<'a> {
             .expect("the lanelet is in its strip");
         let forward = strip.lanes[at].forward;
         let markings = (strip.edges[at].1, strip.edges[at + 1].1);
-        let mut sections: Vec<(Point3, UnitVector3, f64, f64)> = stub
+        // Through the lane's two edges as the road lane it continues has them,
+        // lifted off the section's plane: banked as that lane is, and as wide as
+        // it is between them, so it meets it without a step. Where that is
+        // steeper than a road is banked, the rest is the lane's `<height>`.
+        let mut sections: Vec<(Point3, UnitVector3, f64, f64, [f64; 2])> = stub
             .ends
             .iter()
             .map(|section| {
                 let (left, right) = (section.offsets[at], section.offsets[at + 1]);
                 let frame: &Frame3 = &section.frame;
-                // The lane's own edges, lifted off the section's plane as the road
-                // lane it continues is: the connector is one lane, banked as that
-                // lane is, so it meets it without a step.
-                let (high_left, high_right) = (section.lifts[at], section.lifts[at + 1]);
-                let up = frame.up.get();
-                let middle =
-                    frame.offset((left + right) / 2.0) + up * ((high_left + high_right) / 2.0);
-                let width = left - right;
-                let tilt = ((high_left - high_right) / width).atan();
-                let roll = (section.roll + tilt).clamp(-ribbon::MAX_ROLL, ribbon::MAX_ROLL);
-                (middle, section.tangent, roll, width)
+                let (high_left, high_right) = if section.lifted[at] {
+                    (section.lifts[at], section.lifts[at + 1])
+                } else {
+                    (0.0, 0.0)
+                };
+                let middle = frame.offset((left + right) / 2.0)
+                    + frame.up.get() * ((high_left + high_right) / 2.0);
+                let (across, rise) = (left - right, high_left - high_right);
+                let width = across.hypot(rise);
+                let banked = section.roll + rise.atan2(across);
+                let roll = banked.clamp(-ribbon::MAX_ROLL, ribbon::MAX_ROLL);
+                // Turned on past the roll: its edges that much off the plane
+                // through its middle, the left one up for more roll.
+                let excess = banked - roll;
+                let lift = width / 2.0 * excess.sin();
+                (
+                    middle,
+                    section.tangent,
+                    roll,
+                    width * excess.cos(),
+                    [lift, -lift],
+                )
             })
             .collect();
         if !forward {
@@ -1056,6 +1071,8 @@ impl<'a> Reader<'a> {
             for section in &mut sections {
                 section.1 = section.1.reversed();
                 section.2 = -section.2;
+                // Its left edge is the strip's right one.
+                section.4.reverse();
             }
         }
         let (start, stop) = (sections[0], sections[1]);
@@ -1087,6 +1104,24 @@ impl<'a> Reader<'a> {
             .with_type(self.lane_type(lanelet))
             .with_markings(markings.0, markings.1);
         spec.speed_limit = source.speed_limit;
+        if start
+            .4
+            .iter()
+            .chain(&stop.4)
+            .any(|lift| lift.abs() > f64::EPSILON)
+        {
+            // `[left, right]`; the lane's inner edge is the one at the reference
+            // line: its left one where it lies to the right of the line.
+            let inner_is_left = self.handedness.side_for(Direction::Forward) == LateralSide::Right;
+            let knot = |station: f64, [left, right]: [f64; 2]| {
+                if inner_is_left {
+                    (station, left, right)
+                } else {
+                    (station, right, left)
+                }
+            };
+            spec.height = LaneHeight::new([knot(0.0, start.4), knot(length, stop.4)])?;
+        }
         let (from, to) = (
             self.source.lanelets[movement.from].id,
             self.source.lanelets[movement.to].id,

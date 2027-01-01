@@ -148,6 +148,10 @@ pub struct Section {
     pub offsets: Vec<f64>,
     /// Each edge's lift off the section's plane, along its normal.
     pub lifts: Vec<f64>,
+    /// Whether each lane is lifted off the plane anywhere along the strip: its
+    /// `<height>` is written ([`Ribbon::height`]). A lane that is not keeps to
+    /// the plane, and so does what is cut off it.
+    pub lifted: Vec<bool>,
 }
 
 /// Lays a strip out between two cuts.
@@ -256,13 +260,17 @@ pub fn lay_out(
                 .map(|(offset, z)| (offset / roll.cos(), *z))
                 .unzip()
         };
-        // Off the plane through the reference line at this roll, along its normal.
-        // The reference edge too: at a cut the line is on the cut's plane, which a
-        // bank that is not one plane across leaves off the edge's own vertex.
+        // Off the plane through the reference line at this roll, along its normal,
+        // as far as the reference edge is not: the surface keeps to the line, as
+        // it did before lanes were lifted, where the line runs a little above or
+        // below the edge's own vertices (a grade that changes at a joint, a
+        // crest), and a bank that is one plane across lifts no lane.
         let (sin, cos) = roll.sin_cos();
+        let off_plane = |offset: f64, z: f64| (z - base - offset * sin) * cos;
+        let own = off_plane(here[reference], heights[reference]);
         let mut moved = Vec::with_capacity(here.len());
         for (edge, (offset, z)) in here.iter().zip(&heights).enumerate() {
-            let lift = (z - base - offset * sin) * cos;
+            let lift = off_plane(*offset, *z) - own;
             lifts[edge].push(lift);
             // A lift along the banked normal also moves the edge across, by
             // `lift * sin(roll)` in plan: it is put back where it stands.
@@ -297,6 +305,18 @@ pub fn lay_out(
             .min_by(|a, b| (a.1 - station).abs().total_cmp(&(b.1 - station).abs()))
             .map_or(0, |(index, _)| index)
     };
+    let (first, final_) = (nearest(begin), nearest(finish));
+    // As `Ribbon::height` decides it, over the stations the road keeps.
+    let lifted: Vec<bool> = lifts
+        .windows(2)
+        .map(|pair| {
+            pair.iter().any(|edge| {
+                edge[first..=final_]
+                    .iter()
+                    .any(|lift| lift.abs() > LIFT_TOLERANCE)
+            })
+        })
+        .collect();
     let section = |index: usize| -> Result<Section, GeometryError> {
         let frame = samples[index].frame()?;
         Ok(Section {
@@ -305,9 +325,9 @@ pub fn lay_out(
             roll: rolls[index],
             offsets: offsets.iter().map(|edge| edge[index]).collect(),
             lifts: lifts.iter().map(|edge| edge[index]).collect(),
+            lifted: lifted.clone(),
         })
     };
-    let (first, final_) = (nearest(begin), nearest(finish));
     let start_stub = (from > 0)
         .then(|| {
             Ok::<_, GeometryError>(Stub {
