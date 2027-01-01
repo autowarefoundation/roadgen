@@ -20,7 +20,7 @@ use roadgen_core::semantics::{
 };
 use roadgen_core::trace::{IrRef, Relation};
 
-use super::source::{LaneletIndex, Source, Vertex};
+use super::source::{LaneletIndex, Source, SourceLanelet, Vertex};
 use super::{push_unique, ImportError, Reader};
 
 /// How far past its ends a stop line is still taken to reach, metres: one painted
@@ -315,7 +315,9 @@ impl Reader<'_> {
     ///
     /// An element on a lanelet short of the intersection is about that lanelet, with
     /// nothing after it — unless its line is drawn where the lanelet starts, which is
-    /// the end of the one before.
+    /// the end of the one before. A lanelet tagged with a turn but with the line
+    /// across its end is a turn lane before the intersection, not in it, and is
+    /// where traffic stops.
     fn approaches(
         &self,
         holders: &[LaneletIndex],
@@ -335,17 +337,37 @@ impl Reader<'_> {
                 push_unique(&mut found[at].1, into);
             }
         };
+        let line = line.filter(|line| !line.is_empty());
+        // How far the line's middle is from where a lanelet is entered and left.
+        let away = |lanelet: &SourceLanelet, line: &[Point3]| {
+            let middle = line[0].lerp(line[line.len() - 1], 0.5);
+            let away = |(left, right): (Vertex, Vertex)| {
+                self.source.points[left]
+                    .lerp(self.source.points[right], 0.5)
+                    .horizontal_distance_to(middle)
+            };
+            (away(lanelet.entry()), away(lanelet.exit()))
+        };
+        // A lanelet tagged with a turn is still short of the intersection if the
+        // line is drawn across its end: a turn lane before the junction.
+        let short_of_the_line = |index: LaneletIndex| {
+            let lanelet = &self.source.lanelets[index];
+            !lanelet.in_intersection
+                || line.is_some_and(|line| {
+                    let (entry, exit) = away(lanelet, line);
+                    exit < entry
+                        && self
+                            .middle(index)
+                            .windows(2)
+                            .any(|pair| crosses(line[0], line[line.len() - 1], pair[0], pair[1]))
+                })
+        };
         for &holder in holders {
             let lanelet = &self.source.lanelets[holder];
-            let past_the_line = lanelet.in_intersection
+            let past_the_line = !short_of_the_line(holder)
                 || line.is_some_and(|line| {
-                    let middle = line[0].lerp(line[line.len() - 1], 0.5);
-                    let away = |(left, right): (Vertex, Vertex)| {
-                        self.source.points[left]
-                            .lerp(self.source.points[right], 0.5)
-                            .horizontal_distance_to(middle)
-                    };
-                    away(lanelet.entry()) < away(lanelet.exit())
+                    let (entry, exit) = away(lanelet, line);
+                    entry < exit
                 });
             if !past_the_line {
                 enter(holder, None);
@@ -357,7 +379,7 @@ impl Reader<'_> {
             let mut entered = false;
             while let Some(inside) = queue.pop() {
                 for &from in &graph.previous[inside] {
-                    if !self.source.lanelets[from].in_intersection {
+                    if short_of_the_line(from) {
                         enter(from, Some(inside));
                         entered = true;
                     } else if seen.insert(from) {

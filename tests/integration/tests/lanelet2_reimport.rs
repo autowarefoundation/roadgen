@@ -716,6 +716,92 @@ fn signal_stations(xml: &str) -> Vec<(f64, String, f64)> {
     found
 }
 
+/// A road (lanelet 1) that becomes a turn lane (2) thirty metres short of a
+/// signalled junction, tagged with its turn as Autoware's maps tag one though it
+/// is not in the intersection, and going on left (3) or straight ahead (4). The
+/// light hangs on the left turn; its stop line is across the turn lane's end.
+fn signalled_from_a_turn_lane() -> String {
+    let element =
+        |id: i32| format!("<member type='relation' ref='{id}' role='regulatory_element'/>");
+    let turn = |way: &str| format!("<tag k='turn_direction' v='{way}'/>");
+    let (a, b) = ((0.0, 0.0), (3.5, 0.0));
+    let (c, d) = ((-20.0, 16.5), (-20.0, 20.0));
+    let xml = drawn(&[
+        (
+            &[(0.0, -90.0), (0.0, -30.0)],
+            &[(3.5, -90.0), (3.5, -30.0)],
+            "",
+        ),
+        (&[(0.0, -30.0), a], &[(3.5, -30.0), b], &turn("left")),
+        (
+            &[a, (-6.0, 13.0), c],
+            &[b, (-4.0, 17.0), d],
+            &(turn("left") + &element(50)),
+        ),
+        (&[a, (0.0, 30.0)], &[b, (3.5, 30.0)], &turn("straight")),
+        (&[c, (-60.0, 16.5)], &[d, (-60.0, 20.0)], ""),
+        (&[(0.0, 30.0), (0.0, 60.0)], &[(3.5, 30.0), (3.5, 60.0)], ""),
+    ]);
+    let node = |id: i32, x: f64, y: f64, z: f64| {
+        let (lat, lon) =
+            ll2_projection::utmups::reverse(54, true, 500_000.0 + x, 3_900_000.0 + y).unwrap();
+        format!("<node id='{id}' lat='{lat:.11}' lon='{lon:.11}'><tag k='ele' v='{z}'/></node>")
+    };
+    let extra = node(901, 0.2, -1.0, 0.0)
+        + &node(902, 3.3, -1.0, 0.0)
+        + &node(903, -8.0, 24.0, 5.0)
+        + &node(904, -6.8, 24.0, 5.0)
+        + "<way id='801'><nd ref='901'/><nd ref='902'/><tag k='type' v='stop_line'/></way>\
+           <way id='802'><nd ref='903'/><nd ref='904'/><tag k='type' v='traffic_light'/></way>\
+           <relation id='50'><member type='way' ref='802' role='refers'/>\
+           <member type='way' ref='801' role='ref_line'/>\
+           <tag k='type' v='regulatory_element'/><tag k='subtype' v='traffic_light'/></relation>";
+    xml.replace("</osm>", &(extra + "</osm>"))
+}
+
+#[test]
+fn a_light_beyond_a_turn_lane_stops_the_turn_lane_at_its_line() {
+    // The turn lane is tagged with its turn but is a road's lane, not a movement
+    // through the junction: it is where traffic stops, not the road before it.
+    let imported = read(&signalled_from_a_turn_lane(), None);
+    let map = check_sound("signalled_from_a_turn_lane", &imported);
+    let lanes = lanes_of(&imported.trace);
+    let turn_lane = &lanes["lanelet:2"];
+    assert!(!map.is_connector_lane(turn_lane));
+    let [TrafficRule::TrafficLight {
+        lights,
+        stop_lines,
+        lanes: governed,
+    }] = &map.rules[..]
+    else {
+        panic!("{:?}", map.rules);
+    };
+    let light = map.objects.get(&lights[0]).unwrap();
+    assert_eq!(&light.lanes, std::slice::from_ref(turn_lane));
+    let line = map.objects.get(&stop_lines[0]).unwrap();
+    assert_eq!(&line.lanes, std::slice::from_ref(turn_lane));
+    // The left turn out of the turn lane, and nothing of the road before it.
+    let [through] = &governed[..] else {
+        panic!("{governed:?}");
+    };
+    assert!(map.is_connector_lane(through));
+    assert!(map.predecessors(through).contains(turn_lane));
+
+    // In the OpenDRIVE the turn lane's road, some thirty metres long, holds the
+    // light at its end; the sixty-metre road before it holds nothing.
+    let xml = roadgen_opendrive::to_xml(&map).unwrap();
+    let stations = signal_stations(&xml);
+    assert!(!stations.is_empty(), "{xml}");
+    for (length, orientation, s) in stations {
+        assert!((length - 30.0).abs() < 2.0, "{length}: {xml}");
+        let end = if orientation == "-" { 0.0 } else { length };
+        assert!(
+            (s - end).abs() < 2.0,
+            "{orientation} {s} of {length}: {xml}"
+        );
+    }
+}
+
 #[test]
 fn a_light_for_one_movement_is_a_rule_about_that_movement() {
     let imported = read(&signalled(), None);
