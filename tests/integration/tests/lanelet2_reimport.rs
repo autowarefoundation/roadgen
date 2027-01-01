@@ -262,6 +262,11 @@ type Bound<'a> = &'a [(f64, f64)];
 /// bounds as metres east and north. Points at the same place are one node, and a
 /// bound given twice is one way, as a map editor would have it.
 fn drawn(lanelets: &[(Bound, Bound, &str)]) -> String {
+    drawn_at(lanelets, |_, _| None)
+}
+
+/// [`drawn`], each node at the height `height` gives it (its `ele`), if any.
+fn drawn_at(lanelets: &[(Bound, Bound, &str)], height: impl Fn(f64, f64) -> Option<f64>) -> String {
     let mut nodes: Vec<(f64, f64)> = Vec::new();
     let mut ways: Vec<Vec<usize>> = Vec::new();
     let mut relations = String::new();
@@ -300,7 +305,11 @@ fn drawn(lanelets: &[(Bound, Bound, &str)]) -> String {
         // On the zone's central meridian, where grid north is true north.
         let (lat, lon) =
             ll2_projection::utmups::reverse(54, true, 500_000.0 + x, 3_900_000.0 + y).unwrap();
-        xml += &format!("<node id='{}' lat='{lat:.11}' lon='{lon:.11}'/>", index + 1);
+        let ele = height(*x, *y).map_or(String::new(), |z| format!("<tag k='ele' v='{z:.4}'/>"));
+        xml += &format!(
+            "<node id='{}' lat='{lat:.11}' lon='{lon:.11}'>{ele}</node>",
+            index + 1
+        );
     }
     for (index, way) in ways.iter().enumerate() {
         let refs: String = way
@@ -310,6 +319,169 @@ fn drawn(lanelets: &[(Bound, Bound, &str)]) -> String {
         xml += &format!("<way id='{}'>{refs}</way>", 1000 + index);
     }
     xml + &relations + "</osm>"
+}
+
+/// The highest a lane's edge may stand from where its lanelet's bound was, metres.
+const HEIGHT_TOLERANCE: f64 = 0.03;
+
+#[test]
+fn a_bank_that_steepens_across_the_road_keeps_every_lane_at_its_height() {
+    // Three lanes northbound, banked 0° at the west edge and about 32° at the
+    // east: no plane through the road's outer edges holds the two inside ones.
+    let height = |x: f64| 0.03 * x * x;
+    let bound = |x: f64| -> Vec<(f64, f64)> { (0..=12).map(|k| (x, 5.0 * k as f64)).collect() };
+    let edges = [0.0, 3.5, 7.0, 10.5].map(bound);
+    let xml = drawn_at(
+        &[
+            (&edges[0], &edges[1], ""),
+            (&edges[1], &edges[2], ""),
+            (&edges[2], &edges[3], ""),
+        ],
+        |x, _| Some(height(x)),
+    );
+    let map = check_sound("banked across", &read(&xml, None));
+    let from_opendrive = roadgen_opendrive::from_xml(&roadgen_opendrive::to_xml(&map).unwrap())
+        .unwrap()
+        .map
+        .validate()
+        .unwrap();
+    for (name, map) in [("read", &map), ("from its OpenDRIVE", &from_opendrive)] {
+        let config = SamplingConfig::default();
+        let points: Vec<Point3> = map
+            .lanes
+            .iter()
+            .flat_map(|lane| {
+                let travel = lane.travel_geometry(config).unwrap();
+                [travel.left, travel.right]
+                    .into_iter()
+                    .flat_map(|line| line.to_polyline(config).unwrap().points().to_vec())
+            })
+            .collect();
+        // The west edge is where x and the height are both zero.
+        let west = points.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+        let floor = points
+            .iter()
+            .filter(|p| (p.x - west).abs() < 1e-3)
+            .map(|p| p.z)
+            .fold(f64::INFINITY, f64::min);
+        for point in points {
+            let off = point.z - floor - height(point.x - west);
+            assert!(
+                off.abs() < HEIGHT_TOLERANCE,
+                "{name}: {off:+.3} m off at x {:.2}",
+                point.x - west
+            );
+        }
+    }
+}
+
+/// Every point of every lane of `map`, as it is drawn, is at `height` of its `x`
+/// (about the map's west edge, where the height is `height(0)`), and
+/// `from_opendrive` is too.
+fn every_lane_at(name: &str, map: &ValidatedMap, height: impl Fn(f64) -> f64) {
+    let from_opendrive = roadgen_opendrive::from_xml(&roadgen_opendrive::to_xml(map).unwrap())
+        .unwrap()
+        .map
+        .validate()
+        .unwrap();
+    for (name, map) in [
+        (name.to_owned(), map),
+        (format!("{name} from its OpenDRIVE"), &from_opendrive),
+    ] {
+        let config = SamplingConfig::default();
+        let points: Vec<Point3> = map
+            .lanes
+            .iter()
+            .flat_map(|lane| {
+                let travel = lane.travel_geometry(config).unwrap();
+                [travel.left, travel.right]
+                    .into_iter()
+                    .flat_map(|line| line.to_polyline(config).unwrap().points().to_vec())
+            })
+            .collect();
+        let west = points.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+        let floor = points
+            .iter()
+            .filter(|p| (p.x - west).abs() < 1e-3)
+            .map(|p| p.z - height(0.0))
+            .fold(f64::INFINITY, f64::min);
+        for point in points {
+            let off = point.z - floor - height(point.x - west);
+            assert!(
+                off.abs() < HEIGHT_TOLERANCE,
+                "{name}: {off:+.3} m off at x {:.2}, y {:.2}",
+                point.x - west,
+                point.y
+            );
+        }
+    }
+}
+
+#[test]
+fn a_road_over_a_crest_keeps_its_lanes_on_its_plane() {
+    // Three lanes, not banked, over a crest of some 300 m: the reference line
+    // runs a little off the vertices, and no lane is lifted for it.
+    let bound = |x: f64| -> Vec<(f64, f64)> { (0..=12).map(|k| (x, 5.0 * k as f64)).collect() };
+    let edges = [0.0, 3.5, 7.0, 10.5].map(bound);
+    let xml = drawn_at(
+        &[
+            (&edges[0], &edges[1], ""),
+            (&edges[1], &edges[2], ""),
+            (&edges[2], &edges[3], ""),
+        ],
+        |_, y| Some(-(y - 30.0).powi(2) / 600.0),
+    );
+    let map = check_sound("over a crest", &read(&xml, None));
+    for lane in map.lanes.iter() {
+        assert!(lane.height.is_flat(), "{} is lifted", lane.id);
+    }
+}
+
+#[test]
+#[ignore = "a junction whose cut climbs: each strip lifts the shared vertex along its own \
+            plane's normal, which leans back with the climb, so they miss by the lift times the grade"]
+fn a_lane_lifted_off_its_road_s_plane_goes_on_into_its_junction_without_a_step() {
+    // The bank that steepens across the road, its steepest lane going on
+    // straight ahead or off to the right through a junction, every node at
+    // the bank's height: the connectors cut off the road's end are lifted as
+    // their lane is.
+    let height = |x: f64| 0.03 * x * x;
+    let bound = |x: f64| -> Vec<(f64, f64)> { (0..=12).map(|k| (x, 5.0 * k as f64)).collect() };
+    let edges = [0.0, 3.5, 7.0, 10.5].map(bound);
+    let (a, b) = ((7.0, 60.0), (10.5, 60.0));
+    let turn = |way: &str| format!("<tag k='turn_direction' v='{way}'/>");
+    let xml = drawn_at(
+        &[
+            (&edges[0], &edges[1], ""),
+            (&edges[1], &edges[2], ""),
+            (&edges[2], &edges[3], ""),
+            (&[a, (7.0, 80.0)], &[b, (10.5, 80.0)], &turn("straight")),
+            (&[a, (9.0, 80.0)], &[b, (12.5, 80.0)], &turn("right")),
+            (
+                &[(7.0, 80.0), (7.0, 100.0)],
+                &[(10.5, 80.0), (10.5, 100.0)],
+                "",
+            ),
+            (
+                &[(9.0, 80.0), (9.0, 100.0)],
+                &[(12.5, 80.0), (12.5, 100.0)],
+                "",
+            ),
+        ],
+        |x, _| Some(height(x)),
+    );
+    let imported = read(&xml, None);
+    let map = check_sound("into a junction", &imported);
+    let lanes = lanes_of(&imported.trace);
+    let movements = movements(&map, &lanes);
+    for (from, to) in [(3, 4), (3, 5)] {
+        let movement = (format!("lanelet:{from}"), format!("lanelet:{to}"));
+        assert!(
+            movements.contains(&movement),
+            "{movement:?} dropped: {movements:?}"
+        );
+    }
+    every_lane_at("into a junction", &map, height);
 }
 
 #[test]
