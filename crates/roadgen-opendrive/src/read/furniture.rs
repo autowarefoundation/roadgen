@@ -50,6 +50,7 @@ use super::Reader;
 use crate::bulbs::{self, BULB_CODE};
 use crate::controllers::junction_mouth;
 use crate::error::ImportError;
+use crate::standing;
 use crate::{lane_number, STOP_LINE_SUBTYPE, TRAFFIC_LIGHT_TYPE};
 
 /// Storeys per metre of wall, for a building whose document says how tall it is
@@ -753,20 +754,23 @@ impl Reader<'_> {
         }
         let width = signal.width.map(|width| width.get::<meter>());
         // A signal that says how wide its bar is and where on the map it stands is
-        // one its road's own coordinates could not reach.
-        if let (Some(width), Some(Position::Inertial(at)), false) = (
-            width.filter(|width| *width > 0.0),
-            &signal.choice,
-            lanes.is_empty(),
-        ) {
-            let (sin, cos) = at.hdg.get::<radian>().sin_cos();
-            let end = |across: f64| {
+        // one its road's own coordinates could not reach, or do not say all of.
+        let stands = match &signal.choice {
+            Some(Position::Inertial(at)) => Some((
                 Point3::new(
-                    at.x.get::<meter>() + sin * across,
-                    at.y.get::<meter>() - cos * across,
+                    at.x.get::<meter>(),
+                    at.y.get::<meter>(),
                     at.z.get::<meter>(),
-                )
-            };
+                ),
+                at.hdg.get::<radian>(),
+            )),
+            _ => standing::from_user_data(&signal.additional_data.user_data),
+        };
+        if let (Some(width), Some((at, heading)), false) =
+            (width.filter(|width| *width > 0.0), stands, lanes.is_empty())
+        {
+            let (sin, cos) = heading.sin_cos();
+            let end = |across: f64| Point3::new(at.x + sin * across, at.y - cos * across, at.z);
             // From the driver's left to the right, the driver looking the other way
             // from the signal.
             let geometry =

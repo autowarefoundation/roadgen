@@ -12,6 +12,7 @@ use crate::arena::Arena;
 use crate::asset::{Asset, Evidence, MarkingStyle, Note};
 use crate::buildings::{Building, BuildingPart, Frontage, Solid};
 use crate::error::{BuildError, GeometryError};
+use crate::geometry::plan::{segments_cross, PlanPoint};
 use crate::geometry::{
     Arc3, Bezier3, Curve3, LaneHeight, Point3, Poly3Piece, Poly3Profile, Polyline3, SamplingConfig,
     Taper, UnitVector3, Vector3, VerticalProfile, WidthProfile,
@@ -2303,20 +2304,32 @@ impl Generator {
     /// pedestrian walks round rather than the road they cross. An arm with no
     /// sidewalk on that side gets no pavement there, and a junction of one arm
     /// has no corners.
+    ///
+    /// The order is that of where the arms end, seen from the middle of them, and not
+    /// of the ways they head: the two halves of a divided road head the same way.
+    /// Where the arms are not round a middle at all, what would be laid over a
+    /// movement through the junction is left out.
     fn pave_corners(&mut self) -> Result<(), BuildError> {
-        // Every road end that arrives at each junction, with the heading it points
-        // away from it.
-        let mut arms_of: HashMap<JunctionId, Vec<(RoadId, RoadEnd, f64)>> = HashMap::new();
+        // Every road end that arrives at each junction, with the middle of the road
+        // there.
+        let mut arms_of: HashMap<JunctionId, Vec<(RoadId, RoadEnd, PlanPoint)>> = HashMap::new();
         for draft in &self.builder.roads {
             for end in [RoadEnd::Start, RoadEnd::End] {
                 let Some(RoadLinkTarget::Junction(junction)) = draft.link.at(end) else {
                     continue;
                 };
-                let outward = -into_joint(&draft.spec.reference_line, end)?;
+                let section = self.builder.section_at_end(&draft.id, end)?;
+                let (mut middle, mut count) = ([0.0, 0.0], 0.0);
+                for index in self.builder.lanes_of_section(&draft.id, section)? {
+                    let lane = self.lane(&LaneRef::new(draft.id.clone(), index))?;
+                    let at = lane.endpoint(end.as_lane_end());
+                    middle = [middle[0] + at.x, middle[1] + at.y];
+                    count += 1.0;
+                }
                 arms_of.entry(junction.clone()).or_default().push((
                     draft.id.clone(),
                     end,
-                    outward.y.atan2(outward.x),
+                    middle.map(|sum| sum / count),
                 ));
             }
         }
@@ -2334,7 +2347,27 @@ impl Generator {
             if arms.len() < 2 {
                 continue;
             }
-            arms.sort_by(|a, b| a.2.total_cmp(&b.2));
+            let count = arms.len() as f64;
+            let centre = [0, 1].map(|axis| arms.iter().map(|arm| arm.2[axis]).sum::<f64>() / count);
+            let round = |arm: &(RoadId, RoadEnd, PlanPoint)| {
+                (arm.2[1] - centre[1]).atan2(arm.2[0] - centre[0])
+            };
+            arms.sort_by(|a, b| round(a).total_cmp(&round(b)));
+            let mut movements = Vec::new();
+            for operation in &self.builder.operations {
+                let ConnectOp::ViaJunction {
+                    junction: of,
+                    from,
+                    to,
+                } = operation
+                else {
+                    continue;
+                };
+                if *of == junction.id {
+                    let (from, to) = (self.lane(from)?.exit_point(), self.lane(to)?.entry_point());
+                    movements.push([[from.x, from.y], [to.x, to.y]]);
+                }
+            }
             for index in 0..arms.len() {
                 let (a_road, a_end, _) = &arms[index];
                 let (b_road, b_end, _) = &arms[(index + 1) % arms.len()];
@@ -2356,6 +2389,14 @@ impl Generator {
                 ) else {
                     continue;
                 };
+                let foot = |lane: &LaneRef, end: RoadEnd| -> Result<PlanPoint, BuildError> {
+                    let at = self.lane(lane)?.endpoint(end.as_lane_end());
+                    Ok([at.x, at.y])
+                };
+                let (here, there) = (foot(&from, *a_end)?, foot(&to, *b_end)?);
+                if (movements.iter()).any(|[p, q]| segments_cross(here, there, *p, *q)) {
+                    continue;
+                }
                 walkways.push(ConnectOp::Walkway {
                     junction: junction.id.clone(),
                     from: (from, *a_end),
@@ -2813,12 +2854,7 @@ impl Generator {
             let over = line.points().windows(2).find(|pair| {
                 let near = pair[0].lerp(pair[1], 0.5).z - a.lerp(b, 0.5).z;
                 near.abs() < CROSSING_HEIGHT
-                    && crate::geometry::plan::segments_cross(
-                        plan(pair[0]),
-                        plan(pair[1]),
-                        plan(a),
-                        plan(b),
-                    )
+                    && segments_cross(plan(pair[0]), plan(pair[1]), plan(a), plan(b))
             });
             if let Some([from, to]) = over {
                 let (going, across) = (*to - *from, b - a);
@@ -3643,6 +3679,61 @@ mod tests {
             8,
             "two carriageways × four movements"
         );
+    }
+
+    #[test]
+    fn the_halves_of_a_divided_road_get_no_pavement_across_the_junction() {
+        // Each half is a road of its own, with a pavement on its outside, and both halves
+        // of an arm head the same way, or as good as: by their headings alone either may
+        // come first. A street joins from the south.
+        for lean in [-0.5, 0.0, 0.5] {
+            let mut builder = MapBuilder::default();
+            let junction = builder.add_junction(Some("x"));
+            let pavement = |way| LaneSpec::new(width(2.0), way).with_type(LaneType::Sidewalk);
+            let half = || {
+                vec![
+                    LaneSpec::new(width(3.5), Direction::Forward),
+                    pavement(Direction::Forward),
+                ]
+            };
+            let mut arm = |from: (f64, f64), to: (f64, f64), lanes| {
+                let [from, to] = [from, to].map(|(x, y)| Point3::new(x, y, 0.0));
+                let spec = RoadSpec::line(from, to, lanes).unwrap();
+                builder.add_road(spec).unwrap()
+            };
+            let east_in = arm((-60.0, -6.0 + lean), (-15.0, -6.0), half());
+            let east_out = arm((15.0, -6.0), (60.0, -6.0 - lean), half());
+            let west_in = arm((60.0, 6.0 + lean), (15.0, 6.0), half());
+            let west_out = arm((-15.0, 6.0), (-60.0, 6.0 - lean), half());
+            let street = vec![
+                LaneSpec::new(width(3.5), Direction::Backward),
+                pavement(Direction::Backward),
+                LaneSpec::new(width(3.5), Direction::Forward),
+                pavement(Direction::Forward),
+            ];
+            let south = arm((0.0, -60.0), (0.0, -22.0), street);
+            for (from, to) in [
+                (&east_in, &east_out),
+                (&west_in, &west_out),
+                (&south, &east_out),
+                (&south, &west_out),
+            ] {
+                builder.connect_via(&junction, from, to).unwrap();
+            }
+            let map = builder.finish().unwrap().validate().unwrap();
+            let mut found = 0;
+            for lane in map.lanes.iter() {
+                let through = map.road(&lane.road).unwrap().is_connector();
+                if !through || lane.lane_type != LaneType::Sidewalk {
+                    continue;
+                }
+                found += 1;
+                let (from, to) = (lane.centerline.start_point(), lane.centerline.end_point());
+                // Of the one side of the big road, and not between its halves.
+                assert!(from.y * to.y > 0.0, "{} from {from:?} to {to:?}", lane.id);
+            }
+            assert_eq!(found, 3, "two corners and the side with no street");
+        }
     }
 
     #[test]

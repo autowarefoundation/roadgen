@@ -931,9 +931,11 @@ def _objects(road_map, trace, osm, read, read_trace, tolerance, problems):
     numpy = _numpy()
     theirs = {}
     for held in read.objects():
+        # Not by what has a role in it: a controller is of every light it switches.
         for ref in read_trace.from_ir(held["id"], "opendrive"):
-            for source in trace.to_ir("opendrive", ref["ref"]):
-                theirs.setdefault(source["ir"], held["lines"])
+            for source in trace.to_ir("opendrive", ref["ref"]) if ref["role"] is None else ():
+                if source["role"] is None:
+                    theirs.setdefault(source["ir"], held["lines"])
     off, kinds = {"lanelet2": [], "opendrive": []}, {}
     for held in road_map.objects():
         name, kind = held["id"], held["kind"]

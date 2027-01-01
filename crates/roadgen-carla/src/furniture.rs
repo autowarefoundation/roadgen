@@ -61,17 +61,25 @@
 //! middle of the farthest lane the light governs, at the height the IR gave the bar;
 //! a head hangs under it over the middle of every governed lane.
 //!
+//! A light whose bar is over none of the lanes it governs is where it was seen: across
+//! the junction, usually. It is that one head, looking the way the bar says, and its
+//! pole stands off the carriageways where that is nearest to it, on a pavement if there
+//! is one about, with an arm straight to the head.
+//!
 //! A sign's post stands `FurnitureConfig::sign_setback_along` before the line it
 //! applies to, and moves further back if another post is already within
 //! `FurnitureConfig::clearance` of it — which is also what keeps a stop sign's post
 //! out of the fifty centimetres CARLA searches around a light on the same corner.
 
+use std::cell::OnceCell;
+use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
+use roadgen_core::geometry::plan::ring_contains;
 use roadgen_core::geometry::{Point3, Vector3};
-use roadgen_core::id::{AssetId, LaneId, ObjectId, RoadId};
+use roadgen_core::id::{AssetId, JunctionId, LaneId, ObjectId, RoadId};
 use roadgen_core::map::{Map, Road};
-use roadgen_core::semantics::{LightColor, MapObject, MapObjectKind, ObjectGeometry};
+use roadgen_core::semantics::{LaneType, LightColor, MapObject, MapObjectKind, ObjectGeometry};
 use roadgen_core::topology::{Direction, LateralSide};
 use roadgen_opendrive::road_coordinates;
 use roadgen_opendrive::{SignalCatalogue, SignalPlacement};
@@ -312,6 +320,7 @@ pub fn build(map: &Map, map_name: &str) -> Furniture {
     let (surfaces, config) = (&map.scene.surface, &FurnitureConfig::default());
     let mut ordinals = Ordinals::default();
     let mut posts: Vec<Point3> = Vec::new();
+    let ground = OnceCell::new();
     // Lights first, so that a sign on the same corner is the one that moves.
     for object in map.objects.iter() {
         if !object.kind.is_traffic_light() {
@@ -325,6 +334,7 @@ pub fn build(map: &Map, map_name: &str) -> Furniture {
             config,
             &mut ordinals,
             &posts,
+            &ground,
         ) {
             posts.push(placed.position);
             furniture.lights.push(placed);
@@ -463,6 +473,241 @@ fn stand(
     found
 }
 
+/// The middle of a light's bar and the way it looks, if it is over none of the lanes it
+/// governs: it is not at their stop but where somebody saw it.
+fn seen_apart(map: &Map, object: &MapObject, site: &Site) -> Option<(Point3, f64)> {
+    let ObjectGeometry::Line(bar) = &object.geometry else {
+        return None;
+    };
+    let (from, to) = (bar.start_point(), bar.end_point());
+    let middle = from.lerp(to, 0.5);
+    let frame = (site.road)
+        .frame_at(site.station, map.metadata.sampling)
+        .ok()?;
+    let [ahead, ..] = frame.to_local(middle);
+    let over = site.lanes.iter().any(|lane| {
+        Strip::of(map, lane).is_some_and(|strip| strip.nearest(middle).0 < strip.slack)
+    });
+    if over && ahead.abs() < 1.0 {
+        return None;
+    }
+    // Square to its bar, and towards where the traffic stops.
+    let traffic = frame.origin - middle;
+    let mut look = Vector3::new(-(to.y - from.y), to.x - from.x, 0.0);
+    if look.x.hypot(look.y) < 1e-6 {
+        return None;
+    }
+    if look.dot(traffic) < 0.0 {
+        look = -look;
+    }
+    Some((middle, look.y.atan2(look.x)))
+}
+
+/// One lane as a line with a width, in plan.
+struct Strip {
+    /// Each vertex of the middle, and half the width there.
+    line: Vec<(Point3, f64)>,
+    low: [f64; 2],
+    high: [f64; 2],
+    /// How far over its edge still counts as over the lane.
+    slack: f64,
+    lift: f64,
+}
+
+impl Strip {
+    fn of(map: &Map, lane: &roadgen_core::map::Lane) -> Option<Strip> {
+        let points = lane.centerline.to_polyline(map.metadata.sampling).ok()?;
+        let points = points.points();
+        let (first, last) = lane.station_range;
+        let count = (points.len() - 1).max(1) as f64;
+        let line: Vec<(Point3, f64)> = (points.iter().enumerate())
+            .map(|(index, at)| {
+                let station = first + (last - first) * index as f64 / count;
+                (*at, lane.width_at(station) / 2.0)
+            })
+            .collect();
+        let (mut low, mut high) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for (at, half) in &line {
+            for (axis, value) in [at.x, at.y].into_iter().enumerate() {
+                low[axis] = low[axis].min(value - half);
+                high[axis] = high[axis].max(value + half);
+            }
+        }
+        let paved = lane.lane_type == LaneType::Sidewalk && lane.height.is_flat();
+        Some(Strip {
+            line,
+            low,
+            high,
+            slack: 0.5,
+            lift: if paved {
+                map.scene.surface.kerb_height
+            } else {
+                0.0
+            },
+        })
+    }
+
+    fn is_within(&self, point: Point3, reach: f64) -> bool {
+        (point.x > self.low[0] - reach && point.x < self.high[0] + reach)
+            && (point.y > self.low[1] - reach && point.y < self.high[1] + reach)
+    }
+
+    /// How far outside the lane a point is in plan, less than nothing within it, and how
+    /// high the lane is there.
+    fn nearest(&self, point: Point3) -> (f64, f64) {
+        let mut best = (f64::INFINITY, 0.0);
+        for pair in self.line.windows(2) {
+            let ((a, wide), (b, narrow)) = (pair[0], pair[1]);
+            let (x, y) = (b.x - a.x, b.y - a.y);
+            let length = x * x + y * y;
+            let share = if length > 0.0 {
+                (((point.x - a.x) * x + (point.y - a.y) * y) / length).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let at = a.lerp(b, share);
+            let out = horizontal_distance(at, point) - (wide + (narrow - wide) * share);
+            if out < best.0 {
+                best = (out, at.z + self.lift);
+            }
+        }
+        best
+    }
+}
+
+/// What a pole may and may not stand on.
+struct Ground {
+    /// Whatever vehicles are on.
+    driven: Vec<Strip>,
+    pavements: Vec<Strip>,
+    /// The mouths of each junction's arms, as the outline they make: inside it is the
+    /// junction, whether or not a movement goes over the very place.
+    junctions: Vec<Vec<[f64; 2]>>,
+}
+
+impl Ground {
+    fn of(map: &Map) -> Ground {
+        let (mut driven, mut pavements) = (Vec::new(), Vec::new());
+        let mut mouths: BTreeMap<&JunctionId, Vec<[f64; 2]>> = BTreeMap::new();
+        for lane in map.lanes.iter() {
+            let to = match lane.lane_type {
+                LaneType::None => continue,
+                LaneType::Sidewalk => &mut pavements,
+                _ => {
+                    let junction = map.road(&lane.road).and_then(|it| it.junction.as_ref());
+                    if let Some(junction) = junction {
+                        let ends = [&lane.left_boundary, &lane.right_boundary]
+                            .map(|edge| [edge.start_point(), edge.end_point()]);
+                        let of = mouths.entry(junction).or_default();
+                        of.extend(ends.iter().flatten().map(|at| [at.x, at.y]));
+                    }
+                    &mut driven
+                }
+            };
+            to.extend(Strip::of(map, lane));
+        }
+        Ground {
+            driven,
+            pavements,
+            junctions: mouths.into_values().map(hull).collect(),
+        }
+    }
+
+    /// Where a pole stands for a head over `middle`: as near as may be, and a few metres
+    /// further for a pavement to stand on.
+    fn stand(
+        &self,
+        middle: Point3,
+        heading: f64,
+        config: &FurnitureConfig,
+        posts: &[Point3],
+    ) -> Option<Stand> {
+        const FARTHEST: f64 = 30.0;
+        const OFF_PAVEMENT: f64 = 3.0;
+        const IN_JUNCTION: f64 = 12.0;
+        let near = |strips: &'_ [Strip]| -> Vec<usize> {
+            (0..strips.len())
+                .filter(|&index| strips[index].is_within(middle, FARTHEST + 5.0))
+                .collect()
+        };
+        let (driven, pavements) = (near(&self.driven), near(&self.pavements));
+        // Not one over or under the road.
+        let level = |height: f64| (1.0..12.0).contains(&(middle.z - height));
+        let mut best: Option<(f64, Point3)> = None;
+        for ring in 0..=(FARTHEST / 0.5) as usize {
+            let away = ring as f64 * 0.5;
+            if best.as_ref().is_some_and(|(cost, _)| away >= *cost) {
+                break;
+            }
+            for turn in 0..if ring == 0 { 1 } else { 48 } {
+                let (sin, cos) = (heading + TAU * turn as f64 / 48.0).sin_cos();
+                let at = Point3::new(middle.x + away * cos, middle.y + away * sin, 0.0);
+                let (mut blocked, mut beside) = (false, (f64::INFINITY, 0.0));
+                for &index in &driven {
+                    let (out, height) = self.driven[index].nearest(at);
+                    if level(height) {
+                        blocked |= out < config.kerb_setback;
+                        if out < beside.0 {
+                            beside = (out, height);
+                        }
+                    }
+                }
+                let crowded =
+                    (posts.iter()).any(|post| horizontal_distance(*post, at) < config.clearance);
+                if blocked || crowded || beside.0.is_infinite() {
+                    continue;
+                }
+                let paved = (pavements.iter())
+                    .map(|&index| self.pavements[index].nearest(at))
+                    .find(|(out, height)| *out < -config.pole_radius && level(*height));
+                let mut cost = away;
+                if paved.is_none() {
+                    cost += OFF_PAVEMENT;
+                    if self
+                        .junctions
+                        .iter()
+                        .any(|outline| ring_contains(outline, [at.x, at.y]))
+                    {
+                        cost += IN_JUNCTION;
+                    }
+                }
+                if best.as_ref().is_none_or(|(least, _)| cost < *least) {
+                    let height = paved.map_or(beside.1, |(_, height)| height);
+                    best = Some((cost, Point3::new(at.x, at.y, height)));
+                }
+            }
+        }
+        best.map(|(_, foot)| Stand {
+            foot,
+            heading: wrap(heading),
+            rise: 0.0,
+        })
+    }
+}
+
+/// The outline of some points, anticlockwise.
+fn hull(mut points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    points.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    let half = |points: &mut dyn Iterator<Item = [f64; 2]>| {
+        let mut out: Vec<[f64; 2]> = Vec::new();
+        for at in points {
+            while out.len() > 1 && !is_left(out[out.len() - 2], out[out.len() - 1], at) {
+                out.pop();
+            }
+            out.push(at);
+        }
+        out.pop();
+        out
+    };
+    let mut out = half(&mut points.iter().copied());
+    out.extend(half(&mut points.iter().rev().copied()));
+    out
+}
+
+fn is_left(a: [f64; 2], b: [f64; 2], at: [f64; 2]) -> bool {
+    (b[0] - a[0]) * (at[1] - a[1]) - (b[1] - a[1]) * (at[0] - a[0]) > 0.0
+}
+
 /// Where a post stands on a structure, beside a road with no pavement: on top
 /// of a bridge's parapet, or on a tunnel's walkway — not out on a verge that is
 /// not there. How far out from the road's outer edge, and how high.
@@ -509,9 +754,18 @@ fn light(
     config: &FurnitureConfig,
     ordinals: &mut Ordinals,
     posts: &[Point3],
+    ground: &OnceCell<Ground>,
 ) -> Option<Placed> {
     let site = site(map, object)?;
-    let stand = stand(map, &site, surfaces, config, site.station, posts)?;
+    let seen = seen_apart(map, object, &site).and_then(|(middle, heading)| {
+        let ground = ground.get_or_init(|| Ground::of(map));
+        ground.stand(middle, heading, config, posts)
+    });
+    let apart = seen.is_some();
+    let stand = match seen {
+        Some(stand) => stand,
+        None => stand(map, &site, surfaces, config, site.station, posts)?,
+    };
     let local = Local::new(stand.foot, stand.heading);
 
     // The IR's bar is the bottom edge of the light's housing and its bulbs are
@@ -613,7 +867,9 @@ fn light(
         .road
         .frame_at(site.station, map.metadata.sampling)
         .ok()?;
-    for lane in &site.lanes {
+    // One that was seen where it is has the one head.
+    let over = if apart { &[][..] } else { &site.lanes[..] };
+    for lane in over {
         let Some(centre) = bar_layout.lane_centre(site.station, &lane.id) else {
             continue;
         };
@@ -629,6 +885,9 @@ fn light(
             *nearest = across;
         }
     }
+    if apart {
+        heads.extend(across);
+    }
     if heads.is_empty() {
         return None;
     }
@@ -640,7 +899,11 @@ fn light(
         .max_by(|a, b| a.abs().total_cmp(&b.abs()))
         .unwrap_or(1.0);
     let side = if farthest < 0.0 { -1.0 } else { 1.0 };
-    let arm_length = farthest.abs() + config.arm_overhang;
+    let arm_length = if apart {
+        along.hypot(farthest)
+    } else {
+        farthest.abs() + config.arm_overhang
+    };
 
     let ordinal = ordinals.take(Role::TrafficLight);
     let mut mesh = Mesh::new(
@@ -679,20 +942,22 @@ fn light(
     // A pole that stood back first reaches along the road to abeam of the
     // heads; from there the arm runs straight across, over every one of them.
     mesh.part("arm");
-    if along.abs() > 1e-3 {
+    let corner = if apart { 0.0 } else { along };
+    if corner.abs() > 1e-3 {
         cylinder(
             &mut mesh,
             [0.0, 0.0, arm_height],
-            [along, 0.0, arm_height],
+            [corner, 0.0, arm_height],
             config.arm_radius,
             8,
             steel,
         );
     }
+    let tip = if apart { farthest } else { side * arm_length };
     cylinder(
         &mut mesh,
-        [along, 0.0, arm_height],
-        [along, side * arm_length, arm_height],
+        [corner, 0.0, arm_height],
+        [along, tip, arm_height],
         config.arm_radius,
         8,
         steel,

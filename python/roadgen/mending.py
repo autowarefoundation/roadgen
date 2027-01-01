@@ -15,8 +15,12 @@ moments, and from a fair share of the places it would have been in view from. Th
 - what the vehicle should have seen and did not is told, and is left: that something was in
   the way is as likely as that it is gone.
 
-It changes the map, and says nothing of whether that was right: do it in a transaction, and
-evaluate it against observations of another drive.
+It changes the map, and says nothing of whether that was right. `improve` does: it mends a
+project one kind of thing at a time by what some drives saw, evaluates it against what others
+did, and keeps what brought it nearer to that:
+
+    for step in improve(project, seen, held_out):
+        print(step["kind"], "kept" if step["kept"] else step["why"], step["before"], step["after"])
 
 Needs numpy.
 """
@@ -28,7 +32,7 @@ from functools import partial
 from .evaluate import _along, _numpy
 from .frames import Transform
 
-__all__ = ["mend"]
+__all__ = ["improve", "mend"]
 
 #: How big a light's housing is that nobody measured, across and up, in metres: three lamps
 #: side by side, as they are in Japan.
@@ -85,6 +89,91 @@ def mend(
         mending.crosswalks(held["crosswalk"])
     mending.not_seen([kind for kind in kinds if held[kind]])
     return {"changes": mending.changes, "shift": mending.shift()}
+
+
+def improve(project, seen, held_out, kinds=("stop_line", "light", "crosswalk"), reach=5.0, **how):
+    """Mends a project by `seen`, and keeps of it what `held_out` bears out: the observations
+    of other drives, for a log that is held against itself is always right.
+
+    Each kind is an edit by itself, with a checkpoint before it, and is taken back unless it
+    has the held out observations nearer to the map than they were, with nothing else that can
+    be said of the map by itself any worse. How near is `before` and `after`: the root of the
+    mean square of how far each observation of the kind is from what the map has, in metres,
+    `reach` for one that it has nothing for. `how` is what else `mend` takes.
+
+    Returns a dictionary for each kind that was seen: `kind`, `kept`, `why` not, `before`,
+    `after`, `changes` and `shift`; and `worse`, by the name of what is, the problems that
+    there were not before. What is kept is committed."""
+    if seen is held_out:
+        raise ValueError("the observations that judge an edit are not those it was made by")
+    out = []
+    for kind in kinds:
+        if not seen.of(kind):
+            continue
+        settings = {"reach": reach}
+        first = project.evaluate("before", observations=held_out, settings=settings)
+        checkpoint = project.checkpoint("before %s" % _KINDS[kind])
+        with project.transaction():
+            report = mend(project.map, seen, kinds=(kind,), reach=reach, **how)
+        project.update()
+        step = {"kind": _KINDS[kind], "kept": False, "why": None, "worse": {}, **report}
+        step["before"] = step["after"] = _off(first, held_out, kind, reach)
+        out.append(step)
+        if not any(it["action"] in ("added", "moved") for it in report["changes"]):
+            step["why"] = "there was nothing to do"
+            continue
+        found = project.evaluate("after", observations=held_out, settings=settings)
+        step["after"] = _off(found, held_out, kind, reach)
+        step["worse"] = _worse(found, first)
+        if report["shift"] is not None:
+            step["why"] = "everything is off the same way, and the poses may be what is wrong"
+        elif step["before"] is None:
+            step["why"] = "the drives that are held out saw none"
+        elif step["worse"]:
+            step["why"] = "it made worse: " + ", ".join(step["worse"])
+        elif step["after"] > 0.99 * step["before"]:
+            step["why"] = "what was held out is no nearer to the map for it"
+        if step["why"] is None:
+            step["kept"] = True
+            project.commit("mended %s" % _KINDS[kind])
+        else:
+            project.restore(checkpoint)
+            project.update()
+    return out
+
+
+#: What an evaluation says of a map whatever was seen.
+_ITSELF = ("hd_map_problems", "map_issues", "cracks", "ground_gap")
+
+
+def _worse(found, first):
+    """What of the map by itself is worse than it was, and the problems that are new."""
+    of = lambda evaluation: {  # noqa: E731
+        held["metric"]: held.get("problems", ())
+        for held in evaluation["findings"]
+        if not held["of"]
+    }
+    before, after = of(first), of(found)
+    return {
+        metric: [str(it) for it in after.get(metric, ()) if it not in before[metric]]
+        for metric, held in found.compare(first).items()
+        if metric in _ITSELF and held["verdict"] in ("worse", "gone")
+    }
+
+
+def _off(evaluation, seen, kind, reach):
+    """How far observations of a kind are from the map, those with nothing there as well."""
+    its = {held.id for held in seen.of(kind, origins=("measured", "estimated"))}
+    if not its:
+        return None
+    square, matched = 0.0, 0
+    for held in evaluation["findings"]:
+        mine = its.intersection(held["observations"])
+        # A thing's own finding is of the observations of it alone.
+        if held["of"] and held["metric"] in ("object_position", "stop_line", "crosswalk") and mine:
+            square += len(mine) * min(held["value"], reach) ** 2
+            matched += len(mine)
+    return math.sqrt((square + (len(its) - matched) * reach**2) / len(its))
 
 
 class _Thing:

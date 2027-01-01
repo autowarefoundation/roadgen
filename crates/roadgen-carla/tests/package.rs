@@ -606,6 +606,63 @@ fn a_light_stands_on_the_pavement_with_an_arm_that_reaches_its_lane() {
 }
 
 #[test]
+fn a_light_seen_across_the_junction_has_its_pole_there_and_one_head() {
+    // Two lanes come up from the south and stop at y = -15; their light was seen on the far
+    // side of a street that crosses, over the road they go on into.
+    let mut builder = MapBuilder::default();
+    let width = |w| PositiveWidth::new(w).unwrap();
+    let junction = builder.add_junction(Some("x"));
+    let mut arm = |from: (f64, f64), to: (f64, f64)| {
+        let lanes = vec![
+            LaneSpec::new(width(3.5), Direction::Forward),
+            LaneSpec::new(width(3.5), Direction::Forward),
+            LaneSpec::new(width(3.0), Direction::Forward).with_type(LaneType::Sidewalk),
+        ];
+        let [from, to] = [from, to].map(|(x, y)| Point3::new(x, y, 0.0));
+        builder
+            .add_road(RoadSpec::line(from, to, lanes).unwrap())
+            .unwrap()
+    };
+    let south = arm((0.0, -60.0), (0.0, -15.0));
+    let north = arm((0.0, 15.0), (0.0, 60.0));
+    let west = arm((-60.0, 0.0), (-15.0, 0.0));
+    let east = arm((15.0, 0.0), (60.0, 0.0));
+    builder.connect_via(&junction, &south, &north).unwrap();
+    builder.connect_via(&junction, &west, &east).unwrap();
+    let governed: Vec<LaneRef> = [0, 1].map(|lane| LaneRef::new(south.clone(), lane)).into();
+    let bar = [[4.5, 17.0], [5.7, 17.0]].map(|[x, y]| Point3::new(x, y, 5.5));
+    let light = builder
+        .add_traffic_light_seen("far", bar, 0.4, governed.clone())
+        .unwrap();
+    builder.add_traffic_light_rule(vec![light], None, governed);
+    let map = builder.finish().unwrap().validate().unwrap();
+
+    let config = PackageConfig::for_map(&map);
+    let lights = roadgen_carla::furniture::build(&map, &config.map).lights;
+    let [light] = &lights[..] else {
+        panic!("{} lights", lights.len())
+    };
+    let foot = light.position;
+    // The northern road has its pavement from x = 7 to 10.
+    assert!(
+        foot.x > 7.0 && foot.x < 10.0 && (foot.y - 17.0).abs() < 3.0,
+        "the pole stands at {foot:?}"
+    );
+    assert!((foot.z - map.scene.surface.kerb_height).abs() < 1e-6);
+    assert!(light.arm_length < 5.0, "an arm of {}", light.arm_length);
+    // It looks south, at those who wait, and its lamps are where it was seen.
+    assert!((light.heading + std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+    let lamps = lamps_in_the_world(light);
+    assert!(!lamps.is_empty());
+    for lamp in lamps {
+        assert!(
+            (lamp.x - 5.1).abs() < 0.8 && (lamp.y - 17.0).abs() < 0.8,
+            "a lamp at {lamp:?}"
+        );
+    }
+}
+
+#[test]
 fn a_lights_housing_and_lamps_are_where_the_ir_and_so_lanelet2_put_them() {
     use roadgen_core::semantics::{LightColor, MapObjectKind, ObjectGeometry};
 
