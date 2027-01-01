@@ -771,6 +771,9 @@ impl<'a> Reader<'a> {
                 .with_side(on)
                 .with_markings(strip.edges[at].1, strip.edges[at + 1].1);
             spec.speed_limit = lanelet.speed_limit;
+            // Where the bank is not one plane across the road, the lane stands off
+            // it, its inner edge the one nearer the reference line.
+            spec.height = ribbon.height(at, on == LateralSide::Right)?;
             specs.push(spec);
             order.push(lane.lanelet);
         }
@@ -1035,12 +1038,17 @@ impl<'a> Reader<'a> {
             .map(|section| {
                 let (left, right) = (section.offsets[at], section.offsets[at + 1]);
                 let frame: &Frame3 = &section.frame;
-                (
-                    frame.offset((left + right) / 2.0),
-                    section.tangent,
-                    section.roll,
-                    left - right,
-                )
+                // The lane's own edges, lifted off the section's plane as the road
+                // lane it continues is: the connector is one lane, banked as that
+                // lane is, so it meets it without a step.
+                let (high_left, high_right) = (section.lifts[at], section.lifts[at + 1]);
+                let up = frame.up.get();
+                let middle =
+                    frame.offset((left + right) / 2.0) + up * ((high_left + high_right) / 2.0);
+                let width = left - right;
+                let tilt = ((high_left - high_right) / width).atan();
+                let roll = (section.roll + tilt).clamp(-ribbon::MAX_ROLL, ribbon::MAX_ROLL);
+                (middle, section.tangent, roll, width)
             })
             .collect();
         if !forward {

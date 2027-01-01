@@ -11,8 +11,8 @@
 //! little sooner or later than it did, and stands exactly where it did across.
 
 use roadgen_core::geometry::{
-    Bezier3, Curve3, Frame3, Point3, Poly3Profile, SamplingConfig, Taper, UnitVector3, Vector3,
-    WidthProfile,
+    Bezier3, Curve3, Frame3, LaneHeight, Point3, Poly3Profile, SamplingConfig, Taper, UnitVector3,
+    Vector3, WidthProfile,
 };
 use roadgen_core::units::PositiveWidth;
 use roadgen_core::GeometryError;
@@ -27,12 +27,15 @@ const MIN_SPACING: f64 = 0.3;
 const WIDTH_TOLERANCE: f64 = 5e-3;
 /// How far a roll may be from the straight run between two knots, radians.
 const ROLL_TOLERANCE: f64 = 1e-3;
+/// How far an edge may stand off the road's plane before its lane is lifted to
+/// it, metres, and how far a lift may be from the straight run between two knots.
+const LIFT_TOLERANCE: f64 = 1e-2;
 /// The steepest roll that is read as the road's rather than as a slip in a height:
 /// a little under the steepest bank the IR holds (`MAX_SUPERELEVATION` of
 /// `roadgen_core::validation`, 45°), so that the profile fitted through the rolls
 /// stays inside it. A high-banked oval's curves are banked at 30° and more; a cap
 /// at what a public road is banked at (some 10°) laid them nearly flat.
-const MAX_ROLL: f64 = std::f64::consts::FRAC_PI_4 - 0.05;
+pub(crate) const MAX_ROLL: f64 = std::f64::consts::FRAC_PI_4 - 0.05;
 
 /// The line across the ground roads meet at.
 #[derive(Debug, Clone, Copy)]
@@ -121,6 +124,10 @@ pub struct Ribbon {
     /// `offsets[e][k]`: how far edge `e` stands to the left at `stations[k]`.
     pub offsets: Vec<Vec<f64>>,
     pub rolls: Vec<f64>,
+    /// `lifts[e][k]`: how far edge `e` stands off the road's plane at `stations[k]`,
+    /// along the plane's normal. The plane is through the outer edges, so where the
+    /// bank steepens or eases across the road the edges inside stand off it.
+    pub lifts: Vec<Vec<f64>>,
     /// Pieces cut off the start and the end, for connectors to stand on.
     pub start_stub: Option<Stub>,
     pub end_stub: Option<Stub>,
@@ -139,6 +146,8 @@ pub struct Section {
     pub tangent: UnitVector3,
     pub roll: f64,
     pub offsets: Vec<f64>,
+    /// Each edge's lift off the section's plane, along its normal.
+    pub lifts: Vec<f64>,
 }
 
 /// Lays a strip out between two cuts.
@@ -160,10 +169,19 @@ pub fn lay_out(
             ]
         })
         .collect();
-    let ends = [
-        cuts[0].point(along[reference][0]),
-        cuts[1].point(along[reference][1]),
-    ];
+    // On the cut where the reference edge meets it, at that edge's own height: the
+    // cut's plane is through all its vertices, and where the bank is not one plane
+    // across it passes above or below this one. The other edges are lifted to their
+    // own vertices, so the roads that meet at the cut still meet without a step.
+    let ends = [0, 1].map(|side| {
+        let vertex = if side == 0 {
+            edges[reference][0]
+        } else {
+            edges[reference][edges[reference].len() - 1]
+        };
+        let on_cut = cuts[side].point(along[reference][side]);
+        Point3::new(on_cut.x, on_cut.y, vertex.z)
+    });
     let (vertices, marks) = thinned(&edges[reference], ends, cuts, stubs)?;
     let tangents = tangents(&vertices, cuts)?;
     let mut pieces = Vec::with_capacity(vertices.len() - 1);
@@ -185,17 +203,33 @@ pub fn lay_out(
 
     let mut stations = Vec::with_capacity(samples.len());
     let mut offsets = vec![Vec::with_capacity(samples.len()); edges.len()];
+    let mut lifts = vec![Vec::with_capacity(samples.len()); edges.len()];
     let mut rolls = Vec::with_capacity(samples.len());
     let last = samples.len() - 1;
     let mut roll = cuts[0].roll;
     for (index, sample) in samples.iter().enumerate() {
-        let here: Vec<f64> = if index == 0 || index == last {
+        // Each edge's offset across the banked plane, and its height; and the
+        // height of the reference line, which the plane goes through.
+        let base = if index == 0 || index == last {
+            ends[usize::from(index == last)].z
+        } else {
+            sample.point.z
+        };
+        let (here, heights): (Vec<f64>, Vec<f64>) = if index == 0 || index == last {
             let side = usize::from(index == last);
             roll = cuts[side].roll;
             along
                 .iter()
-                .map(|edge| edge[side] - along[reference][side])
-                .collect()
+                .zip(edges)
+                .map(|(edge, line)| {
+                    let vertex = if side == 0 {
+                        line[0]
+                    } else {
+                        line[line.len() - 1]
+                    };
+                    (edge[side] - along[reference][side], vertex.z)
+                })
+                .unzip()
         } else {
             let left = sample.frame()?.left.get();
             let crossed: Vec<(f64, f64)> = edges
@@ -203,7 +237,9 @@ pub fn lay_out(
                 .enumerate()
                 .map(|(edge, line)| {
                     if edge == reference {
-                        return (0.0, sample.point.z);
+                        // On the reference line across, at the reference edge's
+                        // own height, which the line need not keep to.
+                        return (0.0, crossing(line, sample.point, left, 0.0).1);
                     }
                     let expected = offsets[edge].last().copied().unwrap_or(0.0);
                     crossing(line, sample.point, left, expected)
@@ -217,11 +253,23 @@ pub fn lay_out(
             }
             crossed
                 .iter()
-                .map(|(offset, _)| offset / roll.cos())
-                .collect()
+                .map(|(offset, z)| (offset / roll.cos(), *z))
+                .unzip()
         };
+        // Off the plane through the reference line at this roll, along its normal.
+        // The reference edge too: at a cut the line is on the cut's plane, which a
+        // bank that is not one plane across leaves off the edge's own vertex.
+        let (sin, cos) = roll.sin_cos();
+        let mut moved = Vec::with_capacity(here.len());
+        for (edge, (offset, z)) in here.iter().zip(&heights).enumerate() {
+            let lift = (z - base - offset * sin) * cos;
+            lifts[edge].push(lift);
+            // A lift along the banked normal also moves the edge across, by
+            // `lift * sin(roll)` in plan: it is put back where it stands.
+            moved.push(offset + lift * sin / cos);
+        }
         // Outwards from the reference, no edge crosses the one inside it.
-        let mut held = here;
+        let mut held = moved;
         for edge in (0..reference).rev() {
             held[edge] = held[edge].max(held[edge + 1] + MIN_WIDTH);
         }
@@ -256,6 +304,7 @@ pub fn lay_out(
             tangent: samples[index].tangent,
             roll: rolls[index],
             offsets: offsets.iter().map(|edge| edge[index]).collect(),
+            lifts: lifts.iter().map(|edge| edge[index]).collect(),
         })
     };
     let (first, final_) = (nearest(begin), nearest(finish));
@@ -287,6 +336,10 @@ pub fn lay_out(
             .map(|edge| edge[first..=final_].to_vec())
             .collect(),
         rolls: rolls[first..=final_].to_vec(),
+        lifts: lifts
+            .into_iter()
+            .map(|edge| edge[first..=final_].to_vec())
+            .collect(),
         start_stub,
         end_stub,
     })
@@ -570,6 +623,40 @@ impl Ribbon {
 
     pub fn superelevation(&self) -> Result<Poly3Profile, GeometryError> {
         Poly3Profile::piecewise_linear(simplified(&self.stations, &self.rolls, ROLL_TOLERANCE))
+    }
+
+    /// How the lane between edge `index` and the next one to its right stands off
+    /// the road's plane: flat where both its edges are on it. `inner_is_left` says
+    /// which of its edges is the nearer the reference line.
+    pub fn height(&self, index: usize, inner_is_left: bool) -> Result<LaneHeight, GeometryError> {
+        let (left, right) = (&self.lifts[index], &self.lifts[index + 1]);
+        if left
+            .iter()
+            .chain(right)
+            .all(|lift| lift.abs() <= LIFT_TOLERANCE)
+        {
+            return Ok(LaneHeight::flat());
+        }
+        let mut keep: Vec<f64> = simplified(&self.stations, left, LIFT_TOLERANCE)
+            .into_iter()
+            .chain(simplified(&self.stations, right, LIFT_TOLERANCE))
+            .map(|(station, _)| station)
+            .collect();
+        keep.sort_by(f64::total_cmp);
+        keep.dedup();
+        LaneHeight::new(keep.into_iter().map(|station| {
+            let at = self
+                .stations
+                .iter()
+                .position(|&s| s == station)
+                .expect("a knot is a station");
+            let (l, r) = (left[at], right[at]);
+            if inner_is_left {
+                (station, l, r)
+            } else {
+                (station, r, l)
+            }
+        }))
     }
 }
 
