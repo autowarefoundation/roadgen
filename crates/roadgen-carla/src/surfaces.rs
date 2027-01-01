@@ -67,12 +67,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use roadgen_core::geometry::{Curve3, Frame3, Point3, SamplingConfig, Vector3};
-use roadgen_core::id::{LaneId, RoadId};
+use roadgen_core::id::{JunctionId, LaneId, RoadId};
 use roadgen_core::map::{Map, Road};
 pub use roadgen_core::scene::SurfaceConfig;
 use roadgen_core::semantics::{LaneType, MapObject, MarkingColor, ObjectGeometry, RoadMarking};
 use roadgen_core::surface::Relief;
-use roadgen_core::topology::{Direction, LateralSide};
+use roadgen_core::topology::{Direction, LateralSide, RoadLinkTarget};
 use roadgen_opendrive::road_coordinates::locate;
 
 use crate::blocks::{each, Key, Keyed, Wanted};
@@ -81,7 +81,7 @@ use crate::facades;
 use crate::materials;
 use crate::mesh::Mesh;
 use crate::tags::{mesh_name, Role};
-use crate::terrain::{Land, Patchwork, Section};
+use crate::terrain::{gaps, Land, Patchwork, Section};
 
 /// Every mesh a map's surface is made of, in the order they are written.
 ///
@@ -146,6 +146,35 @@ struct Paint {
     sampling: SamplingConfig,
 }
 
+/// What is paved of a junction besides its roads, and what that was made from.
+#[derive(Debug, Default)]
+struct Gaps {
+    among: Vec<Arc<Section>>,
+    mesh: Option<Arc<Drawn>>,
+    sections: Vec<Arc<Section>>,
+}
+
+impl Gaps {
+    fn of(junction: &JunctionId, among: Vec<Arc<Section>>, material: usize) -> Gaps {
+        let gaps = gaps(&among);
+        let mut mesh = Mesh::new("", Role::Road, material);
+        for gap in &gaps {
+            mesh.sheet(&gap.positions, &gap.triangles, 0);
+        }
+        mesh.belongs_to(junction);
+        Gaps {
+            among,
+            mesh: (!gaps.is_empty()).then(|| Drawn::new(mesh)),
+            sections: gaps.into_iter().map(|gap| gap.section).collect(),
+        }
+    }
+
+    fn is_among(&self, sections: &[Arc<Section>]) -> bool {
+        self.among.len() == sections.len()
+            && (self.among.iter().zip(sections)).all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+}
+
 /// The roads as they were made last, and what each was made from: of the next map, those are
 /// made that something of that is different for.
 #[derive(Debug, Default)]
@@ -155,6 +184,7 @@ pub(crate) struct Paving {
     before: Option<Map>,
     graph: Graph,
     roads: HashMap<RoadId, Paved>,
+    gaps: HashMap<JunctionId, Gaps>,
     made: usize,
 }
 
@@ -245,6 +275,45 @@ impl Paving {
         for (road, made) in again.iter().zip(made) {
             self.roads.insert(road.id.clone(), made);
         }
+        self.fill(map);
+    }
+
+    /// Has what is paved of each junction besides its roads, where those are not what they
+    /// were.
+    fn fill(&mut self, map: &Map) {
+        let mut among: HashMap<&JunctionId, Vec<Arc<Section>>> = HashMap::new();
+        for road in map.roads.iter() {
+            let ends = [&road.link.predecessor, &road.link.successor];
+            let arm = ends.into_iter().filter_map(|end| match end {
+                Some(RoadLinkTarget::Junction(junction)) => Some(junction),
+                _ => None,
+            });
+            let junctions: HashSet<&JunctionId> = road.junction.iter().chain(arm).collect();
+            for junction in junctions {
+                let sections = &self.roads[&road.id].sections;
+                among
+                    .entry(junction)
+                    .or_default()
+                    .extend(sections.iter().cloned());
+            }
+        }
+        self.gaps
+            .retain(|junction, held| among.get(junction).is_some_and(|it| held.is_among(it)));
+        among.retain(|junction, _| !self.gaps.contains_key(junction));
+        let among: Vec<(&JunctionId, Vec<Arc<Section>>)> = among.into_iter().collect();
+        let made = each(&among, |(junction, among)| {
+            // Of what the ways through it are.
+            let ways = map.junctions.get(junction).into_iter();
+            let mut meshes = (ways.flat_map(|junction| &junction.connecting_roads))
+                .filter_map(|road| self.roads.get(road))
+                .flat_map(|paved| &paved.meshes)
+                .filter(|drawn| drawn.mesh.role == Role::Road);
+            let material = (meshes.next()).map_or(materials::ASPHALT, |it| it.mesh.materials[0]);
+            Gaps::of(junction, among.clone(), material)
+        });
+        for ((junction, _), made) in among.iter().zip(made) {
+            self.gaps.insert((*junction).clone(), made);
+        }
     }
 
     /// Everything the roads of `map` are drawn with, in their order, each mesh with the
@@ -270,6 +339,19 @@ impl Paving {
                 out.push(drawn.clone());
             }
             land.sections(&paved.sections);
+        }
+        for junction in map.junctions.iter() {
+            let Some(gaps) = self.gaps.get_mut(&junction.id) else {
+                continue;
+            };
+            if let Some(drawn) = &mut gaps.mesh {
+                let name = mesh_name(map_name, Role::Road, ordinals.take(Role::Road));
+                if drawn.mesh.name != name {
+                    Arc::make_mut(drawn).mesh.name = name;
+                }
+                out.push(drawn.clone());
+            }
+            land.sections(&gaps.sections);
         }
         out
     }

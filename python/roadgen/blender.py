@@ -1069,7 +1069,10 @@ class Scene(_Follower):
         # About a corner of its own, in whole metres: a float holds a millimetre near its
         # origin and not kilometres from it.
         origin = [float(math.floor(value)) for value in entry["bounds"][0]]
-        thing.matrix_world = _translation(origin)
+        # The ways through a junction lie over each other at one height, and Cycles draws
+        # what is exactly in one plane black: each is up to 4 mm higher, by its name.
+        over = zlib.crc32(name.encode()) % 100 * 4e-5 if entry["class"] == "road" else 0.0
+        thing.matrix_world = _translation([origin[0], origin[1], origin[2] + over])
         mesh.vertices.add(len(arrays["vertices"]))
         mesh.vertices.foreach_set("co", (arrays["vertices"] - origin).astype("f4").ravel())
         mesh.loops.add(triangles.size)

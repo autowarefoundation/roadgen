@@ -90,6 +90,25 @@ def test_everything_is_there_and_says_what_it_is(scene):
     assert max(c.y for c in corners) == pytest.approx(high[1], abs=1e-3)
 
 
+def test_the_ways_through_a_level_junction_are_not_in_one_plane():
+    town = roadgen.Map("crossing")
+    junction = town.add_junction("x")
+    lanes = [roadgen.Lane(3.5, "backward"), roadgen.Lane(3.5, "forward")]
+    ends = {"w": ((-60, 0), (-12, 0)), "e": ((12, 0), (60, 0)), "n": ((0, 12), (0, 60))}
+    w, e, n = (
+        town.add_road(name=name, start=(*a, 0), end=(*b, 0), lanes=lanes)
+        for name, (a, b) in ends.items()
+    )
+    for a, b in ((w, e), (w, n)):
+        town.connect(a, b, junction=junction)
+    scene = blender.import_map(town, clear=True)
+    roads = [t for t in bpy.data.objects if t.get("roadgen_class") == "road"]
+    heights = [round(t.matrix_world.translation.z, 7) for t in roads]
+    assert len(roads) > 6 and len(set(heights)) > len(heights) / 2
+    assert all(0 <= z < 0.004 for z in heights)
+    scene.close()
+
+
 def test_assets_of_one_file_are_one_mesh(town, tmp_path):
     shared = tmp_path / "assets" / "a.glb"
     for number in range(5):

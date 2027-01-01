@@ -9,6 +9,7 @@
 //! `Spline` or a superelevated variant is a matter of adding an arm and its
 //! `samples` implementation: nothing outside this module inspects the variants.
 
+use super::plan::PlanPoint;
 use crate::error::GeometryError;
 use crate::geometry::polyline::Polyline3;
 use crate::geometry::vector::{Frame3, Point3, UnitVector3, Vector3};
@@ -551,23 +552,62 @@ impl Bezier3 {
         end_tangent: UnitVector3,
         config: SamplingConfig,
     ) -> Result<Self, GeometryError> {
+        // A handle of a third of the chord is the standard choice: long enough to
+        // round the corner, short enough not to overshoot when the ends face away
+        // from each other.
+        let third = 1.0 / 3.0;
+        Self::with_handles(start, start_tangent, end, end_tangent, [third; 2], config)
+    }
+
+    /// As [`Bezier3::hermite`], with how far the curve holds to each tangent given, as
+    /// shares of the chord. Two thirds at both ends go round half a circle.
+    pub fn with_handles(
+        start: Point3,
+        start_tangent: UnitVector3,
+        end: Point3,
+        end_tangent: UnitVector3,
+        [leaving, arriving]: [f64; 2],
+        config: SamplingConfig,
+    ) -> Result<Self, GeometryError> {
         let chord = start.distance_to(end);
         if chord < Polyline3::MIN_SEGMENT {
             return Err(GeometryError::NoHorizontalExtent);
         }
-        // A handle of a third of the chord is the standard choice: long enough to
-        // round the corner, short enough not to overshoot when the ends face away
-        // from each other.
-        let handle = chord / 3.0;
         Bezier3::new(
             [
                 start,
-                start + start_tangent.scaled(handle),
-                end - end_tangent.scaled(handle),
+                start + start_tangent.scaled(chord * leaving),
+                end - end_tangent.scaled(chord * arriving),
                 end,
             ],
             config,
         )
+    }
+
+    /// The two edges in plan of a band along the curve, left and right, that widens evenly
+    /// from one width to another, and how far in all they run back against the curve: an
+    /// edge does on the inside of a turn that is tighter than half the band.
+    pub fn band(&self, (from, to): (f64, f64)) -> (Vec<[PlanPoint; 2]>, f64) {
+        let count = self.segments.max(24);
+        let (mut edges, mut back) = (Vec::<[PlanPoint; 2]>::with_capacity(count + 1), 0.0);
+        for step in 0..=count {
+            let t = step as f64 / count as f64;
+            let (at, along) = (self.at(t), self.derivative(t));
+            let speed = along.x.hypot(along.y);
+            if speed < 1e-9 {
+                continue;
+            }
+            let (x, y) = (along.x / speed, along.y / speed);
+            let half = (from + (to - from) * t) / 2.0;
+            let pair = [1.0, -1.0].map(|side| [at.x - y * half * side, at.y + x * half * side]);
+            if let Some(last) = edges.last() {
+                for (a, b) in last.iter().zip(&pair) {
+                    back += (-((b[0] - a[0]) * x + (b[1] - a[1]) * y)).max(0.0);
+                }
+            }
+            edges.push(pair);
+        }
+        (edges, back)
     }
 
     pub fn control(&self) -> &[Point3; 4] {

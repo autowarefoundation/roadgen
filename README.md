@@ -2398,7 +2398,8 @@ trade the town was exported under:
 - **A junction is written once per movement through it.** A junction in the IR is a
   connector road per turn, and each carries its own carriageway, so the middle of a
   junction is coplanar with itself and will z-fight. CARLA's own maps have a single
-  junction surface, which a road network has no way to describe.
+  junction surface, which a road network has no way to describe. Gaps of up to 12 m²
+  between the movements are paved with them; a larger one is taken for an island.
 - **The furniture is placed by the script, not by the import.** Until
   `carla_furniture` has run, the level has the signals and none of the meshes; and
   the sign codes CARLA has no meaning for stand, segment as signs and govern nothing.
@@ -3204,7 +3205,7 @@ Python, one line per thing the map now says less exactly than the file did:
   cannot reach zero;
 - an `<elevation>` that curves inside one plan-view piece is cut into straight
   grades at the sampling length, since every piece of the IR climbs at one grade;
-  a `<paramPoly3>` cannot be cut and takes one grade end to end;
+  a `<paramPoly3>` cannot be cut and takes the one cubic nearest to the profile;
 - a lane type the IR does not have — `stop`, `median`, `bus`, the ramps — lands on
   the nearest it does, and a road type likewise;
 - a building's roof is flat, because an outline has one height per corner;

@@ -799,9 +799,11 @@ def _sides(osm, lanelet):
     crossed = numpy.linalg.norm(left[0] - right[1]) + numpy.linalg.norm(left[1] - right[0])
     if crossed < same:
         sides["right"] = sides["right"][::-1]
-        right = right[::-1]
-    along, across = left[1] - left[0] + right[1] - right[0], left[0] - right[0]
-    if along[0] * across[1] - along[1] * across[0] < 0:
+    # Up the left and down the right is clockwise, however far round the lane turns.
+    ring = sides["left"] + sides["right"][::-1]
+    x, y = numpy.array([osm["nodes"][node][:2] for node in ring], float).T
+    x, y = x - x[0], y - y[0]
+    if x @ numpy.roll(y, -1) - y @ numpy.roll(x, -1) > 0:
         sides = {role: nodes[::-1] for role, nodes in sides.items()}
     return sides
 
@@ -818,11 +820,27 @@ def _connectivity(road_map, trace, osm, read, read_trace, problems):
     found = {
         (a, b) for at, before in ends.items() for a in before for b in starts.get(at, ()) if a != b
     }
+    # On foot one goes either way: two pavements may meet at the starts of both, or the ends.
+    met = {}
+    for held in (starts, ends):
+        for at, lanes in held.items():
+            lanes = {lane for lane in lanes if road_map.lane_type(lane) == "sidewalk"}
+            met.setdefault(frozenset(at), set()).update(lanes)
+    found |= {(a, b) for lanes in met.values() for a in lanes for b in lanes if (a, b) in wanted}
     names = _read_names(read, read_trace, trace)
     links = {(names[a], names[b]) for a, b in read.connections() if a in names and b in names}
 
+    def walked(lane):
+        return road_map.lane_type(lane) == "sidewalk"
+
     def compared(kind, lanes, found):
         both = {pair for pair in wanted if pair[0] in lanes and pair[1] in lanes}
+        # And a file may have the two either way round.
+        on_foot = {pair for pair in both | found if all(map(walked, pair))}
+        found = {
+            pair[::-1] if pair in on_foot and pair not in both and pair[::-1] in both else pair
+            for pair in found
+        }
         lost, made = sorted(both - found), sorted(found - wanted)
         for a, b in lost:
             problems.append("%s: %s does not lead to %s" % (kind, a, b))
