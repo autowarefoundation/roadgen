@@ -14,8 +14,8 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 
 use crate::error::{ValidationError, ValidationIssue};
-use crate::geometry::Point3;
-use crate::id::RoadId;
+use crate::geometry::{Bezier3, Curve3, Point3, SamplingConfig};
+use crate::id::{LaneId, RoadId};
 use crate::map::{Lane, Map, Projection, Road};
 use crate::scene::SceneSettings;
 use crate::semantics::{LaneType, MapObjectKind};
@@ -1374,6 +1374,125 @@ fn check_junctions(map: &Map, issues: &mut Vec<ValidationIssue>) {
     }
 }
 
+/// The same curve with each cubic drawn at `config`'s resolution.
+fn finely(curve: &Curve3, config: SamplingConfig) -> Result<Curve3, crate::GeometryError> {
+    Ok(match curve {
+        Curve3::Bezier(bezier) => {
+            let control = *bezier.control();
+            let polygon: f64 = control
+                .windows(2)
+                .map(|pair| pair[0].distance_to(pair[1]))
+                .sum();
+            let segments = config.segments_for(polygon).max(bezier.segments());
+            Curve3::Bezier(Bezier3::with_segments(control, segments)?)
+        }
+        Curve3::Composite(pieces) => Curve3::composite(
+            pieces
+                .iter()
+                .map(|piece| finely(piece, config))
+                .collect::<Result<Vec<_>, _>>()?,
+        )?,
+        other => other.clone(),
+    })
+}
+
+/// A lane one of whose edges runs backwards against its road.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaneFold {
+    pub lane: LaneId,
+    /// How far the edge runs backwards in all, metres, the worse of its two edges.
+    pub back: f64,
+    /// Where along the road it runs backwards the most.
+    pub station: f64,
+}
+
+/// Every lane one of whose edges runs backwards: where its road's reference line
+/// bends towards the edge tighter than the edge stands off it. An edge `t` to the
+/// left of a line bent left at curvature `κ` goes forwards at `1 − κt` the line's
+/// pace, so past `κt = 1` it turns back on itself: a lane an OpenDRIVE consumer
+/// draws as a loop, and whose `s` runs backwards along the ground.
+///
+/// Measured as OpenDRIVE has it: each edge the road's lane offset and the widths
+/// inside it off the reference line, in plan, at every centimetre of a curved
+/// line ([`IMPORTED_POSITION_TOLERANCE`], what a map is held to), whatever the
+/// resolution the map draws it at: a consumer evaluates the curve itself.
+pub fn lane_folds(map: &Map) -> Vec<LaneFold> {
+    let fine = SamplingConfig::new(IMPORTED_POSITION_TOLERANCE).expect("a positive length");
+    let mut folds = Vec::new();
+    for road in map.roads.iter() {
+        let Ok(samples) = finely(&road.reference_line, fine).and_then(|line| line.samples(fine))
+        else {
+            continue;
+        };
+
+        for (index, section) in road.sections.iter().enumerate() {
+            let Ok((from, to)) = road.section_range(index) else {
+                continue;
+            };
+            let lanes: Vec<&Lane> = section
+                .lanes
+                .iter()
+                .filter_map(|id| map.lanes.get(id))
+                .collect();
+            for lane in &lanes {
+                let sign = match lane.side {
+                    crate::topology::LateralSide::Left => 1.0,
+                    crate::topology::LateralSide::Right => -1.0,
+                };
+                let edges = |station: f64| {
+                    let inner: f64 = lanes
+                        .iter()
+                        .filter(|other| other.side == lane.side && other.ordinal < lane.ordinal)
+                        .map(|other| other.width_at(station))
+                        .sum();
+                    let inside = road.lane_offset.evaluate(station) + sign * inner;
+                    [inside, inside + sign * lane.width_at(station)]
+                };
+                let mut back = [0.0_f64; 2];
+                let mut worst = (0.0_f64, 0.0);
+                for pair in samples.windows(2) {
+                    let (a, b) = (&pair[0], &pair[1]);
+                    if a.station < from - 1e-9 || b.station > to + 1e-9 {
+                        continue;
+                    }
+                    let (ta, tb) = (edges(a.station), edges(b.station));
+                    let (ua, ub) = (a.tangent.get(), b.tangent.get());
+                    let (ax, ay) = (ua.x / ua.horizontal_norm(), ua.y / ua.horizontal_norm());
+                    let (bx, by) = (ub.x / ub.horizontal_norm(), ub.y / ub.horizontal_norm());
+                    let (mx, my) = (ax + bx, ay + by);
+                    let norm = mx.hypot(my);
+                    if norm <= 0.0 {
+                        continue;
+                    }
+                    for (edge, held) in back.iter_mut().enumerate() {
+                        // Each edge's point in plan, the left normal `t` off the line.
+                        let (pa, pb) = (
+                            (a.point.x - ay * ta[edge], a.point.y + ax * ta[edge]),
+                            (b.point.x - by * tb[edge], b.point.y + bx * tb[edge]),
+                        );
+                        let forwards = ((pb.0 - pa.0) * mx + (pb.1 - pa.1) * my) / norm;
+                        if forwards < 0.0 {
+                            *held -= forwards;
+                            if -forwards > worst.0 {
+                                worst = (-forwards, (a.station + b.station) / 2.0);
+                            }
+                        }
+                    }
+                }
+                let back = back[0].max(back[1]);
+                if back > 0.0 {
+                    folds.push(LaneFold {
+                        lane: lane.id.clone(),
+                        back,
+                        station: worst.1,
+                    });
+                }
+            }
+        }
+    }
+    folds
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1389,6 +1508,52 @@ mod tests {
             LaneSpec::new(PositiveWidth::new(3.5).unwrap(), Direction::Forward),
             LaneSpec::new(PositiveWidth::new(3.5).unwrap(), Direction::Backward),
         ]
+    }
+
+    #[test]
+    fn a_lane_that_stands_off_a_bend_further_than_its_radius_folds() {
+        use crate::geometry::{Bezier3, Curve3, Poly3Profile, SamplingConfig};
+        let mut builder = MapBuilder::default();
+        builder
+            .add_road(
+                RoadSpec::line(
+                    Point3::new(0.0, 0.0, 0.0),
+                    Point3::new(8.0, 0.0, 0.0),
+                    lanes(),
+                )
+                .unwrap()
+                .with_name("bend"),
+            )
+            .unwrap();
+        let mut map = builder.finish().unwrap();
+        assert!(lane_folds(map.as_map()).is_empty());
+        // Bent left through a quarter turn at 5 m: the 3.5 m lanes either side run
+        // forwards. Moved 4 m to the left, the left lane's outer edge is 7.5 m inside
+        // the bend, past its centre, and runs backwards; the right lane does not.
+        let handle = 5.0 * 4.0 / 3.0 * std::f64::consts::FRAC_PI_8.tan();
+        let quarter = Bezier3::new(
+            [
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(handle, 0.0, 0.0),
+                Point3::new(5.0, 5.0 - handle, 0.0),
+                Point3::new(5.0, 5.0, 0.0),
+            ],
+            SamplingConfig::new(0.1).unwrap(),
+        )
+        .unwrap();
+        let road = map.as_map_mut().roads.iter_mut().next().unwrap();
+        road.reference_line = Curve3::Bezier(quarter);
+        assert!(lane_folds(map.as_map()).is_empty());
+        let road = map.as_map_mut().roads.iter_mut().next().unwrap();
+        road.lane_offset = Poly3Profile::constant(4.0);
+        let folds = lane_folds(map.as_map());
+        assert_eq!(folds.len(), 1, "{folds:?}");
+        let lane = &map.as_map().lanes.get(&folds[0].lane).unwrap();
+        assert_eq!(lane.side, crate::topology::LateralSide::Left);
+        // The edge 2.5 m past the centre of the bend goes round it backwards, a
+        // quarter of a circle 2.5 m across.
+        let back = 2.5 * std::f64::consts::FRAC_PI_2;
+        assert!((folds[0].back - back).abs() < 0.05, "{}", folds[0].back);
     }
 
     #[test]
