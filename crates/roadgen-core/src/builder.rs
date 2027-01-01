@@ -12,7 +12,7 @@ use crate::arena::Arena;
 use crate::asset::{Asset, Evidence, MarkingStyle, Note};
 use crate::buildings::{Building, BuildingPart, Frontage, Solid};
 use crate::error::{BuildError, GeometryError};
-use crate::geometry::plan::{segments_cross, PlanPoint};
+use crate::geometry::plan::{ring_contains, segments_cross, PlanPoint};
 use crate::geometry::{
     Arc3, Bezier3, Curve3, LaneHeight, Point3, Poly3Piece, Poly3Profile, Polyline3, SamplingConfig,
     Taper, UnitVector3, Vector3, VerticalProfile, WidthProfile,
@@ -2491,6 +2491,73 @@ impl Generator {
         self.build_junction_road(junction, &from_lane, from_end, &to_lane, to_end)
     }
 
+    /// The way a lane goes through a junction from one end to the other.
+    ///
+    /// It is the usual cubic, unless the lane is too wide for how tightly that turns, so
+    /// that its inner edge would run back on itself, or is a pavement that would lie over
+    /// the traffic's lanes. Then it holds to the one end or the other for longer or less,
+    /// as little different from the usual as is best.
+    fn turn(
+        &self,
+        junction: &JunctionId,
+        [(start, leaving), (end, arriving)]: [(Point3, UnitVector3); 2],
+        widths: (f64, f64),
+        lane_type: LaneType,
+    ) -> Result<Bezier3, BuildError> {
+        /// What a pavement may reach over a lane's edge, metres.
+        const OVER: f64 = 0.1;
+        let config = self.config();
+        let usual = Bezier3::hermite(start, leaving, end, arriving, config)?;
+        let driven: Vec<Vec<PlanPoint>> = if lane_type == LaneType::Sidewalk {
+            let roads = (self.map.roads.iter()).filter(|it| it.junction.as_ref() == Some(junction));
+            let lanes = roads.flat_map(|road| &road.lanes);
+            (lanes.filter_map(|lane| self.map.lanes.get(lane)))
+                .filter(|lane| lane.lane_type != LaneType::Sidewalk)
+                .map(|lane| -> Result<Vec<PlanPoint>, GeometryError> {
+                    let edges = [&lane.left_boundary, &lane.right_boundary];
+                    let [left, right] = edges.map(|edge| edge.to_polyline(config));
+                    let (left, right) = (left?, right?);
+                    let ring = left.points().iter().chain(right.points().iter().rev());
+                    Ok(ring.map(|at| [at.x, at.y]).collect())
+                })
+                .collect::<Result<_, _>>()?
+        } else {
+            Vec::new()
+        };
+        let faults = |curve: &Bezier3| -> (f64, usize) {
+            let (_, back) = curve.band(widths);
+            let (edges, _) = if driven.is_empty() {
+                (Vec::new(), 0.0)
+            } else {
+                curve.band((widths.0 - 2.0 * OVER, widths.1 - 2.0 * OVER))
+            };
+            let over = (edges.iter().flatten())
+                .filter(|at| driven.iter().any(|ring| ring_contains(ring, **at)));
+            (back, over.count())
+        };
+        let mut least = faults(&usual);
+        let mut best = usual;
+        if least.0 < 1e-6 && least.1 == 0 {
+            return Ok(best);
+        }
+        let third = 1.0 / 3.0;
+        let mut shares: Vec<[f64; 2]> = (3..=16)
+            .flat_map(|a| (3..=16).map(move |b| [a, b].map(|it| f64::from(it) * 0.05)))
+            .collect();
+        let off = |it: &[f64; 2]| (it[0] - third).abs() + (it[1] - third).abs();
+        shares.sort_by(|a, b| off(a).total_cmp(&off(b)));
+        for held in shares {
+            let curve = Bezier3::with_handles(start, leaving, end, arriving, held, config)?;
+            let found = faults(&curve);
+            let better =
+                found.0 < least.0 - 1e-6 || (found.0 <= least.0 + 1e-6 && found.1 < least.1);
+            if better {
+                (least, best) = (found, curve);
+            }
+        }
+        Ok(best)
+    }
+
     /// Draws a road through a junction, out of the `from_end` end of one lane and
     /// into the `to_end` end of another.
     ///
@@ -2550,12 +2617,11 @@ impl Generator {
         // The connector is realised at the map's resolution, which is fixed into the
         // curve: a Bézier's length is its vertices walked end to end, so the
         // resolution has to be settled before anything asks how long it is.
-        let reference_line = Curve3::Bezier(Bezier3::hermite(
-            start,
-            start_tangent,
-            end,
-            end_tangent,
-            config,
+        let reference_line = Curve3::Bezier(self.turn(
+            junction,
+            [(start, start_tangent), (end, end_tangent)],
+            (start_width, end_width),
+            from_lane.lane_type,
         )?);
 
         let road_id = RoadId::new(format!(
@@ -3734,6 +3800,34 @@ mod tests {
             }
             assert_eq!(found, 3, "two corners and the side with no street");
         }
+    }
+
+    #[test]
+    fn a_lane_that_turns_tightly_keeps_its_inner_edge_from_running_back() {
+        // Down and then off to the left, its middle three metres lower and eight across.
+        let mut builder = MapBuilder::default();
+        let junction = builder.add_junction(Some("x"));
+        let mut arm = |from: (f64, f64), to: (f64, f64)| {
+            let [from, to] = [from, to].map(|(x, y)| Point3::new(x, y, 0.0));
+            let lanes = vec![LaneSpec::new(width(5.0), Direction::Forward)];
+            let road = builder.add_road(RoadSpec::line(from, to, lanes).unwrap());
+            road.unwrap()
+        };
+        let there = arm((0.0, 60.0), (0.0, 0.0));
+        let back = arm((5.5, -0.5), (60.0, -0.5));
+        builder.connect_via(&junction, &there, &back).unwrap();
+        let map = builder.finish().unwrap().validate().unwrap();
+        let round = map.roads.iter().find(|road| road.is_connector()).unwrap();
+        let Curve3::Bezier(curve) = &round.reference_line else {
+            panic!("{:?}", round.reference_line)
+        };
+        let ends = (curve.control()[0], curve.control()[3]);
+        let along = |x, y| Vector3::new(x, y, 0.0).normalize().unwrap();
+        let (down, off) = (along(0.0, -1.0), along(1.0, 0.0));
+        let usual = Bezier3::hermite(ends.0, down, ends.1, off, SamplingConfig::default()).unwrap();
+        let back = |curve: &Bezier3| curve.band((5.0, 5.0)).1;
+        assert!(back(&usual) > 0.1, "{}", back(&usual));
+        assert!(back(curve) < 1e-6, "{}", back(curve));
     }
 
     #[test]

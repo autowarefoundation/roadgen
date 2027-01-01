@@ -16,6 +16,7 @@ use opendrive::road::element_type::ElementType;
 use opendrive::road::Road as OdRoad;
 
 use roadgen_core::id::{ConnectionId, JunctionId, LaneId, RoadId};
+use roadgen_core::semantics::LaneType;
 use roadgen_core::topology::{
     LaneConnection, LaneEnd, LaneEndpoint, RoadEnd, RoadEndpoint, RoadLink, RoadLinkTarget,
 };
@@ -264,7 +265,8 @@ impl Reader<'_> {
     ///
     /// A pair the document writes twice — once on each lane, as it should — is
     /// recorded once. A pair whose directions do not make a movement, because both
-    /// lanes are entered at those ends or both left, is reported and dropped.
+    /// lanes are entered at those ends or both left, is reported and dropped — but for
+    /// two pavements, which are walked either way and joined as they are written.
     fn record(
         &mut self,
         seen: &mut HashSet<(LaneId, LaneId)>,
@@ -276,9 +278,16 @@ impl Reader<'_> {
         };
         let a_leaves = lane_a.direction.exit_end() == a_end;
         let b_leaves = lane_b.direction.exit_end() == b_end;
+        let on_foot = [lane_a, lane_b].map(|lane| lane.lane_type == LaneType::Sidewalk);
         let (from, from_end, to, to_end) = match (a_leaves, b_leaves) {
             (true, false) => (a, a_end, b, b_end),
             (false, true) => (b, b_end, a, a_end),
+            _ if on_foot == [true; 2] => {
+                if seen.contains(&(b.clone(), a.clone())) {
+                    return Ok(());
+                }
+                (a, a_end, b, b_end)
+            }
             _ => {
                 self.approximations.count(
                     "{n} lane links join two lanes that both leave, or both enter, at the \

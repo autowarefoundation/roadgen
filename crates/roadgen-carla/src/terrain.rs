@@ -31,6 +31,7 @@
 //! the pavement round the corner, and is nearer than a verge to that; a grid
 //! vertex just past a kerb would make the slope down from it a step.
 
+mod gaps;
 mod patchwork;
 
 use roadgen_core::geometry::{Grid, Point3};
@@ -45,6 +46,7 @@ use crate::structures::{Bore, Deck};
 use crate::surfaces::Ordinals;
 use crate::tags::{mesh_name, Role};
 
+pub(crate) use gaps::gaps;
 pub(crate) use patchwork::{Made, Patchwork};
 
 /// One side of one road section, as the land sees it.
