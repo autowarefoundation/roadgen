@@ -3037,7 +3037,10 @@ did; the `.trace.json` written beside the OpenDRIVE leads on to the road and the
 - **Rules go to the lanes that keep them.** A traffic light hangs on the lanelets
   through the intersection; it is read onto the approaches those are entered from,
   and where it is for some of an approach's movements only, its rule names the
-  connecting lanes of those. Stop signs, stop lines and right of way are read too.
+  connecting lanes of those. A turn lane short of the junction that is tagged
+  with its turn, as Autoware's maps tag one, is an approach when the light's stop
+  line is across its end: traffic stops there, not on the road before it. Stop
+  signs, stop lines and right of way are read too.
 - **Not read:** crosswalks and the lights over them, lanelets for pedestrians, signs
   other than stop signs, and areas to keep clear. A note counts each.
 - **A road is banked as its bounds are.** Each cross-section takes the roll from
