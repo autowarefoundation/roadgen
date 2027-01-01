@@ -9,7 +9,9 @@
 //!   ([`strips`]), and each such strip is one road of one section. Strips are not
 //!   joined end to end into longer roads.
 //! - **Geometry.** The road's reference line runs along one of the strip's bounds,
-//!   square to a cut it shares with the roads it meets ([`ribbon`]).
+//!   square to a cut it shares with the roads it meets, and fair enough that no
+//!   lane runs backwards off it; every bound, that one too, is measured off it
+//!   ([`ribbon`]).
 //! - **Junctions.** OpenDRIVE lets a road end go on into one road, or into a
 //!   junction. A `turn_direction` lanelet with one way in and one way out is a
 //!   junction's connecting road as it is. Anywhere else traffic splits or merges,
@@ -37,10 +39,7 @@ use std::path::Path;
 
 use ll2_io::osm::Document;
 use roadgen_core::builder::LaneSpec;
-use roadgen_core::geometry::{
-    Bezier3, Curve3, Frame3, LaneHeight, Point3, Poly3Profile, SamplingConfig, Taper, UnitVector3,
-    Vector3, WidthProfile,
-};
+use roadgen_core::geometry::{Curve3, Point3, Poly3Profile, SamplingConfig, Vector3};
 use roadgen_core::id::{ConnectionId, JunctionId, LaneId, RoadId};
 use roadgen_core::layout::{self, RoadGeometry, SectionLayout};
 use roadgen_core::map::{
@@ -53,11 +52,12 @@ use roadgen_core::topology::{
     RoadLink, RoadLinkTarget,
 };
 use roadgen_core::trace::{Relation, Trace};
-use roadgen_core::units::PositiveWidth;
-use roadgen_core::validation::{connection_gap, UnvalidatedMap, IMPORTED_POSITION_TOLERANCE};
+use roadgen_core::validation::{
+    connection_gap, lane_folds, UnvalidatedMap, IMPORTED_POSITION_TOLERANCE,
+};
 use roadgen_core::GeometryError;
 
-use ribbon::{Cut, Ribbon, Stub};
+use ribbon::{Cut, Ribbon};
 use source::{LaneletIndex, Source, Vertex};
 use strips::Strip;
 
@@ -329,7 +329,7 @@ impl<'a> Reader<'a> {
             .collect();
         let plan = self.plan(candidates);
 
-        let mut stubs: HashMap<End, Stub> = HashMap::new();
+        let mut stubs: HashMap<End, Box<Ribbon>> = HashMap::new();
         let mut unreadable = Vec::new();
         let mut divided = 0;
         for (strip, &sound) in laid_out.iter().enumerate() {
@@ -371,12 +371,31 @@ impl<'a> Reader<'a> {
         }
         self.join(&plan, &stubs)?;
         self.drop_unmet();
+        self.note_folds();
         self.regulate(document, &self.source.vertex_of, successors)?;
         Ok(Imported {
             map: UnvalidatedMap::from_map(self.map),
             approximations: self.notes.0,
             trace: self.trace,
         })
+    }
+
+    /// Says which lanes still run backwards somewhere, which the layout holds every
+    /// lane it can from: a road too short to turn square to both its ends, or a
+    /// connecting road cut between two that do not run the same way.
+    fn note_folds(&mut self) {
+        let folds = lane_folds(&self.map);
+        if folds.is_empty() {
+            return;
+        }
+        let worst = folds.iter().map(|fold| fold.back).fold(0.0, f64::max);
+        let lanes: Vec<String> = folds.iter().map(|fold| fold.lane.to_string()).collect();
+        self.notes.note(format!(
+            "{} lanes have an edge that runs backwards, by up to {worst:.2} m, where their \
+             road bends tighter than the edge stands off it: {}",
+            lanes.len(),
+            lanes.join(", ")
+        ));
     }
 
     fn movements_of(&self, successors: &[Vec<LaneletIndex>]) -> Vec<Movement> {
@@ -782,7 +801,7 @@ impl<'a> Reader<'a> {
             id.clone(),
             ribbon.reference.clone(),
             ribbon.length,
-            Poly3Profile::default(),
+            ribbon.lane_offset.clone(),
             ribbon.superelevation()?,
             &specs,
         )?;
@@ -873,7 +892,7 @@ impl<'a> Reader<'a> {
 
     /// Links the roads: end to end where one goes on into one, through a junction
     /// everywhere else.
-    fn join(&mut self, plan: &Plan, stubs: &HashMap<End, Stub>) -> Result<(), ImportError> {
+    fn join(&mut self, plan: &Plan, stubs: &HashMap<End, Box<Ribbon>>) -> Result<(), ImportError> {
         // Movements that share a road end are one junction.
         let mut groups = Groups::new(2 * self.strips.len());
         let through_stub = |movement: &Movement| {
@@ -1016,7 +1035,7 @@ impl<'a> Reader<'a> {
         &mut self,
         movement: &Movement,
         end: End,
-        stub: &Stub,
+        stub: &Ribbon,
         junction: &JunctionId,
     ) -> Result<LaneId, ImportError> {
         let lanelet = if end == movement.leaves {
@@ -1032,96 +1051,31 @@ impl<'a> Reader<'a> {
             .expect("the lanelet is in its strip");
         let forward = strip.lanes[at].forward;
         let markings = (strip.edges[at].1, strip.edges[at + 1].1);
-        // Through the lane's two edges as the road lane it continues has them,
-        // lifted off the section's plane: banked as that lane is, and as wide as
-        // it is between them, so it meets it without a step. Where that is
-        // steeper than a road is banked, the rest is the lane's `<height>`.
-        let mut sections: Vec<(Point3, UnitVector3, f64, f64, [f64; 2])> = stub
-            .ends
-            .iter()
-            .map(|section| {
-                let (left, right) = (section.offsets[at], section.offsets[at + 1]);
-                let frame: &Frame3 = &section.frame;
-                let (high_left, high_right) = if section.lifted[at] {
-                    (section.lifts[at], section.lifts[at + 1])
-                } else {
-                    (0.0, 0.0)
-                };
-                let middle = frame.offset((left + right) / 2.0)
-                    + frame.up.get() * ((high_left + high_right) / 2.0);
-                let (across, rise) = (left - right, high_left - high_right);
-                let width = across.hypot(rise);
-                let banked = section.roll + rise.atan2(across);
-                let roll = banked.clamp(-ribbon::MAX_ROLL, ribbon::MAX_ROLL);
-                // Turned on past the roll: its edges that much off the plane
-                // through its middle, the left one up for more roll.
-                let excess = banked - roll;
-                let lift = width / 2.0 * excess.sin();
-                (
-                    middle,
-                    section.tangent,
-                    roll,
-                    width * excess.cos(),
-                    [lift, -lift],
-                )
-            })
-            .collect();
-        if !forward {
-            sections.reverse();
-            for section in &mut sections {
-                section.1 = section.1.reversed();
-                section.2 = -section.2;
-                // Its left edge is the strip's right one.
-                section.4.reverse();
-            }
-        }
-        let (start, stop) = (sections[0], sections[1]);
-        let reference = Curve3::Bezier(Bezier3::hermite(
-            start.0,
-            start.1,
-            stop.0,
-            stop.1,
-            self.config,
-        )?);
-        let length = reference.horizontal_length()?;
-        let half = |width: f64| match self.handedness.side_for(Direction::Forward) {
-            LateralSide::Left => -width / 2.0,
-            LateralSide::Right => width / 2.0,
-        };
-        let width =
-            |metres: f64| PositiveWidth::new(metres).map_err(|_| GeometryError::ZeroLengthVector);
-        let widths = WidthProfile::new(
-            [(0.0, width(start.3)?), (length, width(stop.3)?)],
-            Taper::Linear,
-        )?;
-        let markings = if forward {
-            markings
+        // The stub as its traffic runs it: the strip's own line, and its edges where
+        // the strip measured them, so the connecting road is the lane it continues
+        // and meets it without a step, and is drawn as fairly as the strip is. A
+        // cubic of its own, from the lane's middle at one end to the other, would
+        // have to run square to the strip's line at both, which a lane that runs
+        // askew to it cannot do within a metre without folding.
+        let (ribbon, at, markings) = if forward {
+            (stub.clone(), at, markings)
         } else {
-            (markings.1, markings.0)
+            (
+                stub.reversed(self.config)?,
+                strip.lanes.len() - 1 - at,
+                (markings.1, markings.0),
+            )
         };
+        // The lane keeps to the side of the line forward traffic does, and stands
+        // off it by its inner edge.
+        let inner_is_left = self.handedness.side_for(Direction::Forward) == LateralSide::Right;
+        let inner = if inner_is_left { at } else { at + 1 };
         let source = &self.source.lanelets[lanelet];
-        let mut spec = LaneSpec::new(widths, Direction::Forward)
+        let mut spec = LaneSpec::new(ribbon.width(at)?, Direction::Forward)
             .with_type(self.lane_type(lanelet))
             .with_markings(markings.0, markings.1);
         spec.speed_limit = source.speed_limit;
-        if start
-            .4
-            .iter()
-            .chain(&stop.4)
-            .any(|lift| lift.abs() > f64::EPSILON)
-        {
-            // `[left, right]`; the lane's inner edge is the one at the reference
-            // line: its left one where it lies to the right of the line.
-            let inner_is_left = self.handedness.side_for(Direction::Forward) == LateralSide::Right;
-            let knot = |station: f64, [left, right]: [f64; 2]| {
-                if inner_is_left {
-                    (station, left, right)
-                } else {
-                    (station, right, left)
-                }
-            };
-            spec.height = LaneHeight::new([knot(0.0, start.4), knot(length, stop.4)])?;
-        }
+        spec.height = ribbon.height(at, inner_is_left)?;
         let (from, to) = (
             self.source.lanelets[movement.from].id,
             self.source.lanelets[movement.to].id,
@@ -1130,10 +1084,10 @@ impl<'a> Reader<'a> {
         let lane = self
             .lay_road(
                 id.clone(),
-                reference,
-                length,
-                Poly3Profile::piecewise_linear([(0.0, half(start.3)), (length, half(stop.3))])?,
-                Poly3Profile::piecewise_linear([(0.0, start.2), (length, stop.2)])?,
+                ribbon.reference.clone(),
+                ribbon.length,
+                ribbon.edge(inner)?,
+                ribbon.superelevation()?,
                 &[spec],
             )?
             .remove(0);
