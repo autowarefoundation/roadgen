@@ -741,8 +741,8 @@ real log has been tried.
 
 ### From boxes in pictures
 
-A detector says where in a picture a light is, and not how far off. `roadgen.sighting` has
-the place from the boxes of many pictures, and what is painted from the road of the map:
+What looks at a picture, a detector or a large model that is asked for the corners of what it
+sees, says where in it a light is, and not how far off. `roadgen.sighting` has the place from the boxes of many pictures, and what is painted from the road of the map:
 
 ```python
 from roadgen.sighting import lights, on_the_road
@@ -776,10 +776,10 @@ height, the held out ones have wrong too, and they do not show it.
 `python examples/rosbag_loop.py out/` does it from rosbag2 files that it makes up, with
 Autoware's topics for the pose, `/tf_static` and the cameras; `--map project/ BAG BAG ...` is
 for your own. RoadGen itself reads no bag: the example does, with the `rosbags` package, and
-is there to be changed. The boxes have to be of a detector that looks at whole pictures, which
-Autoware's does with `high_accuracy_detection_type:=whole_image_detection`. Otherwise it looks
-where its map has lights, and cannot find one that the map has not. No topic of Autoware's is
-known here that has stop lines or crossings.
+is there to be changed. What a vehicle records is enough: its pictures, the cameras, where they
+are on it and its pose. The boxes and the corners on the road are of whatever is given the
+pictures afterwards, and are put in a bag beside them. That is not part of RoadGen. It has to
+be given the whole picture, for what the map has not is what is looked for.
 
 Tried on two places as PLATEAU has them, a third of the things taken away and a third moved by
 1 to 3 m, with three made-up bags, one of them held out: every lane near them driven once in each, the
@@ -794,7 +794,9 @@ times each, how many are within 0.6 m of where they were:
 | Crossings, where it has not | 7 of 20 | 10 of 20 | 12 |
 
 All 24 edits were kept, the last row's too: with no terrain the roads there are a metre above
-the crossings, and every drive has them wrong alike. Nothing was in the way of anything, which
+the crossings, and every drive has them wrong alike. Boxes off by 20 pixels and not by one
+still gave 5 of 8 lights, with 3 too many, and all of 12 stop lines, in two goes at the first
+place. Nothing was in the way of anything, which
 on a road it is. No real bag has been tried.
 
 ### All of it at once

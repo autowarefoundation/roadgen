@@ -619,7 +619,9 @@ either: a pedestrian does not walk across a crossroads the way a car drives acro
 it. Instead, at every junction, each
 pair of arms that are neighbours round the junction gets a connector between their
 outer sidewalks — a **pavement round the corner**, a single sidewalk lane drawn as
-the same tangent-pinned curve a traffic connector is. A crossroads with pavements on
+the same tangent-pinned curve a traffic connector is. Neighbours are told by where the
+arms end, not by where they head, for the halves of a divided road head the same way; and
+none is laid over a movement through the junction. A crossroads with pavements on
 all four arms comes out with eight traffic connectors and four corner pavements, and
 the only ways across the carriageway are the crosswalks the caller put down. The
 corner pavements are ordinary roads in the junction — connecting roads in OpenDRIVE,
@@ -2032,7 +2034,8 @@ road off from its pavements for all of them.
 
 Crosswalks *are* painted, too — a bar and a gap of half a metre each, across the
 carriageway, from the crossing objects in the IR — and so are stop lines, as a bar
-across the lane on the traffic's side of the line. Both are tagged `RoadLines` like
+across the lane on the traffic's side of the line. The line between two lanes ends at
+the stop line of either and is not painted over a crossing. Both are tagged `RoadLines` like
 every other marking, so the walkers cross, and the vehicles halt, on something the
 cameras can see.
 
@@ -2133,7 +2136,9 @@ So the furniture is built, and it is built to the road: a pole on the pavement,
 `kerb_setback` in from the kerb on the side the governed traffic keeps to; a mast arm
 from there, perpendicular to the road, long enough to reach `arm_overhang` past the
 middle of the farthest lane the light governs; a head hung from it over the middle
-of every governed lane, facing the traffic. The head is the IR's: its housing stands
+of every governed lane, facing the traffic. A light whose bar is over none of the lanes
+it governs was seen where it is, across the junction as a rule: it is the one head, and
+its pole stands off the carriageways where that is nearest to it. The head is the IR's: its housing stands
 on the light's bar (the bar is the housing's bottom edge), as wide as the bar and as
 tall as the head's `height`, with a lamp at each of its bulbs, and the arm runs just
 above it. So the housing and lamps CARLA shows are the `traffic_light` and

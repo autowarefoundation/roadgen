@@ -11,12 +11,10 @@ A bag is a rosbag2, `.mcap` or `.db3`, with
     --lights TOPIC                  boxes round traffic lights in the pictures
     --stop-lines, --crosswalks      geometry_msgs/PolygonStamped of what is on the road
 
-The first three any Autoware vehicle records. The others are a detector's. For the lights it
-has to be one that looks at the whole picture, as Autoware's does with
-`high_accuracy_detection_type:=whole_image_detection`: what it says before the lights of the
-map are picked from it, `DetectedObjectsWithFeature`. Otherwise Autoware looks where its map
-has lights, and finds none that the map has not. `vision_msgs/Detection2DArray` will do too.
-Nothing of Autoware's is known here that says where stop lines and crossings are. A polygon in
+The first three a vehicle with Autoware records. The others are what was made out in its
+pictures afterwards, by a detector or a large model that is given them whole, and written to a
+bag: boxes as `vision_msgs/Detection2DArray` or `DetectedObjectsWithFeature`. What only looks
+where a map has lights finds none that the map has not. A polygon in
 a camera's frame is in pixels, `x` and `y`, and one in any other is in metres. All have the
 time and the frame of the picture in their header.
 
