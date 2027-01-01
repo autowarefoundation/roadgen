@@ -90,7 +90,9 @@ def test_everything_is_there_and_says_what_it_is(scene):
     assert max(c.y for c in corners) == pytest.approx(high[1], abs=1e-3)
 
 
-def test_the_ways_through_a_level_junction_are_not_in_one_plane():
+def test_the_ways_through_a_level_junction_are_not_drawn_black(tmp_path):
+    from PIL import Image
+
     town = roadgen.Map("crossing")
     junction = town.add_junction("x")
     lanes = [roadgen.Lane(3.5, "backward"), roadgen.Lane(3.5, "forward")]
@@ -99,13 +101,17 @@ def test_the_ways_through_a_level_junction_are_not_in_one_plane():
         town.add_road(name=name, start=(*a, 0), end=(*b, 0), lanes=lanes)
         for name, (a, b) in ends.items()
     )
-    for a, b in ((w, e), (w, n)):
+    for a, b in ((w, e), (w, n), (e, n)):
         town.connect(a, b, junction=junction)
     scene = blender.import_map(town, clear=True)
-    roads = [t for t in bpy.data.objects if t.get("roadgen_class") == "road"]
-    heights = [round(t.matrix_world.translation.z, 7) for t in roads]
-    assert len(roads) > 6 and len(set(heights)) > len(heights) / 2
-    assert all(0 <= z < 0.004 for z in heights)
+    bpy.context.view_layer.update()
+    before = fingerprint()
+    camera = down("above", (0, 1, 0), (16, 12))
+    scene.render(tmp_path, [camera], passes=("rgb",), samples=4)
+    image = Image.open(tmp_path / "above_rgb.png").convert("L")
+    assert (numpy.asarray(image) < 40).mean() < 0.01
+    # And everything is where it was.
+    assert fingerprint() == before
     scene.close()
 
 
